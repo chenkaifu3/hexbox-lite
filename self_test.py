@@ -1,0 +1,416 @@
+# -*- coding: utf-8 -*-
+"""
+端到端自动化自检脚本 v1.0 (self_test.py)
+严格核验纯无监督超图谱分解复刻版的全部数学性质与工程红线：
+1. 固定刻度尺与长尾接缝：1367(中位) -> 2800(前1%) -> 3687(前0.1%) -> 4722(前0.01%)，2800 左右斜率均为 100
+2. 三项防偷看胜负校验测试（稠密 + 稀疏 2-Core 生产求解器双验证）：
+   ① 反转每场胜负 -> 签到表校验和不变，谱分解强弱主轴不变 (误差 = 0)
+   ② 打乱每场蓝红队伍重排 -> 签到表校验和不变，谱分解强弱主轴不变 (误差 = 0)
+   ③ 签到表只改一个格子 -> 校验和整串立即改变
+3. 零排位接口硬断言：调用 get_ranked_stats / get_ranked_stats_batch 立即抛 AssertionError
+4. 严格仅限海克斯大乱斗 (KIWI / 2400)：混入 ARAM(450) 与 45 天前旧局，断言全部排除
+5. 真实整图 5 折超边重解 + 纯胜负 1 比特定向 + 快照冻结 0 分差 + 新面孔 Nyström 投影
+6. 关闭主界面自动弹出开关后 F8 仍可随时唤出/隐藏透明置顶浮窗
+7. 静态数据版本同步与热重载口子校验
+"""
+from __future__ import annotations
+
+from collections import Counter
+import copy
+import os
+import random
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from unittest.mock import MagicMock
+
+from cache_store import HaidouCacheDB, extract_hex_edge_from_game
+from data_loader import HexDataStore, LOCAL_UPDATES_DIR
+from hn1_crawler import Hn1HexCrawler, _TieredFrontier
+from ocr_watcher import LocalAugmentOcr
+from reco_engine import AugmentRecoEngine
+from lcu_client import GameSessionSnapshot, LcuConnector, RosterPlayer
+from mmr_estimator import (
+    MmrEstimator,
+    build_incidence_hypergraph,
+    compute_hypergraph_spectral_axis,
+    compute_hypergraph_spectral_axis_sparse,
+    haidou_score_from_top_percent,
+    haidou_top_percent,
+    orient_axis_by_wins_only,
+)
+
+from main import setup_high_dpi
+from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QApplication
+from overlay_ui import MainControlWindow
+
+
+def _forbid_ranked(*_args, **_kwargs):
+    raise AssertionError("红线违反：严禁在海斗分全链路中调用任何排位接口!")
+
+
+def run_tests() -> None:
+    print("1. [Fixed Scale & Smooth Tail (2800 -> 3687 -> 4722, C1 Slope = 100) Check]")
+    s_50 = round(haidou_score_from_top_percent(50.0))
+    s_1 = round(haidou_score_from_top_percent(1.0))
+    s_01 = round(haidou_score_from_top_percent(0.1))
+    s_001 = round(haidou_score_from_top_percent(0.01))
+    eps = 1e-5
+    slope_left = (haidou_score_from_top_percent(1.0) - haidou_score_from_top_percent(1.0 + eps)) / eps
+    slope_right = (haidou_score_from_top_percent(1.0 - eps) - haidou_score_from_top_percent(1.0)) / eps
+    print(
+        f"   锚点核验: Top50%={s_50}, Top1%={s_1}, Top0.1%={s_01}, Top0.01%={s_001} | "
+        f"2800左斜率={slope_left:.2f}, 右斜率={slope_right:.2f}"
+    )
+    assert s_50 == 1367 and s_1 == 2800 and s_01 == 3687 and s_001 == 4722
+    assert abs(slope_left - 100.0) < 0.05 and abs(slope_right - 100.0) < 0.05
+    assert abs(haidou_top_percent(3687) - 0.1) < 0.005
+
+    print("2. [Hypergraph Spectral Axis & Three Invariance Verification Tests]")
+    rng = random.Random(42)
+    stratified_games = []
+    now_ms = int(time.time() * 1000)
+    # 构造 80 名具有真实水平 0..79 的海克斯大乱斗玩家，200 场 10 人局，高水平方胜率更高以提供清晰 1-bit 方向
+    for gid in range(1, 201):
+        center = rng.randint(6, 73)
+        pool = [f"p_{max(0, min(79, center + rng.randint(-8, 8))):02d}" for _ in range(32)]
+        picked = list(dict.fromkeys(pool))
+        while len(picked) < 10:
+            cand = f"p_{rng.randint(0, 79):02d}"
+            if cand not in picked:
+                picked.append(cand)
+        picked = picked[:10]
+        # 让编号大的 5 人胜率略高 (提供真实的 1-bit 方向信号)
+        picked_idx_sorted = sorted(picked, key=lambda x: int(x.split("_")[1]), reverse=True)
+        strong_team = set(picked_idx_sorted[:5])
+        strong_wins = rng.random() < 0.68
+        idents = [
+            {"participantId": i + 1, "player": {"puuid": pu, "gameName": pu, "tagLine": "HN1"}}
+            for i, pu in enumerate(picked)
+        ]
+        parts = [
+            {
+                "participantId": i + 1,
+                "teamId": 100 if i < 5 else 200,
+                "championId": 22 + (i % 10),
+                "stats": {
+                    "win": (picked[i] in strong_team) if strong_wins else (picked[i] not in strong_team),
+                    "kills": 8, "deaths": 6, "assists": 15,
+                    "totalDamageDealtToChampions": 28000, "totalDamageTaken": 19000, "totalHeal": 2500,
+                },
+            }
+            for i in range(10)
+        ]
+        stratified_games.append({
+            "gameId": gid,
+            "gameCreation": now_ms - gid * 3600_000,
+            "gameDuration": 980,
+            "gameMode": "KIWI",
+            "queueId": 2400,
+            "participantIdentities": idents,
+            "participants": parts,
+        })
+
+    pl_0, _, H_0, csum_0 = build_incidence_hypergraph(stratified_games)
+    axis_0 = compute_hypergraph_spectral_axis(pl_0, H_0)
+
+    low_group_mean = sum(axis_0[f"p_{i:02d}"] for i in range(10)) / 10.0
+    high_group_mean = sum(axis_0[f"p_{i:02d}"] for i in range(70, 80)) / 10.0
+    assert abs(high_group_mean - low_group_mean) > 1.8
+
+    flipped_games = copy.deepcopy(stratified_games)
+    for g in flipped_games:
+        for p in g["participants"]:
+            p["stats"]["win"] = not p["stats"]["win"]
+    pl_1, _, H_1, csum_1 = build_incidence_hypergraph(flipped_games)
+    axis_1 = compute_hypergraph_spectral_axis(pl_1, H_1)
+    max_diff_1 = max(abs(axis_0[k] - axis_1[k]) for k in axis_0)
+    assert csum_1 == csum_0 and max_diff_1 == 0.0
+
+    shuffled_games = copy.deepcopy(stratified_games)
+    for g in shuffled_games:
+        paired = list(zip(g["participantIdentities"], g["participants"]))
+        rng.shuffle(paired)
+        for new_pid, (id_obj, pt_obj) in enumerate(paired, start=1):
+            id_obj["participantId"] = new_pid
+            pt_obj["participantId"] = new_pid
+            pt_obj["teamId"] = 100 if new_pid <= 5 else 200
+        g["participantIdentities"] = [x[0] for x in paired]
+        g["participants"] = [x[1] for x in paired]
+    pl_2, _, H_2, csum_2 = build_incidence_hypergraph(shuffled_games)
+    axis_2 = compute_hypergraph_spectral_axis(pl_2, H_2)
+    max_diff_2 = max(abs(axis_0[k] - axis_2[k]) for k in axis_0)
+    assert csum_2 == csum_0 and max_diff_2 == 0.0
+
+    tampered_games = copy.deepcopy(stratified_games)
+    tampered_games[0]["participantIdentities"][0]["player"]["puuid"] = "p_tampered_cell"
+    _, _, _, csum_3 = build_incidence_hypergraph(tampered_games)
+    assert csum_3 != csum_0
+
+    # 稀疏 2-Core 生产求解器 + 纯胜负 1 比特定向验证
+    raw_edges = [extract_hex_edge_from_game(g) for g in stratified_games]
+    raw_edges = [e for e in raw_edges if e is not None]
+    sp_axis, lam2 = compute_hypergraph_spectral_axis_sparse([e[2] for e in raw_edges])
+    ori_axis, flip, t_stat = orient_axis_by_wins_only(sp_axis, [(e[2], e[3]) for e in raw_edges])
+    hi_m = sum(ori_axis[f"p_{i:02d}"] for i in range(70, 80)) / 10.0
+    lo_m = sum(ori_axis[f"p_{i:02d}"] for i in range(10)) / 10.0
+    assert hi_m > lo_m, f"胜负 1 比特定向未能区分强弱端: hi={hi_m}, lo={lo_m}"
+    print(
+        f"   PASS: ①反转胜负轴误差={max_diff_1:.1e} | ②打乱队伍轴误差={max_diff_2:.1e} | "
+        f"③单格篡改突变 ({csum_0[:8]}!={csum_3[:8]}) | 2-Core λ2={lam2:.4f}, win_t={t_stat:.2f}"
+    )
+
+    print("3. [Zero Ranked RPC, KIWI-Only Filter, Snapshot 5-Fold & Nystrom Projection Check]")
+    store = HexDataStore()
+    tmp_db = os.path.join(tempfile.gettempdir(), "hexbox_lite_test_v10.db")
+    if os.path.exists(tmp_db):
+        os.remove(tmp_db)
+    cache_db = HaidouCacheDB(tmp_db)
+
+    # 混入普通极地大乱斗 (450/ARAM) 与 45 天前旧海克斯乱斗，验证严格过滤
+    aram_450_game = copy.deepcopy(stratified_games[0])
+    aram_450_game["gameId"] = 88888
+    aram_450_game["gameMode"] = "ARAM"
+    aram_450_game["queueId"] = 450
+    expired_kiwi_game = copy.deepcopy(stratified_games[1])
+    expired_kiwi_game["gameId"] = 99999
+    expired_kiwi_game["gameCreation"] = now_ms - 45 * 24 * 3600 * 1000
+
+    assert extract_hex_edge_from_game(aram_450_game) is None
+    cache_db.put_game_details_batch("HN1", stratified_games + [aram_450_game, expired_kiwi_game])
+    cache_db.prune_expired_hyperedges("HN1", now_ms - 30 * 24 * 3600 * 1000)
+    st_db = cache_db.get_hyperedge_stats("HN1", now_ms - 30 * 24 * 3600 * 1000)
+    assert st_db["total_edges"] == 200, f"应仅入库 200 场近30天 KIWI，实际 {st_db['total_edges']}"
+
+    mock_lcu = LcuConnector(cache_db=cache_db)
+    mock_lcu.get_active_region = MagicMock(return_value="HN1")
+    mock_lcu.fetch_cherry_augments_map = MagicMock(return_value={})
+    # 硬断言：严禁调用排位接口！
+    mock_lcu.get_ranked_stats = MagicMock(side_effect=_forbid_ranked)
+    mock_lcu.get_ranked_stats_batch = MagicMock(side_effect=_forbid_ranked)
+
+    def fake_history(pu: str, count: int = 60, enrich_details: int = 48):
+        if pu == "p_newcomer":
+            # 新面孔：和 p_70~p_79 高分段同局打了 5 场（不在快照内，走 Nyström）
+            out = []
+            for k in range(5):
+                g = copy.deepcopy(stratified_games[k])
+                g["gameId"] = 70000 + k
+                g["participantIdentities"][0]["player"]["puuid"] = "p_newcomer"
+                for slot in range(1, 10):
+                    g["participantIdentities"][slot]["player"]["puuid"] = f"p_{70 + (slot % 10):02d}"
+                out.append(g)
+            return out
+        if pu == "p_only_1_game":
+            g1 = copy.deepcopy(stratified_games[0])
+            g1["gameId"] = 71001
+            g1["participantIdentities"][0]["player"]["puuid"] = "p_only_1_game"
+            return [g1]
+        base = [
+            g for g in stratified_games
+            if any(x["player"]["puuid"] == pu for x in g["participantIdentities"])
+        ]
+        if pu == "p_70":
+            return base + [aram_450_game, expired_kiwi_game]
+        return base[:count]
+
+    mock_lcu.get_match_history = MagicMock(side_effect=fake_history)
+
+    est = MmrEstimator(store, mock_lcu)
+    t0 = time.perf_counter()
+    meta = est.rebuild_region_snapshot("HN1")
+    t_rebuild = (time.perf_counter() - t0) * 1000
+    assert meta["total_edges"] == 200 and meta["scored_players"] >= 70
+    assert meta["lcc_ratio"] > 0.9, f"LCC 连通占比过低: {meta['lcc_ratio']}"
+    assert meta["axis_agreement"] > 0.99, f"双初值收敛一致性不足: {meta['axis_agreement']}"
+    streamed_cnt = sum(1 for _ in cache_db.iter_recent_hyperedges("HN1", now_ms - 30 * 24 * 3600 * 1000))
+    assert streamed_cnt == 200
+    print(
+        f"   全服快照重建完成: {meta['total_edges']} 局 / {meta['scored_players']} 人 / "
+        f"LCC={meta['lcc_ratio']:.0%} / λ2={meta['lambda2']} / win_t={meta['win_t_stat']} / "
+        f"收敛={meta['axis_agreement']:.4f} / 耗时 {t_rebuild:.0f} ms"
+    )
+
+    # 校验高分玩家 p_70 vs 低分玩家 p_05，以及跨查询 0 分差
+    prof_high = est.analyze_player_profile("p_70", "p_70#HN1")
+    prof_low = est.analyze_player_profile("p_05", "p_05#HN1")
+    assert prof_high.estimate.estimated_mmr is not None and prof_low.estimate.estimated_mmr is not None
+    assert prof_high.estimate.estimated_mmr > prof_low.estimate.estimated_mmr + 600
+    print(
+        f"   无排位分层核验: 高分 p_70={prof_high.estimate.estimated_mmr} ({prof_high.estimate.top_percent_text}) "
+        f"区间 {prof_high.estimate.ci_low}~{prof_high.estimate.ci_high} vs 低分 p_05={prof_low.estimate.estimated_mmr}"
+    )
+
+    # 校验冻结快照 0 分差（无论查谁，快照内 p_70 分数 100% 恒定）
+    p70_in_low_matches = {
+        row.estimated_mmr for rec in prof_low.matches for row in rec.team_100 + rec.team_200
+        if row.puuid == "p_70" and row.estimated_mmr is not None
+    }
+    assert not p70_in_low_matches or p70_in_low_matches == {prof_high.estimate.estimated_mmr}
+    prof_high_again = est.analyze_player_profile("p_70", "p_70#HN1")
+    assert prof_high_again.estimate.estimated_mmr == prof_high.estimate.estimated_mmr
+
+    # 校验未入快照新面孔 Nyström 谱投影
+    prof_new = est.analyze_player_profile("p_newcomer", "新面孔#HN1")
+    assert prof_new.estimate.estimated_mmr is not None and prof_new.estimate.estimated_mmr >= 1900
+    print(f"   Nyström 新面孔投影: {prof_new.estimate.estimated_mmr} ({prof_new.estimate.anchor_source})")
+
+    # 校验低样本拒识（近30天仅 1 场海斗）
+    prof_1 = est.analyze_player_profile("p_only_1_game", "低样本#HN1")
+    assert prof_1.estimate.estimated_mmr is None
+    print(f"   低样本拒识核验: 1场海斗 estimated_mmr={prof_1.estimate.estimated_mmr}")
+
+    # 校验局内 10 人评估（全程零排位 RPC）
+    snap = GameSessionSnapshot(
+        connected=True, phase="InProgress", my_puuid="p_70", my_name="p_70#HN1",
+        allies=[RosterPlayer("ALLY", f"p_{70+i:02d}", "", f"p_{70+i:02d}#HN1", "22", is_self=(i == 0)) for i in range(5)],
+        enemies=[RosterPlayer("ENEMY", f"p_{5+i:02d}", "", f"p_{5+i:02d}#HN1", "81") for i in range(5)],
+    )
+    rep = est.evaluate_session(snap)
+    assert rep.ally_avg_mmr > rep.enemy_avg_mmr + 500
+    assert len(cache_db.get_snapshot_scores_batch("TJ100", ["p_70"])) == 0
+    print(f"   局内 10 人评估 PASS: 己方均分 {rep.ally_avg_mmr} vs 敌方均分 {rep.enemy_avg_mmr} (零排位接口调用)")
+
+    print("4. [v1.2 Memory Guard, WAL Lock-Free Concurrency, Exact Delta & Tiered Sampling Check]")
+    test_lcu = LcuConnector(cache_db=cache_db)
+    raw_sgp_sample = {
+        "json": {
+            "gameId": 555001, "gameCreation": now_ms, "gameDuration": 900,
+            "gameMode": "KIWI", "queueId": 2400,
+            "participants": [
+                {"participantId": 1, "puuid": "pu_leak_test", "riotIdGameName": "测试路人", "riotIdTagline": "HN1", "teamId": 100, "championId": 22, "win": True}
+            ],
+        }
+    }
+    test_lcu._normalize_sgp_game(raw_sgp_sample, harvest_names=False)
+    assert len(test_lcu._known_players) == 0, "采集路径 harvest_names=False 不应写入 _known_players!"
+    for i in range(12000):
+        test_lcu._register_known_player(f"pu_{i}", f"player_{i}#1")
+    assert len(test_lcu._known_players) <= 10000, f"_known_players 超出上限: {len(test_lcu._known_players)}"
+
+    # (a) WAL 无锁并发验证：iter_recent_hyperedges 停在中途时，子线程可立即写入新超边不阻塞
+    it_gen = cache_db.iter_recent_hyperedges("HN1", now_ms - 30 * 24 * 3600 * 1000, batch_size=20)
+    first_row = next(it_gen)
+    assert first_row is not None
+    write_ok = threading.Event()
+    dup_res = []
+    new_edge = (999001, now_ms, tuple(f"w_{i}" for i in range(10)), tuple(f"w_{i}" for i in range(5)))
+
+    def _concurrent_writer():
+        ins1 = cache_db.put_hyperedges_batch_new("HN1", [new_edge])
+        ins2 = cache_db.put_hyperedges_batch_new("HN1", [new_edge])  # 重复写入应返回空
+        dup_res.append((len(ins1), len(ins2)))
+        write_ok.set()
+
+    tw = threading.Thread(target=_concurrent_writer)
+    tw.start()
+    assert write_ok.wait(timeout=1.5), "iter_recent_hyperedges 仍然持锁阻塞了并发写库!"
+    tw.join()
+    it_gen.close()
+    assert dup_res == [(1, 0)], f"精确去重新增返回异常: {dup_res}"
+
+    # (b) _TieredFrontier O(1) 增量计数与数据库实测严格一致
+    cut_30 = now_ms - 30 * 24 * 3600 * 1000
+    t_cnt, d_cnt = cache_db.count_recent_hyperedges_and_degrees("HN1", cut_30)
+    fr_chk = _TieredFrontier()
+    fr_chk.load_baseline(t_cnt, d_cnt, set(), 0)
+    extra_e = (999002, now_ms, ("w_0", "w_1", "w_2", "w_3", "w_4", "brand_new_u"), ("w_0",))
+    ins_rows = cache_db.put_hyperedges_batch_new("HN1", [extra_e])
+    for _g, _gc, members, _w in ins_rows:
+        fr_chk.add_edge(members)
+    db_st = cache_db.get_hyperedge_stats("HN1", cut_30)
+    assert fr_chk.total_edges == db_st["total_edges"]
+    assert fr_chk.total_players == db_st["total_players"]
+    assert fr_chk.active_players_ge3 == db_st["active_players_ge3"]
+
+    # (c) 全量三桶自适应均衡抽样验证（起步期 vs 长跑期均三层覆盖，无单池死磕）
+    deg_3 = Counter(
+        {f"hi_{i}": 8 for i in range(400)}
+        | {f"mid_{i}": 3 for i in range(400)}
+        | {f"lo_{i}": 1 for i in range(400)}
+    )
+    fr_early = _TieredFrontier()
+    fr_early.load_baseline(50_000, deg_3, set(), 0)
+    rng_s = random.Random(7)
+    early_picks = fr_early.sample_batch(300, rng_s)
+    e_hi = sum(1 for u in early_picks if u.startswith("hi_")) / 300.0
+    e_mid = sum(1 for u in early_picks if u.startswith("mid_")) / 300.0
+    e_lo = sum(1 for u in early_picks if u.startswith("lo_")) / 300.0
+    assert e_hi >= 0.15 and e_mid >= 0.15 and e_lo >= 0.15
+
+    fr_late = _TieredFrontier()
+    fr_late.load_baseline(250_000, deg_3, set(), 0)
+    late_picks = fr_late.sample_batch(300, random.Random(7))
+    l_hi = sum(1 for u in late_picks if u.startswith("hi_")) / 300.0
+    l_mid = sum(1 for u in late_picks if u.startswith("mid_")) / 300.0
+    l_lo = sum(1 for u in late_picks if u.startswith("lo_")) / 300.0
+    assert l_hi >= 0.15 and l_mid >= 0.15 and l_lo >= 0.35
+    print(
+        f"   PASS: WAL无锁并发写入正常 | 去重精确增量一致 | "
+        f"起步配比({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑配比({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
+    )
+
+    print("5. [Version Sync Override Hook Check]")
+    backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
+    had_backup = os.path.exists(backup_path)
+    backup_bytes = open(backup_path, "rb").read() if had_backup else None
+    try:
+        mock_lcu.discover = MagicMock(return_value=True)
+        mock_lcu.fetch_client_version_and_assets = MagicMock(return_value={
+            "game_version": "16.99.test",
+            "champions": [{"id": "9999", "name": "测试新英雄", "title": "测试称号"}],
+            "items": {"99999": "测试新装备"},
+            "augments": {"88888": "测试新海克斯"},
+        })
+        ok, sync_msg = store.sync_from_lcu(mock_lcu)
+        assert ok and store.game_version == "16.99.test"
+        assert store.resolve_hero("9999") is not None
+        assert store.get_item_name("99999") == "测试新装备"
+        assert store.get_augment_name_by_id("88888") == "测试新海克斯"
+        print(f"   PASS: {sync_msg}")
+    finally:
+        if had_backup and backup_bytes is not None:
+            with open(backup_path, "wb") as f:
+                f.write(backup_bytes)
+        elif os.path.exists(backup_path):
+            os.remove(backup_path)
+        store.reload_all()
+
+    print("6. [UI Smoke & F8 Manual Toggle Independence Check]")
+    setup_high_dpi()
+    ocr = LocalAugmentOcr(store)
+    reco = AugmentRecoEngine(store)
+    app = QApplication(sys.argv)
+    win = MainControlWindow(store, reco, ocr, mock_lcu, est)
+    win.show()
+    win._on_profile_loaded(prof_high)
+    win._on_mmr_report(rep)
+
+    # 关闭自动弹出开关后，局内按 F8 仍必须能手动唤出与隐藏！
+    win.sw_roster.set_enabled(False) if hasattr(win.sw_roster, "set_enabled") else win._on_roster_switch_toggled(False)
+    win.sw_roster.enabled = False
+    assert not win.roster_overlay.isVisible()
+    win._last_f8_ts = 0.0
+    win.toggle_roster_overlay()
+    assert win.roster_overlay.isVisible(), "关闭主界面开关后 F8 未能唤出隐藏分浮窗!"
+    win._last_f8_ts = 0.0
+    win.toggle_roster_overlay()
+    assert not win.roster_overlay.isVisible(), "再次按 F8 未能隐藏浮窗!"
+    print("   PASS: 关闭主界面开关后 F8 仍可随时手动置顶唤出/隐藏！")
+
+    QTimer.singleShot(250, win.close)
+    QTimer.singleShot(400, app.quit)
+    rc = app.exec_()
+    assert rc == 0
+    try:
+        os.remove(tmp_db)
+    except Exception:
+        pass
+    print("\n=== ALL v1.2 LOCK-FREE, TIERED CRAWLER & F8 TESTS PASSED ===")
+
+
+if __name__ == "__main__":
+    run_tests()

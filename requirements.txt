@@ -1,0 +1,8 @@
+PyQt5>=5.15.2
+numpy>=1.24.0
+httpx>=0.25.0
+psutil>=5.9.0
+pywin32>=306
+opencv-python>=4.8.0
+Pillow>=10.0.0
+onnxruntime>=1.16.0

@@ -1,0 +1,322 @@
+# -*- coding: utf-8 -*-
+"""
+屏幕海克斯三选一卡片截图与本地 ONNX OCR 识别器 (ocr_watcher.py)
+- 纯外部非侵入式获取游戏客户区画面（无内存读取、无进程注入）
+- 基于开源 PP-OCRv5_mobile_rec.onnx 执行毫秒级本地推理与封闭词表模糊纠偏
+- 具备“至少命中 2 张高置信度海克斯卡”的防误触门控，正常作战画面绝不乱弹窗
+"""
+from __future__ import annotations
+
+import difflib
+import math
+import os
+import re
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from PIL import Image, ImageGrab
+import win32gui
+
+from data_loader import HexDataStore
+
+
+# 16:9 标准海克斯三选一卡片标题框归一化比例 (源自 1920x1080 / 2560x1440 / 3840x2160 实测锚点)
+NORM_CARD_RECTS_16_9: List[Tuple[float, float, float, float]] = [
+    (462 / 1920.0, 433 / 1080.0, 260 / 1920.0, 47 / 1080.0),   # 左卡标题
+    (830 / 1920.0, 433 / 1080.0, 260 / 1920.0, 47 / 1080.0),   # 中卡标题
+    (1199 / 1920.0, 433 / 1080.0, 260 / 1920.0, 47 / 1080.0),  # 右卡标题
+]
+
+_CLEAN_RE = re.compile(r"[\s·•:：!！?？\-—_,.，。'\"“”‘’()（）\[\]]+")
+
+
+def _clean_text(s: str) -> str:
+    return _CLEAN_RE.sub("", s).lower()
+
+
+@dataclass
+class SlotOcrResult:
+    slot_index: int
+    raw_text: str
+    ocr_conf: float
+    matched_name: Optional[str]
+    match_score: float
+
+
+@dataclass
+class AugmentScanResult:
+    is_offer_screen: bool
+    slots: List[SlotOcrResult]
+    elapsed_ms: float
+    window_rect: Optional[Tuple[int, int, int, int]] = None
+
+
+class LocalAugmentOcr:
+    """本地 ONNX Runtime 海克斯卡片文字识别与匹配引擎"""
+
+    def __init__(self, store: HexDataStore):
+        self.store = store
+        model_path = os.path.join(store.models_dir, "PP-OCRv5_mobile_rec.onnx")
+        keys_path = os.path.join(store.models_dir, "PP-OCRv5_mobile_rec_keys.txt")
+        if not os.path.exists(model_path):
+            model_path = os.path.join(store.models_dir, "ch_PP-OCRv4_rec_int8.onnx")
+            keys_path = os.path.join(store.models_dir, "ppocr_keys_v1.txt")
+
+        with open(keys_path, "r", encoding="utf-8") as f:
+            raw_keys = f.read().splitlines()
+        # PaddleOCR CTC 字典索引: 0 为 blank, 1..N 为字符表, N+1 为空格
+        self.chars = [""] + raw_keys + [" "]
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = 2
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        self.session = ort.InferenceSession(
+            model_path, sess_options=sess_opts, providers=["CPUExecutionProvider"]
+        )
+        self.input_name = self.session.get_inputs()[0].name
+
+        # 预构建清洗后的海克斯检索表: clean_alias -> canonical_name
+        self._clean_exact: dict[str, str] = {}
+        for alias, canonical in self.store.augment_aliases.items():
+            ck = _clean_text(alias)
+            if ck:
+                self._clean_exact[ck] = canonical
+        for canonical in self.store.augments_by_name:
+            self._clean_exact[_clean_text(canonical)] = canonical
+
+        self._candidates: List[Tuple[str, str]] = [
+            (_clean_text(name), name) for name in self.store.augments_by_name
+        ]
+
+    def _preprocess_batch(self, bgr_crops: List[np.ndarray]) -> np.ndarray:
+        """将若干张 BGR 裁剪图统一缩放为高度 48 并右补零对齐为 Batch 张量"""
+        target_h = 48
+        resized_list: List[np.ndarray] = []
+        max_w = 160
+        for img in bgr_crops:
+            h, w = img.shape[:2]
+            if h <= 0 or w <= 0:
+                img = np.zeros((target_h, 160, 3), dtype=np.uint8)
+                h, w = target_h, 160
+            new_w = max(48, min(640, int(math.ceil(target_h * (w / float(h))))))
+            resized = cv2.resize(img, (new_w, target_h), interpolation=cv2.INTER_LINEAR)
+            resized_list.append(resized)
+            if new_w > max_w:
+                max_w = new_w
+
+        batch = np.zeros((len(resized_list), 3, target_h, max_w), dtype=np.float32)
+        for i, r_img in enumerate(resized_list):
+            norm = (r_img.astype(np.float32) / 255.0 - 0.5) / 0.5
+            norm = norm.transpose(2, 0, 1)  # CHW
+            batch[i, :, :, : r_img.shape[1]] = norm
+        return batch
+
+    def _ctc_decode(self, probs: np.ndarray) -> List[Tuple[str, float]]:
+        """贪心 CTC 解码: probs shape = [B, T, C]"""
+        pred_idx = np.argmax(probs, axis=2)
+        pred_prob = np.max(probs, axis=2)
+        results: List[Tuple[str, float]] = []
+        num_chars = len(self.chars)
+
+        for b in range(pred_idx.shape[0]):
+            seq = pred_idx[b]
+            p_seq = pred_prob[b]
+            chars_out: List[str] = []
+            confs: List[float] = []
+            prev = -1
+            for t in range(seq.shape[0]):
+                idx = int(seq[t])
+                if idx != 0 and idx != prev and idx < num_chars:
+                    chars_out.append(self.chars[idx])
+                    confs.append(float(p_seq[t]))
+                prev = idx
+            text = "".join(chars_out).strip()
+            conf = float(np.mean(confs)) if confs else 0.0
+            results.append((text, conf))
+        return results
+
+    def match_augment_name(self, raw_text: str) -> Tuple[Optional[str], float]:
+        """将 OCR 原始输出文本纠偏匹配到 234 个标准海克斯名"""
+        cleaned = _clean_text(raw_text)
+        if not cleaned or len(cleaned) < 2:
+            return None, 0.0
+
+        # 1. 精确命中标准名或别名库
+        if cleaned in self._clean_exact:
+            return self._clean_exact[cleaned], 1.0
+
+        # 2. 子串包含 + 编辑距离综合评分
+        best_name: Optional[str] = None
+        best_score = 0.0
+        for cand_clean, canonical in self._candidates:
+            if not cand_clean:
+                continue
+            ratio = difflib.SequenceMatcher(None, cleaned, cand_clean).ratio()
+            # 若目标名完整出现在 OCR 串中（例如边框噪点在首尾多识别了 1 个符号），给予额外奖励
+            if len(cand_clean) >= 2 and cand_clean in cleaned:
+                cover = len(cand_clean) / max(len(cleaned), 1)
+                ratio = max(ratio, min(0.96, 0.72 + 0.28 * cover))
+            if ratio > best_score:
+                best_score = ratio
+                best_name = canonical
+
+        if best_score >= 0.62:
+            return best_name, round(best_score, 3)
+        return None, round(best_score, 3)
+
+    def compute_card_rois(self, width: int, height: int) -> List[Tuple[int, int, int, int]]:
+        """计算给定游戏画面尺寸下的 3 个海克斯卡片标题框 (x, y, w, h)"""
+        # 优先精确匹配预设表
+        for p in self.store.presets:
+            if int(p["width"]) == width and int(p["height"]) == height:
+                return [
+                    (int(r["x"]), int(r["y"]), int(r["width"]), int(r["height"]))
+                    for r in p["augment_rects"]
+                ]
+
+        # 通用自适应比例：超宽屏按高度对齐 16:9 居中 HUD 计算
+        eff_w = min(float(width), float(height) * (16.0 / 9.0))
+        x_offset = (float(width) - eff_w) * 0.5
+        rois: List[Tuple[int, int, int, int]] = []
+        for nx, ny, nw, nh in NORM_CARD_RECTS_16_9:
+            rx = int(round(x_offset + nx * eff_w))
+            ry = int(round(ny * height))
+            rw = int(round(nw * eff_w))
+            rh = int(round(nh * height))
+            rois.append((rx, ry, rw, rh))
+        return rois
+
+    def recognize_from_bgr_frame(
+        self,
+        frame_bgr: np.ndarray,
+        window_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> AugmentScanResult:
+        """从完整游戏画面 BGR 数组裁剪 3 个标题框并识别"""
+        t0 = time.perf_counter()
+        h, w = frame_bgr.shape[:2]
+        rois = self.compute_card_rois(w, h)
+
+        crops: List[np.ndarray] = []
+        enh_crops: List[np.ndarray] = []
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 4))
+
+        for rx, ry, rw, rh in rois:
+            # 适度上下微扩 4px 容忍轻微窗口边框偏移
+            y1 = max(0, ry - 4)
+            y2 = min(h, ry + rh + 4)
+            x1 = max(0, rx - 4)
+            x2 = min(w, rx + rw + 4)
+            crop = frame_bgr[y1:y2, x1:x2]
+            crops.append(crop)
+
+            # 准备灰度高对比增强变体作为兜底
+            if crop.size > 0:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                eq = clahe.apply(gray)
+                enh_crops.append(cv2.cvtColor(eq, cv2.COLOR_GRAY2BGR))
+            else:
+                enh_crops.append(crop)
+
+        batch = self._preprocess_batch(crops)
+        probs = self.session.run(None, {self.input_name: batch})[0]
+        decoded = self._ctc_decode(probs)
+
+        slots: List[SlotOcrResult] = []
+        need_rescue_indices: List[int] = []
+
+        for i, (txt, conf) in enumerate(decoded):
+            m_name, m_score = self.match_augment_name(txt)
+            slots.append(
+                SlotOcrResult(
+                    slot_index=i,
+                    raw_text=txt,
+                    ocr_conf=round(conf, 3),
+                    matched_name=m_name,
+                    match_score=m_score,
+                )
+            )
+            if m_name is None or m_score < 0.78:
+                need_rescue_indices.append(i)
+
+        # 若有部分卡槽未看清（例如鼠标流光遮挡），对未看清槽位跑一次对比度增强重试
+        if 0 < len(need_rescue_indices) <= 3:
+            sub_crops = [enh_crops[i] for i in need_rescue_indices]
+            r_batch = self._preprocess_batch(sub_crops)
+            r_probs = self.session.run(None, {self.input_name: r_batch})[0]
+            r_decoded = self._ctc_decode(r_probs)
+            for idx_in_sub, slot_i in enumerate(need_rescue_indices):
+                r_txt, r_conf = r_decoded[idx_in_sub]
+                rm_name, rm_score = self.match_augment_name(r_txt)
+                if rm_name and rm_score > slots[slot_i].match_score:
+                    slots[slot_i] = SlotOcrResult(
+                        slot_index=slot_i,
+                        raw_text=r_txt,
+                        ocr_conf=round(r_conf, 3),
+                        matched_name=rm_name,
+                        match_score=rm_score,
+                    )
+
+        valid_names = [s.matched_name for s in slots if s.matched_name is not None]
+        # 防误触门控: 至少识别出 2 张不重复的有效海克斯卡，才认定当前处于三选一抽卡界面
+        is_offer = len(set(valid_names)) >= 2
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        return AugmentScanResult(
+            is_offer_screen=is_offer,
+            slots=slots,
+            elapsed_ms=elapsed_ms,
+            window_rect=window_rect,
+        )
+
+    def recognize_image_file(self, image_path: str) -> AugmentScanResult:
+        """从本地图片文件识别（供离线测试台导入截图验证）"""
+        pil_img = Image.open(image_path).convert("RGB")
+        arr = np.array(pil_img)
+        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        return self.recognize_from_bgr_frame(bgr)
+
+    @staticmethod
+    def find_lol_game_window() -> Optional[Tuple[int, Tuple[int, int, int, int]]]:
+        """查找英雄联盟局内游戏窗口句柄及屏幕客户区矩形 (left, top, width, height)"""
+        hwnd = win32gui.FindWindow("RiotWindowClass", None)
+        if not hwnd:
+            hwnd = win32gui.FindWindow(None, "League of Legends (TM) Client")
+        if not hwnd or not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return None
+        try:
+            left, top, right, bottom = win32gui.GetClientRect(hwnd)
+            w = right - left
+            h = bottom - top
+            if w < 640 or h < 480:
+                return None
+            scr_x, scr_y = win32gui.ClientToScreen(hwnd, (0, 0))
+            return hwnd, (scr_x, scr_y, w, h)
+        except Exception:
+            return None
+
+    def capture_and_scan_game(self, allow_fullscreen_fallback: bool = False) -> Optional[AugmentScanResult]:
+        """截取当前运行中的英雄联盟游戏窗口并识别三选一海克斯"""
+        win_info = self.find_lol_game_window()
+        if win_info:
+            _hwnd, (sx, sy, w, h) = win_info
+            bbox = (sx, sy, sx + w, sy + h)
+            rect = (sx, sy, w, h)
+        elif allow_fullscreen_fallback:
+            bbox = None
+            rect = None
+        else:
+            return None
+
+        try:
+            pil_shot = ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab()
+            arr = np.array(pil_shot.convert("RGB"))
+            if rect is None:
+                rect = (0, 0, arr.shape[1], arr.shape[0])
+            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            return self.recognize_from_bgr_frame(bgr, window_rect=rect)
+        except Exception:
+            return None

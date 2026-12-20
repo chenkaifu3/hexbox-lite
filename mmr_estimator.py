@@ -1,0 +1,1655 @@
+# -*- coding: utf-8 -*-
+"""
+纯无监督超图谱分解海斗分引擎 v1.0 (mmr_estimator.py)
+严格对齐原版方法论：
+1. 零排位分参与：全链路绝不读取、不请求任何排位段位分；
+2. 严格仅限海克斯大乱斗 (KIWI / queueId=2400)，严格近 30 天活跃窗口，各服独立隔离；
+3. 2-Core 稀疏向量化度归一化 + 正交剥离平凡轴幂迭代，提取第二特征向量 v_2（强弱主轴）；
+4. 仅用全部对局胜负提供 1 比特正反方向（全图胜方谱均值 − 败方谱均值之和定符号）；
+5. 按人等权经验百分位 + (r - 0.5)/N 半格修正，查固定刻度尺 (1367 -> 2800 -> 3687 -> 4722, 斜率=100)；
+6. 真实整图 5 折超边子采样重解（以全图解热启动并用共同节点内积对齐符号）评估真实抖动区间；
+7. 未入快照新面孔采用 Nyström 谱投影定位到冻结全服轴，零跳变且不扰动任何已有快照玩家。
+"""
+from __future__ import annotations
+
+from array import array
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+import hashlib
+import math
+import statistics
+import threading
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
+
+from cache_store import CachedHaidouScore, extract_hex_edge_from_game, is_hex_aram_game
+from data_loader import HexDataStore
+from lcu_client import GameSessionSnapshot, LcuConnector, RosterPlayer
+
+
+# ---------------- 固定分位刻度尺与 2800 斜率=100 平滑长尾双射 ----------------
+_KV_CDF = [0.0, 3.0, 19.0, 40.0, 64.0, 82.0, 95.0, 99.0]
+_AV_SCORE = [0.0, 400.0, 800.0, 1200.0, 1600.0, 2000.0, 2400.0, 2800.0]
+_TAIL_START = 2800.0
+_TAIL_M = 450.0
+_TAIL_N = 150.0
+_TAIL_P = 7.0 / 3.0
+_SERVER_POP_CAP = 1_000_000.0
+_ACTIVE_WINDOW_MS = 30 * 24 * 3600 * 1000
+_MIN_SNAPSHOT_EDGES_WARN = 3000
+
+
+def haidou_top_percent(score: float) -> float:
+    """由海斗分反查本区前百分比 p in (0, 100]。"""
+    s = float(max(0.0, score))
+    if s >= _TAIL_START:
+        u = max(0.0, (s - _TAIL_START + _TAIL_N) / _TAIL_M)
+        for _ in range(40):
+            e_term = math.exp(-_TAIL_P * u)
+            r = _TAIL_START + _TAIL_M * u - _TAIL_N * (1.0 - e_term) - s
+            if abs(r) < 1e-9:
+                break
+            denom = _TAIL_M - _TAIL_N * _TAIL_P * e_term
+            if abs(denom) > 1e-9:
+                u = max(0.0, u - r / denom)
+        return max(0.5 / _SERVER_POP_CAP * 100.0, min(1.0, math.exp(-u)))
+
+    for idx in range(len(_AV_SCORE) - 1, 0, -1):
+        lo, hi = _AV_SCORE[idx - 1], _AV_SCORE[idx]
+        if s >= lo:
+            frac = 0.0 if hi == lo else (s - lo) / (hi - lo)
+            passed = _KV_CDF[idx - 1] + frac * (_KV_CDF[idx] - _KV_CDF[idx - 1])
+            return max(1.0, 100.0 - passed)
+    return 100.0
+
+
+def haidou_score_from_top_percent(top_pct: float) -> float:
+    """
+    由本区前百分比 top_pct in (0, 100) 映射到固定海斗分刻度尺（含半格防发散截断）。
+    关键锚点: Top 50%=1367, Top 1%=2800 (左右斜率=100), Top 0.1%=3687, Top 0.01%=4722。
+    """
+    min_pct = (0.5 / _SERVER_POP_CAP) * 100.0
+    max_pct = 100.0 - min_pct
+    p = max(min_pct, min(max_pct, float(top_pct)))
+
+    if p <= 1.0:
+        u = -math.log(p)
+        return _TAIL_START + _TAIL_M * u - _TAIL_N * (1.0 - math.exp(-_TAIL_P * u))
+
+    passed = 100.0 - p
+    for idx in range(1, len(_KV_CDF)):
+        k_lo, k_hi = _KV_CDF[idx - 1], _KV_CDF[idx]
+        if passed <= k_hi or idx == len(_KV_CDF) - 1:
+            frac = 0.0 if k_hi == k_lo else (passed - k_lo) / (k_hi - k_lo)
+            return _AV_SCORE[idx - 1] + frac * (_AV_SCORE[idx] - _AV_SCORE[idx - 1])
+    return 0.0
+
+
+def format_top_percent(score: Optional[int | float]) -> str:
+    if score is None:
+        return "样本不足"
+    pct = haidou_top_percent(float(score))
+    if pct >= 10.0:
+        return f"前 {pct:.0f}%"
+    if pct >= 1.0:
+        return f"前 {pct:.1f}%"
+    return f"前 {pct:.2f}%"
+
+
+def _queue_mode_cn(queue_id: int, game_mode: str) -> str:
+    gm = (game_mode or "").upper()
+    if queue_id == 2400 or gm == "KIWI":
+        return "海克斯乱斗"
+    if queue_id == 450 or gm == "ARAM":
+        return "极地大乱斗"
+    if queue_id == 1700 or gm == "CHERRY":
+        return "斗魂竞技场"
+    if queue_id in (900, 1900) or gm == "URF":
+        return "无限火力"
+    if queue_id == 420:
+        return "单双排位"
+    if queue_id == 440:
+        return "灵活组排"
+    return gm or "匹配对局"
+
+
+# ---------------- 签到表超图（校验和 + 稠密谱主轴自证工具） ----------------
+def hyperedges_from_games(games: List[dict]) -> List[Tuple[int, Tuple[str, ...]]]:
+    """1 局 = 1 条超边（只取出场玩家 puuid 集合，不读胜负、不读蓝红队伍）"""
+    out: Dict[int, Tuple[str, ...]] = {}
+    for idx, g in enumerate(games):
+        gid = int(g.get("gameId") or (idx + 1))
+        members = {
+            str((ident.get("player") or {}).get("puuid") or "").strip()
+            for ident in (g.get("participantIdentities") or [])
+        }
+        members.discard("")
+        if len(members) >= 2:
+            out[gid] = tuple(sorted(members))
+    return sorted(out.items())
+
+
+def build_incidence_hypergraph(
+    games: List[dict],
+) -> Tuple[List[str], List[int], np.ndarray, str]:
+    """签到表矩阵 H in {0,1}^{|V| x |E|} 与 SHA256 校验和"""
+    edges = hyperedges_from_games(games)
+    sorted_gids = [gid for gid, _ in edges]
+    all_players = sorted({pu for _, m in edges for pu in m})
+    p_index = {pu: i for i, pu in enumerate(all_players)}
+    H = np.zeros((len(all_players), len(sorted_gids)), dtype=np.float64)
+    tokens: List[str] = []
+    for col_j, (gid, members) in enumerate(edges):
+        for pu in members:
+            H[p_index[pu], col_j] = 1.0
+        tokens.append(f"{gid}:{','.join(members)}")
+    checksum = hashlib.sha256("|".join(tokens).encode("utf-8")).hexdigest()
+    return all_players, sorted_gids, H, checksum
+
+
+def compute_hypergraph_spectral_axis(
+    players: List[str],
+    H: np.ndarray,
+    num_iters: int = 60,
+) -> Dict[str, float]:
+    """稠密版度归一化 + 剥离平凡轴幂迭代（用于自检三项不变性校验）"""
+    n_v, n_e = H.shape
+    if n_v < 3 or n_e < 1:
+        return {pu: 0.0 for pu in players}
+
+    dv = H.sum(axis=1)
+    de = H.sum(axis=0)
+    inv_sqrt_dv = 1.0 / np.sqrt(np.maximum(dv, 1.0))
+    inv_de = 1.0 / np.maximum(de, 1.0)
+    sqrt_dv = np.sqrt(np.maximum(dv, 1.0))
+    phi1 = sqrt_dv / max(1e-12, float(np.linalg.norm(sqrt_dv)))
+
+    y = np.zeros(n_v, dtype=np.float64)
+    for i, pu in enumerate(players):
+        h_int = int(hashlib.md5(pu.encode("utf-8")).hexdigest()[:8], 16)
+        y[i] = (h_int / 4294967295.0) - 0.5
+    y = y - float(np.dot(phi1, y)) * phi1
+    norm_y = float(np.linalg.norm(y))
+    if norm_y < 1e-12:
+        return {pu: 0.0 for pu in players}
+    y /= norm_y
+
+    for _ in range(num_iters):
+        edge_means = inv_de * (H.T @ (inv_sqrt_dv * y))
+        y_next = 0.5 * y + 0.5 * (inv_sqrt_dv * (H @ edge_means))
+        y_next = y_next - float(np.dot(phi1, y_next)) * phi1
+        nrm = float(np.linalg.norm(y_next))
+        if nrm < 1e-12:
+            break
+        y_next /= nrm
+        if float(np.linalg.norm(y_next - y)) < 1e-10:
+            y = y_next
+            break
+        y = y_next
+
+    axis = inv_sqrt_dv * y
+    std_a = float(np.std(axis))
+    axis = (axis - float(np.mean(axis))) / std_a if std_a > 1e-12 else axis - float(np.mean(axis))
+    if abs(float(axis[0])) > 1e-9 and axis[0] < 0:
+        axis = -axis
+    return {players[i]: float(axis[i]) for i in range(n_v)}
+
+
+# ---------------- 生产核心：稀疏 2-Core 超图谱分解 + 纯胜负 1 比特定向 ----------------
+def extract_largest_connected_component(
+    edge_rows: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]],
+) -> List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]:
+    """并查集提取最大连通超图 (LCC)"""
+    if not edge_rows:
+        return []
+    parent: Dict[str, str] = {}
+
+    def find(x: str) -> str:
+        root = x
+        while parent.get(root, root) != root:
+            root = parent.get(root, root)
+        cur = x
+        while parent.get(cur, cur) != root:
+            nxt = parent[cur]
+            parent[cur] = root
+            cur = nxt
+        return root
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for _gid, _gc, members, _w in edge_rows:
+        if not members:
+            continue
+        first = members[0]
+        for other in members[1:]:
+            union(first, other)
+
+    comp_counts: Counter = Counter(find(m[0]) for _g, _gc, m, _w in edge_rows if m)
+    best_root = max(comp_counts, key=lambda r: comp_counts[r])
+    return [row for row in edge_rows if row[2] and find(row[2][0]) == best_root]
+
+
+def compute_hypergraph_spectral_axis_sparse(
+    edges: List[Tuple[str, ...]],
+    init_axis: Optional[Dict[str, float]] = None,
+    num_iters: int = 90,
+) -> Tuple[Dict[str, float], float]:
+    """
+    稀疏向量化 2-Core 超图谱分解（生产主算法）：
+    1. 仅在 2-Core 骨干 (d_v >= 2) 上跑度归一化 + 正交剥离平凡轴幂迭代提取第二特征向量 v_2 与 λ_2；
+    2. 不在 2-Core 的度=1 边缘叶子直接投射到所在超边内骨干节点的均值，根除 1/λ_2 放大甩飞；
+    3. 全程不读胜负、不读排位、不读蓝红分队，仅由签到表拓扑唯一决定。
+    """
+    clean_edges = [tuple(sorted(set(e))) for e in edges if len(e) >= 2]
+    if not clean_edges:
+        return {}, 0.0
+
+    # 提取 2-Core 骨干（迭代剔除度 < 2 节点，若过小则回退全图）
+    deg: Counter = Counter(u for e in clean_edges for u in e)
+    core_players: Set[str] = {u for u, c in deg.items() if c >= 2}
+    if len(core_players) >= 5:
+        core_edges: List[Tuple[str, ...]] = []
+        for e in clean_edges:
+            ce = tuple(u for u in e if u in core_players)
+            if len(ce) >= 2:
+                core_edges.append(ce)
+        if len(core_edges) < 3:
+            core_edges = clean_edges
+            core_players = set(deg.keys())
+        else:
+            core_players = {u for e in core_edges for u in e}
+    else:
+        core_edges = clean_edges
+        core_players = set(deg.keys())
+
+    players = sorted(core_players)
+    n_v = len(players)
+    n_e = len(core_edges)
+    if n_v < 3 or n_e < 1:
+        return {u: 0.0 for u in deg}, 0.0
+
+    idx = {p: i for i, p in enumerate(players)}
+    rows_a = np.fromiter((idx[p] for e in core_edges for p in e), dtype=np.int64)
+    cols_a = np.fromiter((j for j, e in enumerate(core_edges) for _ in e), dtype=np.int64)
+    dv = np.bincount(rows_a, minlength=n_v).astype(np.float64)
+    de = np.bincount(cols_a, minlength=n_e).astype(np.float64)
+    inv_sqrt_dv = 1.0 / np.sqrt(np.maximum(dv, 1.0))
+    sqrt_dv = np.sqrt(np.maximum(dv, 1.0))
+    phi1 = sqrt_dv / max(1e-12, float(np.linalg.norm(sqrt_dv)))
+
+    # 确定性初值或热启动（来自全图解）
+    if init_axis is not None:
+        x_init = np.array([float(init_axis.get(p, 0.0)) for p in players], dtype=np.float64)
+        y = sqrt_dv * x_init
+    else:
+        y = np.zeros(n_v, dtype=np.float64)
+        for i, pu in enumerate(players):
+            h_int = int(hashlib.md5(pu.encode("utf-8")).hexdigest()[:8], 16)
+            y[i] = (h_int / 4294967295.0) - 0.5
+
+    y = y - float(np.dot(phi1, y)) * phi1
+    nrm = float(np.linalg.norm(y))
+    if nrm < 1e-12:
+        for i, pu in enumerate(players):
+            h_int = int(hashlib.md5(pu.encode("utf-8")).hexdigest()[:8], 16)
+            y[i] = (h_int / 4294967295.0) - 0.5
+        y = y - float(np.dot(phi1, y)) * phi1
+        nrm = float(np.linalg.norm(y))
+        if nrm < 1e-12:
+            return {u: 0.0 for u in deg}, 0.0
+    y /= nrm
+
+    lam2 = 0.0
+    for _ in range(num_iters):
+        x_sc = inv_sqrt_dv * y
+        edge_means = np.bincount(cols_a, weights=x_sc[rows_a], minlength=n_e) / de
+        ay = inv_sqrt_dv * np.bincount(rows_a, weights=edge_means[cols_a], minlength=n_v)
+        lam2 = float(np.dot(y, ay))
+        # 超图算子 M M^T 严格半正定 (特征值 >= 0)，去掉多余的 0.5*I 减速平移让收敛翻倍
+        y_next = ay - float(np.dot(phi1, ay)) * phi1
+        nn = float(np.linalg.norm(y_next))
+        if nn < 1e-12:
+            break
+        y_next /= nn
+        if float(np.linalg.norm(y_next - y)) < 1e-8:
+            y = y_next
+            break
+        y = y_next
+
+    axis_vec = inv_sqrt_dv * y
+    std_a = float(np.std(axis_vec))
+    if std_a > 1e-12:
+        axis_vec = (axis_vec - float(np.mean(axis_vec))) / std_a
+    else:
+        axis_vec = axis_vec - float(np.mean(axis_vec))
+
+    if abs(float(axis_vec[0])) > 1e-9 and axis_vec[0] < 0:
+        axis_vec = -axis_vec
+
+    axis_map: Dict[str, float] = {players[i]: float(axis_vec[i]) for i in range(n_v)}
+
+    # 边缘度=1 叶子节点：直接投射至所在超边内骨干节点的均值（不参与谱求解，绝不甩飞）
+    leaf_accum: Dict[str, List[float]] = {}
+    for e in clean_edges:
+        core_vals = [axis_map[u] for u in e if u in axis_map]
+        if not core_vals:
+            continue
+        em = float(sum(core_vals)) / len(core_vals)
+        for u in e:
+            if u not in axis_map:
+                leaf_accum.setdefault(u, []).append(em)
+    for u, vals in leaf_accum.items():
+        axis_map[u] = float(sum(vals)) / len(vals)
+    for u in deg:
+        axis_map.setdefault(u, 0.0)
+
+    return axis_map, max(0.0, min(1.0, lam2))
+
+
+def orient_axis_by_wins_only(
+    axis: Dict[str, float],
+    edges_with_winners: List[Tuple[Tuple[str, ...], Tuple[str, ...]]],
+) -> Tuple[Dict[str, float], int, float]:
+    """
+    纯胜负 1 比特定向（严格对齐原版：全程不看排位，仅请胜负回来定正负号）。
+    计算每场有效对局中 (胜方谱均值 - 败方谱均值)，返回 (定向后的轴, +1/-1, t统计量)。
+    """
+    diffs: List[float] = []
+    for members, winners in edges_with_winners:
+        if not winners:
+            continue
+        wset = set(winners)
+        wv = [axis[u] for u in members if u in wset and u in axis]
+        lv = [axis[u] for u in members if u not in wset and u in axis]
+        if wv and lv:
+            diffs.append(float(sum(wv) / len(wv) - sum(lv) / len(lv)))
+
+    if not diffs:
+        return dict(axis), 1, 0.0
+
+    arr = np.asarray(diffs, dtype=np.float64)
+    mean_d = float(np.mean(arr))
+    std_d = float(np.std(arr))
+    t_stat = mean_d / (std_d / math.sqrt(len(arr)) + 1e-12) if len(arr) >= 2 else (1.0 if mean_d >= 0 else -1.0)
+    flip = -1 if mean_d < 0 else 1
+    if flip == -1:
+        return ({u: -v for u, v in axis.items()}, -1, float(-t_stat))
+    return (dict(axis), 1, float(t_stat))
+
+
+def _align_axis_to_reference(
+    sub_axis: Dict[str, float], ref_axis: Dict[str, float]
+) -> Dict[str, float]:
+    """5 折子图重解对齐全图已定向谱轴符号，防止单折胜负噪声翻号造成假性抖动"""
+    common = [u for u in sub_axis if u in ref_axis]
+    if len(common) < 3:
+        return sub_axis
+    s_vec = np.array([sub_axis[u] for u in common], dtype=np.float64)
+    r_vec = np.array([ref_axis[u] for u in common], dtype=np.float64)
+    dot_val = float(np.dot(s_vec - np.mean(s_vec), r_vec - np.mean(r_vec)))
+    if dot_val < 0:
+        return {u: -v for u, v in sub_axis.items()}
+    return sub_axis
+
+
+def _solve_sparse_2core_int(
+    rows: np.ndarray,
+    cols: np.ndarray,
+    n_players: int,
+    n_edges: int,
+    init_vec: Optional[np.ndarray] = None,
+    seed: int = 42,
+    num_iters: int = 220,
+    tol: float = 1e-7,
+) -> Tuple[np.ndarray, float]:
+    """
+    紧凑 int32 稀疏数组上的无平移 2-Core 超图谱分解核：
+    - 仅在度 >= 2 骨干玩家及包含 >= 2 骨干玩家的超边上迭代；
+    - 去掉 0.5*I 减速平移，直接做 M M^T 正交剥离平凡轴幂迭代；
+    - 度 = 1 叶子节点投射到所在超边骨干均值，无 1/lambda2 放大。
+    返回: (全体 n_players 的 float64 轴向量, 瑞利商 lambda2)
+    """
+    if n_players < 3 or n_edges < 1 or rows.size == 0:
+        return np.zeros(n_players, dtype=np.float64), 0.0
+
+    dv_all = np.bincount(rows, minlength=n_players)
+    is_core_u = dv_all >= 2
+    if int(np.sum(is_core_u)) >= 5:
+        keep_inc = is_core_u[rows]
+        c_rows_raw = rows[keep_inc]
+        c_cols_raw = cols[keep_inc]
+        de_core = np.bincount(c_cols_raw, minlength=n_edges)
+        keep_edge = de_core >= 2
+        if int(np.sum(keep_edge)) >= 3:
+            keep_inc2 = keep_edge[c_cols_raw]
+            c_rows_old = c_rows_raw[keep_inc2]
+            c_cols_old = c_cols_raw[keep_inc2]
+        else:
+            c_rows_old, c_cols_old = rows, cols
+    else:
+        c_rows_old, c_cols_old = rows, cols
+
+    # 重排为紧凑连续下标 [0..n_c-1] 与 [0..m_c-1]
+    used_u, c_rows = np.unique(c_rows_old, return_inverse=True)
+    used_e, c_cols = np.unique(c_cols_old, return_inverse=True)
+    n_c = int(used_u.size)
+    m_c = int(used_e.size)
+    if n_c < 3 or m_c < 1:
+        return np.zeros(n_players, dtype=np.float64), 0.0
+
+    dv = np.bincount(c_rows, minlength=n_c).astype(np.float64)
+    de = np.bincount(c_cols, minlength=m_c).astype(np.float64)
+    inv_sqrt_dv = 1.0 / np.sqrt(np.maximum(dv, 1.0))
+    sqrt_dv = np.sqrt(np.maximum(dv, 1.0))
+    phi1 = sqrt_dv / max(1e-12, float(np.linalg.norm(sqrt_dv)))
+
+    if init_vec is not None:
+        y = sqrt_dv * init_vec[used_u]
+    else:
+        rng = np.random.default_rng(seed)
+        y = rng.standard_normal(n_c)
+
+    y = y - float(np.dot(phi1, y)) * phi1
+    nrm = float(np.linalg.norm(y))
+    if nrm < 1e-12:
+        rng = np.random.default_rng(seed + 101)
+        y = rng.standard_normal(n_c)
+        y = y - float(np.dot(phi1, y)) * phi1
+        nrm = float(np.linalg.norm(y))
+        if nrm < 1e-12:
+            return np.zeros(n_players, dtype=np.float64), 0.0
+    y /= nrm
+
+    lam2 = 0.0
+    for _ in range(num_iters):
+        x_sc = inv_sqrt_dv * y
+        edge_means = np.bincount(c_cols, weights=x_sc[c_rows], minlength=m_c) / de
+        ay = inv_sqrt_dv * np.bincount(c_rows, weights=edge_means[c_cols], minlength=n_c)
+        lam2 = float(np.dot(y, ay))
+        y_next = ay - float(np.dot(phi1, ay)) * phi1
+        nn = float(np.linalg.norm(y_next))
+        if nn < 1e-12:
+            break
+        y_next /= nn
+        if float(np.linalg.norm(y_next - y)) < tol:
+            y = y_next
+            break
+        y = y_next
+
+    ax_c = inv_sqrt_dv * y
+    std_a = float(np.std(ax_c))
+    if std_a > 1e-12:
+        ax_c = (ax_c - float(np.mean(ax_c))) / std_a
+    else:
+        ax_c = ax_c - float(np.mean(ax_c))
+    if abs(float(ax_c[0])) > 1e-9 and ax_c[0] < 0:
+        ax_c = -ax_c
+
+    full_ax = np.zeros(n_players, dtype=np.float64)
+    has_core = np.zeros(n_players, dtype=np.bool_)
+    full_ax[used_u] = ax_c
+    has_core[used_u] = True
+
+    # 边缘度=1 叶子节点向量化投射至所在超边骨干均值
+    in_core_inc = has_core[rows]
+    core_sum_e = np.bincount(cols, weights=np.where(in_core_inc, full_ax[rows], 0.0), minlength=n_edges)
+    core_cnt_e = np.bincount(cols, weights=in_core_inc.astype(np.float64), minlength=n_edges)
+    valid_e = core_cnt_e > 0
+    e_mean = np.zeros(n_edges, dtype=np.float64)
+    e_mean[valid_e] = core_sum_e[valid_e] / core_cnt_e[valid_e]
+
+    leaf_inc = (~has_core[rows]) & valid_e[cols]
+    if np.any(leaf_inc):
+        l_rows = rows[leaf_inc]
+        l_cols = cols[leaf_inc]
+        l_sum = np.bincount(l_rows, weights=e_mean[l_cols], minlength=n_players)
+        l_cnt = np.bincount(l_rows, minlength=n_players)
+        has_leaf = (~has_core) & (l_cnt > 0)
+        full_ax[has_leaf] = l_sum[has_leaf] / l_cnt[has_leaf]
+
+    return full_ax, max(0.0, min(1.0, lam2))
+
+
+def _vectorized_orient_by_wins(
+    axis: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    is_winner: np.ndarray,
+    n_edges: int,
+) -> Tuple[np.ndarray, int, float]:
+    """向量化纯胜负 1 比特定向（零排位参与）"""
+    w_mask = is_winner.astype(np.bool_)
+    l_mask = ~w_mask
+    vals = axis[rows]
+    w_cnt = np.bincount(cols[w_mask], minlength=n_edges)
+    l_cnt = np.bincount(cols[l_mask], minlength=n_edges)
+    valid = (w_cnt > 0) & (l_cnt > 0)
+    if not np.any(valid):
+        return axis, 1, 0.0
+    w_sum = np.bincount(cols[w_mask], weights=vals[w_mask], minlength=n_edges)
+    l_sum = np.bincount(cols[l_mask], weights=vals[l_mask], minlength=n_edges)
+    diffs = (w_sum[valid] / w_cnt[valid]) - (l_sum[valid] / l_cnt[valid])
+    mean_d = float(np.mean(diffs))
+    std_d = float(np.std(diffs))
+    t_stat = mean_d / (std_d / math.sqrt(int(diffs.size)) + 1e-12) if diffs.size >= 2 else (1.0 if mean_d >= 0 else -1.0)
+    if mean_d < 0:
+        return -axis, -1, float(-t_stat)
+    return axis, 1, float(t_stat)
+
+
+def _scores_from_axis_subset(axis: np.ndarray, active_idx: np.ndarray) -> np.ndarray:
+    """按活跃节点等权经验百分位 + 半格修正查固定尺子映射海斗分（向量化）"""
+    n = int(active_idx.size)
+    out = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return out
+    vals = axis[active_idx]
+    order_desc = np.argsort(-vals, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[order_desc] = np.arange(n, dtype=np.float64)
+    top_pcts = ((ranks + 0.5) / float(n)) * 100.0
+    for i in range(n):
+        out[i] = haidou_score_from_top_percent(float(top_pcts[i]))
+    return out
+
+
+def _align_axis_vec(sub_ax: np.ndarray, ref_ax: np.ndarray, active_idx: np.ndarray) -> np.ndarray:
+    if active_idx.size < 3:
+        return sub_ax
+    sv = sub_ax[active_idx]
+    rv = ref_ax[active_idx]
+    dot_val = float(np.dot(sv - float(np.mean(sv)), rv - float(np.mean(rv))))
+    return -sub_ax if dot_val < 0 else sub_ax
+
+
+def _compute_lcc_int(
+    rows: np.ndarray, cols: np.ndarray, n_players: int, n_edges: int
+) -> Tuple[np.ndarray, float]:
+    """整数数组上的极速并查集求最大连通超图 (LCC) 边掩码与占比"""
+    parent = np.arange(n_players, dtype=np.int32)
+
+    def find(x: int) -> int:
+        r = x
+        while parent[r] != r:
+            r = int(parent[r])
+        c = x
+        while parent[c] != r:
+            nxt = int(parent[c])
+            parent[c] = r
+            c = nxt
+        return r
+
+    # 切出每条超边的首节点进行合并
+    first_u = np.full(n_edges, -1, dtype=np.int32)
+    rows_l = rows.tolist()
+    cols_l = cols.tolist()
+    for u, e in zip(rows_l, cols_l):
+        fu = int(first_u[e])
+        if fu == -1:
+            first_u[e] = u
+        else:
+            ru, rf = find(u), find(fu)
+            if ru != rf:
+                parent[ru] = rf
+
+    roots = np.empty(n_edges, dtype=np.int32)
+    comp_cnt: Dict[int, int] = {}
+    for e in range(n_edges):
+        fu = int(first_u[e])
+        if fu == -1:
+            roots[e] = -1
+            continue
+        r = find(fu)
+        roots[e] = r
+        comp_cnt[r] = comp_cnt.get(r, 0) + 1
+
+    if not comp_cnt:
+        return np.zeros(n_edges, dtype=np.bool_), 0.0
+    best_r = max(comp_cnt, key=lambda k: comp_cnt[k])
+    keep_edge = roots == best_r
+    lcc_ratio = float(comp_cnt[best_r]) / max(1, n_edges)
+    return keep_edge, lcc_ratio
+
+
+def _axes_to_percentile_scores(axis_map: Dict[str, float], active_players: List[str]) -> Dict[str, float]:
+    """硬规矩②：按人等权排序 + (r - 0.5)/N 半格修正，直接查固定刻度尺出分"""
+    n = len(active_players)
+    if n == 0:
+        return {}
+    ranked = sorted(active_players, key=lambda u: axis_map.get(u, 0.0), reverse=True)
+    out: Dict[str, float] = {}
+    for rank_idx, pu in enumerate(ranked):
+        top_pct = ((rank_idx + 0.5) / float(n)) * 100.0
+        out[pu] = haidou_score_from_top_percent(top_pct)
+    return out
+
+
+# ---------------- 数据结构 ----------------
+@dataclass
+class PlayerEstimate:
+    display_name: str
+    hero_name: str
+    team: str
+    is_self: bool
+    estimated_mmr: Optional[int]
+    ci_low: int = 0
+    ci_high: int = 0
+    confidence_label: str = "一般"
+    top_percent_text: str = ""
+    rank_text: str = ""
+    recent_games: int = 0
+    win_rate: float = 0.5
+    avg_kda: float = 3.0
+    hex_perf_score: float = 50.0
+    tag: str = ""
+    premade_label: str = ""
+    anchor_source: str = ""
+
+
+@dataclass
+class MatchMmrReport:
+    ally_avg_mmr: int
+    enemy_avg_mmr: int
+    ally_win_prob: float
+    summary_text: str
+    allies: List[PlayerEstimate] = field(default_factory=list)
+    enemies: List[PlayerEstimate] = field(default_factory=list)
+
+
+@dataclass
+class MatchParticipantRow:
+    puuid: str
+    display_name: str
+    hero_name: str
+    team_id: int
+    win: bool
+    kills: int
+    deaths: int
+    assists: int
+    kda_ratio: float
+    damage: int
+    damage_per_min: int
+    damage_share: float
+    kill_participation: float
+    taken: int
+    heal: int
+    hex_score: float
+    estimated_mmr: Optional[int] = None
+    has_direct_anchor: bool = False  # True = 冻结快照/已锁定正式分；False = 初估或未入快照
+    augments: List[str] = field(default_factory=list)
+    items: List[str] = field(default_factory=list)
+    is_target: bool = False
+
+
+@dataclass
+class AnalyzedMatchRecord:
+    game_id: int
+    mode_label: str
+    time_str: str
+    duration_str: str
+    my_row: MatchParticipantRow
+    blue_avg_mmr: Optional[int] = None
+    red_avg_mmr: Optional[int] = None
+    ally_avg_mmr: Optional[int] = None
+    enemy_avg_mmr: Optional[int] = None
+    blue_scored_count: int = 0
+    red_scored_count: int = 0
+    is_mvp: bool = False
+    team_100: List[MatchParticipantRow] = field(default_factory=list)
+    team_200: List[MatchParticipantRow] = field(default_factory=list)
+
+
+@dataclass
+class PlayerProfileAnalysis:
+    puuid: str
+    display_name: str
+    region: str
+    estimate: PlayerEstimate
+    total_matches: int
+    aram_eval_matches: int
+    hypergraph_edges: int
+    hypergraph_players: int
+    wins: int
+    losses: int
+    win_rate: float
+    avg_kda: float
+    avg_kp: float
+    avg_dmg_share: float
+    avg_hex_score: float
+    lobby_rank_text: str = ""
+    frequent_mates: List[str] = field(default_factory=list)
+    top_heroes: List[Tuple[str, int, int, float]] = field(default_factory=list)
+    matches: List[AnalyzedMatchRecord] = field(default_factory=list)
+
+
+class MmrEstimator:
+    """100% 纯无监督超图谱分解估分器（全程零排位分参与、零排位接口调用）"""
+
+    def __init__(self, store: HexDataStore, lcu: LcuConnector):
+        self.store = store
+        self.lcu = lcu
+        self._lock = threading.RLock()
+        self._meta_cache: Dict[str, dict] = {}
+        self._axes_cache: Dict[str, Dict[str, float]] = {}
+        self._sorted_axes_np: Dict[str, np.ndarray] = {}
+
+    def _sync_lcu_augments_once(self) -> None:
+        extra = self.lcu.fetch_cherry_augments_map()
+        if extra:
+            self.store.register_extra_augments(extra)
+
+    def _invalidate_mem_snapshot(self, reg: str) -> None:
+        with self._lock:
+            self._meta_cache.pop(reg, None)
+            self._axes_cache.pop(reg, None)
+            self._sorted_axes_np.pop(reg, None)
+
+    def _ensure_snapshot_loaded(self, reg: str) -> Tuple[Optional[dict], Dict[str, float], np.ndarray]:
+        with self._lock:
+            meta = self._meta_cache.get(reg)
+            if meta is not None and reg in self._axes_cache and reg in self._sorted_axes_np:
+                return meta, self._axes_cache[reg], self._sorted_axes_np[reg]
+
+        meta = self.lcu.cache_db.get_snapshot_meta(reg)
+        if meta is None:
+            return None, {}, np.empty(0, dtype=np.float64)
+        axes_map = self.lcu.cache_db.load_all_snapshot_axes(reg)
+        sorted_arr = np.asarray(meta.get("sorted_axes") or [], dtype=np.float64)
+        if sorted_arr.size == 0 and axes_map:
+            sorted_arr = np.sort(np.asarray(list(axes_map.values()), dtype=np.float64))
+        with self._lock:
+            self._meta_cache[reg] = meta
+            self._axes_cache[reg] = axes_map
+            self._sorted_axes_np[reg] = sorted_arr
+        return meta, axes_map, sorted_arr
+
+    # ---------------- 全服无监督谱快照重建（流式 int32，无 20 万硬上限） ----------------
+    def rebuild_region_snapshot(self, region: str = "HN1") -> dict:
+        """
+        v1.1 流式 int32 无监督谱分解快照重建：
+        1. 迁移旧数据、清理 >30 天过期局，流式读入本服全部近 30 天海克斯大乱斗超边（无 20 万截断）；
+        2. 构建紧凑 int32 稀疏数组 (100 万场仅占 ~80MB)，求 LCC 连通占比；
+        3. 在 2-Core 骨干上用双独立初值跑无平移幂迭代，校验双初值收敛一致性 axis_agreement；
+        4. 向量化纯胜负 1 比特定向 + 按活跃玩家 (>=3 场) 等权经验百分位查固定尺子；
+        5. 在紧凑 int32 数组上执行真实整图 5 折超边重采样（热启动 + 内积对齐符号）计算真实抖动区间；
+        6. 原子冻结保存至 spectral_snapshot_v1 与 spectral_snapshot_meta。
+        """
+        reg = (region or "HN1").upper()
+        cutoff_ms = int(time.time() * 1000) - _ACTIVE_WINDOW_MS
+        self.lcu.cache_db.migrate_legacy_games_to_hyperedges(reg)
+        self.lcu.cache_db.prune_expired_hyperedges(reg, cutoff_ms)
+
+        # 流式读取全部近 30 天海克斯大乱斗超边 -> 紧凑 int32 数组
+        pu_to_id: Dict[str, int] = {}
+        id_to_pu: List[str] = []
+        rows_arr = array("i")
+        cols_arr = array("i")
+        win_arr = array("B")
+        edge_gids_arr = array("q")
+        n_edges = 0
+
+        for gid, _gc, m_csv, w_csv in self.lcu.cache_db.iter_recent_hyperedges(reg, cutoff_ms):
+            members = [x for x in str(m_csv).split(",") if x]
+            if len(members) < 6:
+                continue
+            wset = {x for x in str(w_csv).split(",") if x} if w_csv else set()
+            eid = n_edges
+            n_edges += 1
+            edge_gids_arr.append(int(gid))
+            for pu in members:
+                uid = pu_to_id.get(pu)
+                if uid is None:
+                    uid = len(id_to_pu)
+                    pu_to_id[pu] = uid
+                    id_to_pu.append(pu)
+                rows_arr.append(uid)
+                cols_arr.append(eid)
+                win_arr.append(1 if pu in wset else 0)
+
+        pu_to_id.clear()
+        n_players = len(id_to_pu)
+        if n_edges == 0 or n_players < 3:
+            return {
+                "region": reg,
+                "built_at": int(time.time()),
+                "total_edges": 0,
+                "total_players": 0,
+                "scored_players": 0,
+                "lambda2": 0.0,
+                "win_t_stat": 0.0,
+                "lcc_ratio": 0.0,
+                "axis_agreement": 0.0,
+            }
+
+        rows_np = np.frombuffer(rows_arr, dtype=np.int32)
+        cols_np = np.frombuffer(cols_arr, dtype=np.int32)
+        win_np = np.frombuffer(win_arr, dtype=np.uint8)
+        gids_np = np.frombuffer(edge_gids_arr, dtype=np.int64)
+
+        # LCC 最大连通分量提取
+        lcc_edge_mask, lcc_ratio = _compute_lcc_int(rows_np, cols_np, n_players, n_edges)
+        n_lcc_edges = int(np.sum(lcc_edge_mask))
+        if n_lcc_edges < n_edges:
+            inc_mask = lcc_edge_mask[cols_np]
+            rows_np = rows_np[inc_mask]
+            old_cols = cols_np[inc_mask]
+            win_np = win_np[inc_mask]
+            gids_np = gids_np[lcc_edge_mask]
+            # 重新映射连续 edge_id
+            edge_remap = np.full(n_edges, -1, dtype=np.int32)
+            edge_remap[lcc_edge_mask] = np.arange(n_lcc_edges, dtype=np.int32)
+            cols_np = edge_remap[old_cols]
+            n_edges = n_lcc_edges
+
+        # 压缩到 LCC 实际出现过的玩家下标
+        used_u, rows_np = np.unique(rows_np, return_inverse=True)
+        rows_np = rows_np.astype(np.int32, copy=False)
+        id_to_pu = [id_to_pu[int(u)] for u in used_u]
+        n_players = len(id_to_pu)
+        dv_all = np.bincount(rows_np, minlength=n_players)
+        active_idx = np.flatnonzero(dv_all >= 3)
+
+        # 双初值无平移稀疏 2-Core 谱分解（检测收敛一致性）
+        raw_axis_a, lam2 = _solve_sparse_2core_int(rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220)
+        raw_axis_b, _ = _solve_sparse_2core_int(rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220)
+        axis_agreement = 0.0
+        if active_idx.size >= 3:
+            va = raw_axis_a[active_idx]
+            vb = raw_axis_b[active_idx]
+            sa, sb = float(np.std(va)), float(np.std(vb))
+            if sa > 1e-12 and sb > 1e-12:
+                axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1]))
+        del raw_axis_b
+
+        full_axis, _flip, win_t = _vectorized_orient_by_wins(raw_axis_a, rows_np, cols_np, win_np, n_edges)
+        pt_scores_arr = _scores_from_axis_subset(full_axis, active_idx)
+
+        # 真实整图 5 折超边重采样（紧凑 int32 数组切片 + 热启动无平移迭代）
+        fold_scores_mat: List[np.ndarray] = []
+        if n_edges >= 15 and active_idx.size >= 5:
+            mod_gids = gids_np % 5
+            for fold in range(5):
+                sub_e_mask = mod_gids != fold
+                n_sub_e = int(np.sum(sub_e_mask))
+                if n_sub_e < 5:
+                    continue
+                sub_inc = sub_e_mask[cols_np]
+                s_rows = rows_np[sub_inc]
+                e_remap = np.full(n_edges, -1, dtype=np.int32)
+                e_remap[sub_e_mask] = np.arange(n_sub_e, dtype=np.int32)
+                s_cols = e_remap[cols_np[sub_inc]]
+                sub_raw, _ = _solve_sparse_2core_int(
+                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6
+                )
+                sub_aligned = _align_axis_vec(sub_raw, full_axis, active_idx)
+                fold_scores_mat.append(_scores_from_axis_subset(sub_aligned, active_idx))
+
+        # 组装快照条目（活跃玩家 >=3 给分，边缘玩家仅存 axis_val 供 Nyström 投影）
+        active_pos_map = {int(uid): pos for pos, uid in enumerate(active_idx.tolist())}
+        if fold_scores_mat:
+            fmat = np.vstack(fold_scores_mat)  # (n_folds, n_active)
+            f_spread = np.ptp(fmat, axis=0)
+            f_std = np.std(fmat, axis=0)
+        else:
+            f_spread = None
+            f_std = None
+
+        entries: List[Tuple[str, float, Optional[int], int, int, str, int]] = []
+        scored_cnt = 0
+        for uid, pu in enumerate(id_to_pu):
+            gcnt = int(dv_all[uid])
+            ax_val = float(full_axis[uid])
+            apos = active_pos_map.get(uid)
+            if apos is None or gcnt < 3:
+                entries.append((pu, ax_val, None, 0, 0, "较少", gcnt))
+                continue
+
+            pt_mmr = int(round(float(pt_scores_arr[apos])))
+            if f_spread is not None and f_std is not None:
+                if float(f_spread[apos]) > 950.0:
+                    entries.append((pu, ax_val, None, 0, 0, "抖动过大", gcnt))
+                    continue
+                sample_floor = max(35.0, 185.0 / math.sqrt(max(3.0, float(gcnt))))
+                half_w = int(round(max(sample_floor, float(f_std[apos]) * 1.85)))
+            else:
+                half_w = int(round(210.0 / math.sqrt(max(3.0, float(gcnt)))))
+            half_w = min(380, max(30, half_w))
+            lo = max(100, pt_mmr - half_w)
+            hi = pt_mmr + half_w
+
+            if gcnt >= 20 and half_w <= 95:
+                conf = "较充足"
+            elif gcnt >= 8 and half_w <= 165:
+                conf = "一般"
+            else:
+                conf = "较少"
+            entries.append((pu, ax_val, pt_mmr, lo, hi, conf, gcnt))
+            scored_cnt += 1
+
+        # 保存全服有序谱轴（最多等距抽样 20,000 点，用于新面孔 Nyström 二分分位查找）
+        active_axes_sorted = np.sort(full_axis[active_idx]) if active_idx.size > 0 else np.empty(0, dtype=np.float64)
+        if active_axes_sorted.size > 20000:
+            pick_idx = np.linspace(0, active_axes_sorted.size - 1, 20000).astype(np.int64)
+            stored_axes = [round(float(x), 6) for x in active_axes_sorted[pick_idx]]
+        else:
+            stored_axes = [round(float(x), 6) for x in active_axes_sorted]
+
+        meta = {
+            "region": reg,
+            "built_at": int(time.time()),
+            "total_edges": int(n_edges),
+            "total_players": int(n_players),
+            "scored_players": int(scored_cnt),
+            "lambda2": round(float(lam2), 5),
+            "win_t_stat": round(float(win_t), 3),
+            "lcc_ratio": round(float(lcc_ratio), 4),
+            "axis_agreement": round(float(axis_agreement), 4),
+            "sorted_axes": stored_axes,
+        }
+        self.lcu.cache_db.save_spectral_snapshot(reg, meta, entries)
+        self._invalidate_mem_snapshot(reg)
+        return meta
+
+    def _axis_val_to_mmr(self, sorted_axes: np.ndarray, x_val: float) -> int:
+        """在冻结的全服有序谱轴上二分查找经验百分位，查固定尺子映射海斗分"""
+        n = int(sorted_axes.size)
+        if n == 0:
+            return 1367
+        pos_asc = int(np.searchsorted(sorted_axes, float(x_val), side="right"))
+        rank_from_top = n - pos_asc
+        top_pct = ((rank_from_top + 0.5) / float(n)) * 100.0
+        return int(round(haidou_score_from_top_percent(top_pct)))
+
+    def _build_source_note(self, base: str, meta: Optional[dict]) -> str:
+        if not meta:
+            return base
+        total_e = int(meta.get("total_edges") or 0)
+        lam2 = float(meta.get("lambda2") or 0.0)
+        txt = f"{base} · 谱主轴 λ2={lam2:.3f}"
+        if total_e < _MIN_SNAPSHOT_EDGES_WARN:
+            txt += f"（当前库仅{total_e}场，建议后台采集≥1.5万场覆盖全分段）"
+        return txt
+
+    def _nystrom_project_player(
+        self,
+        reg: str,
+        puuid: str,
+        active_hex_games: List[dict],
+        axes_map: Dict[str, float],
+        sorted_axes: np.ndarray,
+        meta: Optional[dict],
+    ) -> CachedHaidouScore:
+        """尚未进入全服冻结快照的新面孔：用同局已知快照玩家的冻结谱坐标做 Nyström 投影定位"""
+        n_active = len(active_hex_games)
+        latest = self._latest_gid(active_hex_games)
+        if n_active < 3 or sorted_axes.size == 0 or not axes_map:
+            return CachedHaidouScore(
+                region=reg,
+                puuid=puuid,
+                display_name="",
+                mmr=None,
+                ci_low=0,
+                ci_high=0,
+                confidence_label="较少",
+                source_text=f"近30天活跃海斗仅 {n_active} 场（需至少3场才予估算）",
+                games_count=n_active,
+                latest_game_id=latest,
+                is_full_profile=True,
+            )
+
+        game_projs: List[float] = []
+        for g in active_hex_games:
+            pmap = self._extract_game_puuid_map(g)
+            peer_axes = [
+                axes_map[spu] for spu, _ in pmap.values()
+                if spu and spu != puuid and spu in axes_map
+            ]
+            if peer_axes:
+                game_projs.append(float(sum(peer_axes)) / len(peer_axes))
+
+        if not game_projs:
+            return CachedHaidouScore(
+                region=reg,
+                puuid=puuid,
+                display_name="",
+                mmr=None,
+                ci_low=0,
+                ci_high=0,
+                confidence_label="较少",
+                source_text="未与当前谱快照产生同局交集，建议采集后重建快照",
+                games_count=n_active,
+                latest_game_id=latest,
+                is_full_profile=True,
+            )
+
+        x_new = float(sum(game_projs)) / len(game_projs)
+        pt_mmr = self._axis_val_to_mmr(sorted_axes, x_new)
+
+        # 对投影局数做 5 折抖动评估
+        fold_mmrs: List[float] = []
+        if len(game_projs) >= 5:
+            for f in range(5):
+                sub = [v for i, v in enumerate(game_projs) if i % 5 != f]
+                fold_mmrs.append(float(self._axis_val_to_mmr(sorted_axes, sum(sub) / len(sub))))
+        if len(fold_mmrs) >= 3:
+            spread = max(fold_mmrs) - min(fold_mmrs)
+            if spread > 950.0:
+                return CachedHaidouScore(
+                    region=reg,
+                    puuid=puuid,
+                    display_name="",
+                    mmr=None,
+                    ci_low=0,
+                    ci_high=0,
+                    confidence_label="抖动过大",
+                    source_text=f"投影位置抖动过大(跨度{int(spread)}分)，暂不予给分",
+                    games_count=n_active,
+                    latest_game_id=latest,
+                    is_full_profile=True,
+                )
+            sample_floor = max(45.0, 210.0 / math.sqrt(max(3.0, float(n_active))))
+            half_w = int(round(max(sample_floor, float(np.std(fold_mmrs)) * 1.85)))
+        else:
+            half_w = int(round(220.0 / math.sqrt(max(3.0, float(n_active)))))
+        half_w = min(380, max(35, half_w))
+
+        conf = "一般" if (len(game_projs) >= 8 and half_w <= 170) else "较少"
+        src = self._build_source_note(f"Nyström 谱投影 ({len(game_projs)} 局匹配交集)", meta)
+        return CachedHaidouScore(
+            region=reg,
+            puuid=puuid,
+            display_name="",
+            mmr=pt_mmr,
+            ci_low=max(100, pt_mmr - half_w),
+            ci_high=pt_mmr + half_w,
+            confidence_label=conf,
+            source_text=src,
+            games_count=n_active,
+            latest_game_id=latest,
+            is_full_profile=True,
+        )
+
+    def _resolve_player_score(
+        self,
+        reg: str,
+        puuid: str,
+        display_name: str,
+        active_hex_games: List[dict],
+        meta: Optional[dict],
+        axes_map: Dict[str, float],
+        sorted_axes: np.ndarray,
+        force_refresh: bool = False,
+    ) -> CachedHaidouScore:
+        """统一入口：冻结快照优先（0 分差恒定），新面孔走 Nyström 谱投影并版本锁定"""
+        snap_hit = self.lcu.cache_db.get_snapshot_scores_batch(reg, [puuid]).get(puuid)
+        if snap_hit and (snap_hit["games_count"] >= 3 or snap_hit["mmr"] is not None):
+            total_e = int(meta.get("total_edges") or 0) if meta else 0
+            if snap_hit["mmr"] is not None:
+                base_txt = f"冻结全服谱快照 ({total_e} 局 / 近30天 {snap_hit['games_count']} 局)"
+            elif snap_hit["confidence_label"] == "抖动过大":
+                base_txt = "整图 5 折重解抖动过大，暂不予给分"
+            else:
+                base_txt = f"近30天活跃海斗仅 {snap_hit['games_count']} 场（需至少3场才予估算）"
+            return CachedHaidouScore(
+                region=reg,
+                puuid=puuid,
+                display_name=display_name,
+                mmr=snap_hit["mmr"],
+                ci_low=snap_hit["ci_low"],
+                ci_high=snap_hit["ci_high"],
+                confidence_label=snap_hit["confidence_label"],
+                source_text=self._build_source_note(base_txt, meta),
+                games_count=max(snap_hit["games_count"], len(active_hex_games)),
+                latest_game_id=self._latest_gid(active_hex_games),
+                is_full_profile=True,
+            )
+
+        latest = self._latest_gid(active_hex_games)
+        if not force_refresh:
+            locked = self.lcu.cache_db.get_spectral_scores_batch(reg, [puuid]).get(puuid)
+            if locked is not None and (not latest or locked.latest_game_id == latest):
+                return locked
+
+        proj = self._nystrom_project_player(reg, puuid, active_hex_games, axes_map, sorted_axes, meta)
+        proj.display_name = display_name
+        self.lcu.cache_db.put_spectral_score(proj)
+        return proj
+
+    def _ingest_games_to_hyperedges(self, reg: str, games: List[dict]) -> None:
+        rows = []
+        for g in games:
+            er = extract_hex_edge_from_game(g)
+            if er is not None:
+                rows.append(er)
+        if rows:
+            self.lcu.cache_db.put_hyperedges_batch(reg, rows)
+
+    def _ensure_region_snapshot_ready(self, reg: str) -> Tuple[Optional[dict], Dict[str, float], np.ndarray]:
+        meta, axes_map, sorted_axes = self._ensure_snapshot_loaded(reg)
+        if meta is None:
+            self.rebuild_region_snapshot(reg)
+            meta, axes_map, sorted_axes = self._ensure_snapshot_loaded(reg)
+        return meta, axes_map, sorted_axes
+
+    # ---------------- 通用工具 ----------------
+    def _calc_single_hex_score(
+        self, champ_id: str, dur_min: float, k: int, d: int, a: int, dmg: int, tkn: int, hel: int
+    ) -> float:
+        p_dmg = self.store.get_benchmark_percentile(champ_id, "damage", dmg / dur_min)
+        p_tkn = self.store.get_benchmark_percentile(champ_id, "taken", tkn / dur_min)
+        p_hel = self.store.get_benchmark_percentile(champ_id, "heal", hel / dur_min)
+        kda_single = (k + a) / max(1.0, float(d))
+        p_kda = min(96.0, max(12.0, 22.0 + kda_single * 14.0))
+        primary = max(p_dmg, p_tkn * 0.92, p_hel * 0.95)
+        return round(0.62 * primary + 0.38 * p_kda, 1)
+
+    @staticmethod
+    def _extract_game_puuid_map(g: dict) -> Dict[int, Tuple[str, str]]:
+        out: Dict[int, Tuple[str, str]] = {}
+        for ident in g.get("participantIdentities", []) or []:
+            pid = int(ident.get("participantId") or 0)
+            pl = ident.get("player") or {}
+            pu = str(pl.get("puuid") or "").strip()
+            gn = str(pl.get("gameName") or pl.get("riotIdGameName") or pl.get("summonerName") or "").strip()
+            tl = str(pl.get("tagLine") or pl.get("riotIdTagline") or "").strip()
+            disp = f"{gn}#{tl}" if (gn and tl) else (gn or f"玩家{pid}")
+            if pid:
+                out[pid] = (pu, disp)
+        return out
+
+    @staticmethod
+    def _filter_recent_30d_hex_aram(games: List[dict], ref_now_ms: Optional[int] = None) -> List[dict]:
+        """硬规矩① + 严格仅限海克斯大乱斗 (KIWI / queueId=2400)"""
+        cutoff = (ref_now_ms if ref_now_ms is not None else int(time.time() * 1000)) - _ACTIVE_WINDOW_MS
+        return [
+            g for g in games
+            if is_hex_aram_game(g)
+            and int(g.get("gameDuration") or 0) >= 240
+            and (int(g.get("gameCreation") or 0) == 0 or int(g.get("gameCreation") or 0) >= cutoff)
+        ]
+
+    @staticmethod
+    def _latest_gid(games: List[dict]) -> int:
+        best = max(games, key=lambda g: (int(g.get("gameCreation") or 0), int(g.get("gameId") or 0)), default=None)
+        return int(best.get("gameId") or 0) if best else 0
+
+    def _find_frequent_allies(
+        self, my_puuid: str, games: List[dict], min_coplay: int = 3
+    ) -> Tuple[Set[str], List[str], List[Tuple[str, str, int]]]:
+        counts: Dict[str, int] = {}
+        names: Dict[str, str] = {}
+        for g in games:
+            pid_map = self._extract_game_puuid_map(g)
+            my_tid = None
+            for part in g.get("participants", []) or []:
+                pu, _ = pid_map.get(int(part.get("participantId") or 0), ("", ""))
+                if pu == my_puuid:
+                    my_tid = part.get("teamId")
+                    break
+            for part in g.get("participants", []) or []:
+                other_pu, disp = pid_map.get(int(part.get("participantId") or 0), ("", ""))
+                if other_pu and other_pu != my_puuid and (my_tid is None or part.get("teamId") == my_tid):
+                    counts[other_pu] = counts.get(other_pu, 0) + 1
+                    if disp and not disp.startswith("玩家"):
+                        names[other_pu] = disp
+        sorted_mates = sorted(
+            [(pu, names.get(pu, "队友"), c) for pu, c in counts.items() if c >= min_coplay],
+            key=lambda x: (-x[2], x[0]),
+        )
+        friend_puuids = {pu for pu, _, _ in sorted_mates}
+        mate_labels = [f"{nm}(≥{c}场)" for _, nm, c in sorted_mates[:4]]
+        return friend_puuids, mate_labels, sorted_mates
+
+    @staticmethod
+    def _classify_haidou_tag(mmr: Optional[int]) -> str:
+        if mmr is None:
+            return "样本不足"
+        if mmr >= 2800:
+            return "前1%高分"
+        if mmr >= 2400:
+            return "前5%强手"
+        if mmr >= 1950:
+            return "中高分段"
+        if mmr >= 1350:
+            return "主流分段"
+        return "休闲分段"
+
+    def _detect_session_premades(
+        self, team_players: List[RosterPlayer], histories: Dict[str, List[dict]], badge_prefix: str
+    ) -> Dict[str, str]:
+        roster_puuids = {p.puuid for p in team_players if p.puuid}
+        edges: Dict[str, Set[str]] = {p.puuid: set() for p in team_players if p.puuid}
+        for p in team_players:
+            if not p.puuid:
+                continue
+            f_set, _, _ = self._find_frequent_allies(p.puuid, histories.get(p.puuid, []), min_coplay=3)
+            for mate_pu in roster_puuids & f_set:
+                edges[p.puuid].add(mate_pu)
+                edges.setdefault(mate_pu, set()).add(p.puuid)
+
+        labels: Dict[str, str] = {}
+        visited: Set[str] = set()
+        group_idx = 0
+        suffixes = ["一", "二"]
+        for pu, nbrs in edges.items():
+            if pu in visited or not nbrs:
+                continue
+            comp: Set[str] = set()
+            stack = [pu]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                stack.extend(edges.get(cur, set()) - comp)
+            visited |= comp
+            if len(comp) >= 2:
+                tag = f"{badge_prefix}队{suffixes[min(group_idx, 1)]}({len(comp)}人)"
+                group_idx += 1
+                for mm in comp:
+                    labels[mm] = tag
+        return labels
+
+    def _calc_player_kda_wr_hs(self, pu: str, p_games: List[dict]) -> Tuple[int, float, float, float]:
+        wins, n, ks, ds, as_ = 0, 0, 0, 0, 0
+        h_list_sc: List[float] = []
+        for g in p_games[:20]:
+            dur_m = max(1.0, int(g.get("gameDuration") or 600) / 60.0)
+            pmap = self._extract_game_puuid_map(g)
+            for part in g.get("participants") or []:
+                spu, _ = pmap.get(int(part.get("participantId") or 0), ("", ""))
+                if spu == pu or len(g.get("participants") or []) == 1:
+                    st = part.get("stats") or {}
+                    n += 1
+                    wins += 1 if st.get("win") else 0
+                    k, d, a = int(st.get("kills") or 0), int(st.get("deaths") or 0), int(st.get("assists") or 0)
+                    ks, ds, as_ = ks + k, ds + d, as_ + a
+                    h_list_sc.append(
+                        self._calc_single_hex_score(
+                            str(part.get("championId") or "0"), dur_m, k, d, a,
+                            int(st.get("totalDamageDealtToChampions") or 0),
+                            int(st.get("totalDamageTaken") or 0),
+                            int(st.get("totalHeal") or 0),
+                        )
+                    )
+                    break
+        if n == 0:
+            return 0, 0.50, 3.0, 50.0
+        return n, round(wins / n, 3), round((ks + as_) / max(1.0, float(ds)), 2), round(float(statistics.mean(h_list_sc)), 1)
+
+    # ---------------- 局内 10 人（零排位 RPC） ----------------
+    def evaluate_session(self, snap: GameSessionSnapshot) -> MatchMmrReport:
+        """进入对局：10 人并发拉取近 30 天海克斯大乱斗 → 命中快照直出，新面孔走 Nyström 谱投影"""
+        self._sync_lcu_augments_once()
+        reg = self.lcu.get_active_region()
+        valid_roster = [p for p in snap.allies + snap.enemies if p.puuid]
+
+        def _load_hist(rp: RosterPlayer) -> Tuple[str, List[dict]]:
+            gs = self.lcu.get_match_history(rp.puuid, count=40, enrich_details=16)
+            return rp.puuid, self._filter_recent_30d_hex_aram(gs)
+
+        histories: Dict[str, List[dict]] = {}
+        if valid_roster:
+            with ThreadPoolExecutor(max_workers=min(10, len(valid_roster))) as pool:
+                for pu, h_list in pool.map(_load_hist, valid_roster):
+                    histories[pu] = h_list
+                    self._ingest_games_to_hyperedges(reg, h_list)
+
+        meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
+        ally_premades = self._detect_session_premades(snap.allies, histories, "己方")
+        enemy_premades = self._detect_session_premades(snap.enemies, histories, "敌方")
+
+        def _build_est(p: RosterPlayer, pm_lbl: str) -> PlayerEstimate:
+            hero = (
+                self.store.resolve_hero(p.champion_id)
+                if p.champion_id and p.champion_id != "0"
+                else None
+            ) or self.store.resolve_hero(p.champion_name)
+            hname = hero.name if hero else (p.champion_name or "未知英雄")
+            p_games = histories.get(p.puuid, [])
+            n_g, wr, kda, hs = self._calc_player_kda_wr_hs(p.puuid, p_games)
+
+            if p.puuid:
+                sc = self._resolve_player_score(
+                    reg, p.puuid, p.display_name, p_games, meta, axes_map, sorted_axes, force_refresh=False
+                )
+                mmr_val, lo, hi, conf_l, src = sc.mmr, sc.ci_low, sc.ci_high, sc.confidence_label, sc.source_text
+                n_g = max(n_g, sc.games_count)
+            else:
+                mmr_val, lo, hi, conf_l, src = None, 0, 0, "较少", "无玩家ID"
+
+            return PlayerEstimate(
+                display_name=p.display_name,
+                hero_name=hname,
+                team=p.team,
+                is_self=p.is_self,
+                estimated_mmr=mmr_val,
+                ci_low=lo,
+                ci_high=hi,
+                confidence_label=conf_l,
+                top_percent_text=format_top_percent(mmr_val),
+                rank_text="",
+                recent_games=n_g,
+                win_rate=wr,
+                avg_kda=kda,
+                hex_perf_score=hs,
+                tag=self._classify_haidou_tag(mmr_val),
+                premade_label=pm_lbl,
+                anchor_source=src,
+            )
+
+        ally_ests = [_build_est(p, ally_premades.get(p.puuid, "")) for p in snap.allies]
+        enemy_ests = [_build_est(p, enemy_premades.get(p.puuid, "")) for p in snap.enemies]
+
+        ally_scored = [x.estimated_mmr for x in ally_ests if x.estimated_mmr is not None]
+        enemy_scored = [x.estimated_mmr for x in enemy_ests if x.estimated_mmr is not None]
+        ally_avg = int(round(statistics.mean(ally_scored))) if ally_scored else 1367
+        enemy_avg = int(round(statistics.mean(enemy_scored))) if enemy_scored else 1367
+
+        if enemy_ests:
+            diff = int(ally_avg - enemy_avg)
+            sign = "+" if diff >= 0 else ""
+            summary = (
+                f"己方均分 {ally_avg} ({len(ally_scored)}/{len(ally_ests)}人有分)  vs  "
+                f"敌方均分 {enemy_avg} ({len(enemy_scored)}/{len(enemy_ests)}人有分)  |  均分差 {sign}{diff}"
+            )
+        else:
+            summary = f"选人阶段：己方平均海斗分 {ally_avg} ({len(ally_scored)}/{len(ally_ests)}人有分)"
+
+        return MatchMmrReport(
+            ally_avg_mmr=ally_avg,
+            enemy_avg_mmr=enemy_avg,
+            ally_win_prob=0.50,
+            summary_text=summary,
+            allies=ally_ests,
+            enemies=enemy_ests,
+        )
+
+    # ---------------- 单场详单 ----------------
+    def _parse_single_match_record(
+        self,
+        target_puuid: str,
+        target_name: str,
+        g: dict,
+        unified_mmr: Dict[str, Optional[int]],
+        official_set: Set[str],
+    ) -> Optional[AnalyzedMatchRecord]:
+        dur_sec = int(g.get("gameDuration") or 0)
+        if dur_sec < 180:
+            return None
+        dur_min = max(1.0, dur_sec / 60.0)
+
+        pid_to_ident = self._extract_game_puuid_map(g)
+        parts = g.get("participants") or []
+        if not parts:
+            return None
+
+        team_kills: Dict[int, int] = {100: 0, 200: 0}
+        team_dmg: Dict[int, int] = {100: 0, 200: 0}
+        for part in parts:
+            tid = int(part.get("teamId") or 100)
+            st = part.get("stats") or {}
+            team_kills[tid] = team_kills.get(tid, 0) + int(st.get("kills") or 0)
+            team_dmg[tid] = team_dmg.get(tid, 0) + int(st.get("totalDamageDealtToChampions") or 0)
+
+        t100: List[MatchParticipantRow] = []
+        t200: List[MatchParticipantRow] = []
+        my_row: Optional[MatchParticipantRow] = None
+
+        for idx, part in enumerate(parts):
+            pid = int(part.get("participantId") or (idx + 1))
+            tid = int(part.get("teamId") or 100)
+            pu, disp = pid_to_ident.get(pid, ("", f"玩家{pid}"))
+            is_target = bool(
+                (target_puuid and pu == target_puuid)
+                or (len(parts) == 1)
+                or (not pu and target_name and disp.split("#")[0] == target_name.split("#")[0])
+            )
+            if is_target and disp.startswith("玩家") and target_name:
+                disp = target_name
+
+            cid = str(part.get("championId") or "0")
+            hero = self.store.resolve_hero(cid)
+            hname = hero.name if hero else f"英雄#{cid}"
+
+            st = part.get("stats") or {}
+            k = int(st.get("kills") or 0)
+            d = int(st.get("deaths") or 0)
+            a = int(st.get("assists") or 0)
+            dmg = int(st.get("totalDamageDealtToChampions") or 0)
+            tkn = int(st.get("totalDamageTaken") or 0)
+            hel = int(st.get("totalHeal") or 0)
+
+            kp = min(1.0, (k + a) / float(max(1, team_kills.get(tid, 0)))) if len(parts) > 1 else 0.0
+            d_share = min(1.0, dmg / float(max(1, team_dmg.get(tid, 0)))) if len(parts) > 1 else 0.0
+            hs = self._calc_single_hex_score(cid, dur_min, k, d, a, dmg, tkn, hel)
+
+            key_pu = target_puuid if is_target else pu
+            p_mmr = unified_mmr.get(key_pu) if key_pu else None
+
+            augs: List[str] = []
+            for ai in range(1, 7):
+                aid = st.get(f"playerAugment{ai}") or st.get(f"playerAugment{ai}Id") or 0
+                if aid and int(aid) != 0:
+                    aname = self.store.get_augment_name_by_id(aid)
+                    if aname:
+                        augs.append(aname)
+
+            items: List[str] = []
+            for ii in range(6):
+                iid = st.get(f"item{ii}") or 0
+                if iid and int(iid) != 0:
+                    iname = self.store.get_item_name(iid)
+                    if iname:
+                        items.append(iname)
+
+            row = MatchParticipantRow(
+                puuid=pu,
+                display_name=disp,
+                hero_name=hname,
+                team_id=tid,
+                win=bool(st.get("win")),
+                kills=k,
+                deaths=d,
+                assists=a,
+                kda_ratio=round((k + a) / max(1.0, float(d)), 2),
+                damage=dmg,
+                damage_per_min=int(round(dmg / dur_min)),
+                damage_share=round(d_share, 3),
+                kill_participation=round(kp, 3),
+                taken=tkn,
+                heal=hel,
+                hex_score=hs,
+                estimated_mmr=p_mmr,
+                has_direct_anchor=bool(key_pu and key_pu in official_set and p_mmr is not None),
+                augments=augs,
+                items=items,
+                is_target=is_target,
+            )
+            (t200 if tid == 200 else t100).append(row)
+            if is_target:
+                my_row = row
+
+        if my_row is None:
+            return None
+
+        blue_mmrs = [r.estimated_mmr for r in t100 if r.estimated_mmr is not None]
+        red_mmrs = [r.estimated_mmr for r in t200 if r.estimated_mmr is not None]
+        blue_avg = int(round(statistics.mean(blue_mmrs))) if blue_mmrs else None
+        red_avg = int(round(statistics.mean(red_mmrs))) if red_mmrs else None
+        ally_avg, enemy_avg = (blue_avg, red_avg) if my_row.team_id == 100 else (red_avg, blue_avg)
+
+        all_rows = t100 + t200
+        best_hs = max((r.hex_score for r in all_rows), default=0.0)
+        is_mvp = len(all_rows) >= 6 and my_row.hex_score >= best_hs and my_row.hex_score >= 68.0
+
+        ts_ms = int(g.get("gameCreation") or 0)
+        time_str = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%m-%d %H:%M") if ts_ms > 1000000000000 else ""
+        return AnalyzedMatchRecord(
+            game_id=int(g.get("gameId") or 0),
+            mode_label=_queue_mode_cn(int(g.get("queueId") or 0), str(g.get("gameMode") or "")),
+            time_str=time_str,
+            duration_str=f"{dur_sec // 60}分{dur_sec % 60:02d}秒",
+            my_row=my_row,
+            blue_avg_mmr=blue_avg,
+            red_avg_mmr=red_avg,
+            ally_avg_mmr=ally_avg,
+            enemy_avg_mmr=enemy_avg,
+            blue_scored_count=len(blue_mmrs),
+            red_scored_count=len(red_mmrs),
+            is_mvp=is_mvp,
+            team_100=t100,
+            team_200=t200,
+        )
+
+    # ---------------- 个人主页查询（零排位 RPC） ----------------
+    def analyze_player_profile(
+        self, puuid: str, display_name: str, force_refresh: bool = False
+    ) -> PlayerProfileAnalysis:
+        """
+        纯无监督快照查询：
+        - 严格只将近 30 天海克斯大乱斗 (KIWI / 2400) 纳入海斗分评估与超边入库；
+        - 命中冻结快照直出（0 分差恒定）；未入快照新面孔走 Nyström 谱投影；
+        - 全程零排位分参与、零排位接口调用。
+        """
+        self._sync_lcu_augments_once()
+        reg = self.lcu.get_active_region()
+        if force_refresh:
+            self.lcu.clear_player_cache(puuid)
+
+        all_games = self.lcu.get_match_history(puuid, count=60, enrich_details=48)
+        active_hex = self._filter_recent_30d_hex_aram(all_games)
+        _friends, mate_labels, _sorted_mates = self._find_frequent_allies(puuid, active_hex, min_coplay=3)
+        self._ingest_games_to_hyperedges(reg, active_hex)
+
+        meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
+        me_sc = self._resolve_player_score(
+            reg, puuid, display_name, active_hex, meta, axes_map, sorted_axes, force_refresh=force_refresh
+        )
+        mmr_val = me_sc.mmr
+
+        # 汇总同局所有玩家的冻结快照分 / 已锁定 Nyström 分（无排位参与）
+        all_puuids: Set[str] = {puuid} if puuid else set()
+        for g in all_games:
+            for _, (spu, _) in self._extract_game_puuid_map(g).items():
+                if spu:
+                    all_puuids.add(spu)
+
+        pu_list = sorted(all_puuids)
+        snap_batch = self.lcu.cache_db.get_snapshot_scores_batch(reg, pu_list)
+        proj_batch = self.lcu.cache_db.get_spectral_scores_batch(reg, pu_list)
+
+        unified_mmr: Dict[str, Optional[int]] = {}
+        official_set: Set[str] = set()
+        for pu in pu_list:
+            s_ent = snap_batch.get(pu)
+            if s_ent is not None:
+                if s_ent["mmr"] is not None:
+                    unified_mmr[pu] = s_ent["mmr"]
+                    official_set.add(pu)
+                elif s_ent["games_count"] >= 3:
+                    unified_mmr[pu] = None
+                continue
+            p_ent = proj_batch.get(pu)
+            if p_ent is not None and p_ent.mmr is not None:
+                unified_mmr[pu] = p_ent.mmr
+                official_set.add(pu)
+            elif pu in axes_map and sorted_axes.size > 0:
+                # 快照里有轴但不足 3 场的边缘玩家：标为无正式分，不强行编造
+                unified_mmr[pu] = None
+
+        if puuid:
+            unified_mmr[puuid] = mmr_val
+            if mmr_val is not None:
+                official_set.add(puuid)
+
+        records: List[AnalyzedMatchRecord] = []
+        for g in all_games:
+            rec = self._parse_single_match_record(puuid, display_name, g, unified_mmr, official_set)
+            if rec:
+                records.append(rec)
+
+        total = len(records)
+        wins = sum(1 for r in records if r.my_row.win)
+        losses = total - wins
+        wr = wins / float(total) if total > 0 else 0.0
+
+        k_sum = sum(r.my_row.kills for r in records)
+        d_sum = sum(r.my_row.deaths for r in records)
+        a_sum = sum(r.my_row.assists for r in records)
+        avg_kda = round((k_sum + a_sum) / max(1.0, float(d_sum)), 2) if total > 0 else 0.0
+
+        full_recs = [r for r in records if (len(r.team_100) + len(r.team_200)) >= 6]
+        avg_kp = round(statistics.mean([r.my_row.kill_participation for r in full_recs]), 3) if full_recs else 0.0
+        avg_ds = round(statistics.mean([r.my_row.damage_share for r in full_recs]), 3) if full_recs else 0.0
+        avg_hs = round(statistics.mean([r.my_row.hex_score for r in records]), 1) if records else 50.0
+
+        est = PlayerEstimate(
+            display_name=display_name,
+            hero_name="近期综合",
+            team="ALLY",
+            is_self=True,
+            estimated_mmr=mmr_val,
+            ci_low=me_sc.ci_low,
+            ci_high=me_sc.ci_high,
+            confidence_label=me_sc.confidence_label,
+            top_percent_text=format_top_percent(mmr_val),
+            rank_text="",
+            recent_games=len(active_hex),
+            win_rate=round(wr, 3),
+            avg_kda=avg_kda,
+            hex_perf_score=avg_hs,
+            tag=self._classify_haidou_tag(mmr_val),
+            anchor_source=me_sc.source_text,
+        )
+
+        lobby_rank_txt = ""
+        if mmr_val is not None:
+            peer_scores_seen: Dict[str, int] = {}
+            for r in full_recs[:30]:
+                for p_row in r.team_100 + r.team_200:
+                    if not p_row.is_target and p_row.puuid and p_row.estimated_mmr is not None:
+                        peer_scores_seen[p_row.puuid] = p_row.estimated_mmr
+            if peer_scores_seen:
+                higher_cnt = sum(1 for s in peer_scores_seen.values() if s > mmr_val)
+                lobby_rank_txt = f"同局位置：{len(peer_scores_seen) + 1} 位有分玩家中排第 {higher_cnt + 1}"
+
+        hero_buckets: Dict[str, List[MatchParticipantRow]] = {}
+        for r in records:
+            hero_buckets.setdefault(r.my_row.hero_name, []).append(r.my_row)
+        hero_stats: List[Tuple[str, int, int, float]] = []
+        for hname, rows in hero_buckets.items():
+            hero_stats.append((
+                hname, len(rows), sum(1 for x in rows if x.win),
+                round(statistics.mean([x.hex_score for x in rows]), 1),
+            ))
+        hero_stats.sort(key=lambda x: (x[1], x[2], x[3]), reverse=True)
+
+        return PlayerProfileAnalysis(
+            puuid=puuid,
+            display_name=display_name,
+            region=reg,
+            estimate=est,
+            total_matches=total,
+            aram_eval_matches=len(active_hex),
+            hypergraph_edges=int(meta.get("total_edges") or 0) if meta else 0,
+            hypergraph_players=int(meta.get("total_players") or 0) if meta else 0,
+            wins=wins,
+            losses=losses,
+            win_rate=round(wr, 3),
+            avg_kda=avg_kda,
+            avg_kp=avg_kp,
+            avg_dmg_share=avg_ds,
+            avg_hex_score=avg_hs,
+            lobby_rank_text=lobby_rank_txt,
+            frequent_mates=mate_labels,
+            top_heroes=hero_stats[:3],
+            matches=records,
+        )

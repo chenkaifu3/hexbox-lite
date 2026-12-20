@@ -1,0 +1,749 @@
+# -*- coding: utf-8 -*-
+"""
+本地 SQLite 持久化缓存库 v1.0 (cache_store.py)
+核心设计：
+1. 严格仅采集和计算海克斯大乱斗 (gameMode == "KIWI" or queueId == 2400)
+2. 新增轻量超边表 hyperedges_v1 (region, game_id, game_creation, members_csv, winners_csv)，
+   单条仅 ~350 字节，支持 10 万+ 场近 30 天艾欧尼亚超图秒级加载
+3. 新增采集状态表 crawled_players_v1、冻结全服谱快照表 spectral_snapshot_v1 与 spectral_snapshot_meta
+4. 新面孔 Nyström 投影锁定表升级为 spectral_haidou_scores_v3（彻底与旧版含排位污染的 v2 表隔离）
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haidou_cache.db")
+
+
+def is_hex_aram_game(g: dict) -> bool:
+    """严格仅识别海克斯大乱斗 (KIWI / queueId=2400)，绝不混入普通极地大乱斗 (450/ARAM)"""
+    gm = str(g.get("gameMode") or "").upper()
+    qid = int(g.get("queueId") or 0)
+    return gm == "KIWI" or qid == 2400
+
+
+def extract_hex_edge_from_game(g: dict) -> Optional[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]:
+    """从完整对局字典提取海克斯大乱斗超边 (game_id, game_creation_ms, members_sorted, winners_sorted)"""
+    if not is_hex_aram_game(g):
+        return None
+    if int(g.get("gameDuration") or 0) < 240:
+        return None
+    gid = int(g.get("gameId") or 0)
+    if not gid:
+        return None
+    pid_to_pu: Dict[int, str] = {}
+    for ident in g.get("participantIdentities") or []:
+        pid = int(ident.get("participantId") or 0)
+        pu = str((ident.get("player") or {}).get("puuid") or "").strip()
+        if pid and pu:
+            pid_to_pu[pid] = pu
+    members = tuple(sorted(set(pid_to_pu.values())))
+    if len(members) < 6:
+        return None
+    winners_set: Set[str] = set()
+    for part in g.get("participants") or []:
+        if (part.get("stats") or {}).get("win"):
+            pu = pid_to_pu.get(int(part.get("participantId") or 0), "")
+            if pu:
+                winners_set.add(pu)
+    return (gid, int(g.get("gameCreation") or 0), members, tuple(sorted(winners_set)))
+
+
+@dataclass
+class CachedHaidouScore:
+    region: str
+    puuid: str
+    display_name: str
+    mmr: Optional[int]
+    ci_low: int
+    ci_high: int
+    confidence_label: str
+    source_text: str
+    games_count: int
+    latest_game_id: int = 0
+    is_full_profile: bool = True
+
+
+class HaidouCacheDB:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS game_details_v2 (
+                    region TEXT NOT NULL,
+                    game_id INTEGER NOT NULL,
+                    json_text TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (region, game_id)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ranked_anchors_v2 (
+                    region TEXT NOT NULL,
+                    puuid TEXT NOT NULL,
+                    json_text TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (region, puuid)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS hyperedges_v1 (
+                    region TEXT NOT NULL,
+                    game_id INTEGER NOT NULL,
+                    game_creation INTEGER NOT NULL,
+                    members_csv TEXT NOT NULL,
+                    winners_csv TEXT NOT NULL,
+                    PRIMARY KEY (region, game_id)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_hyperedges_reg_time
+                ON hyperedges_v1 (region, game_creation DESC);
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS crawled_players_v1 (
+                    region TEXT NOT NULL,
+                    puuid TEXT NOT NULL,
+                    last_crawled_at INTEGER NOT NULL,
+                    games_found INTEGER NOT NULL,
+                    PRIMARY KEY (region, puuid)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spectral_snapshot_v1 (
+                    region TEXT NOT NULL,
+                    puuid TEXT NOT NULL,
+                    axis_val REAL NOT NULL,
+                    mmr INTEGER,
+                    ci_low INTEGER NOT NULL,
+                    ci_high INTEGER NOT NULL,
+                    confidence_label TEXT NOT NULL,
+                    games_count INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (region, puuid)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spectral_snapshot_meta (
+                    region TEXT PRIMARY KEY,
+                    built_at INTEGER NOT NULL,
+                    total_edges INTEGER NOT NULL,
+                    total_players INTEGER NOT NULL,
+                    scored_players INTEGER NOT NULL,
+                    lambda2 REAL NOT NULL,
+                    win_t_stat REAL NOT NULL,
+                    sorted_axes_json TEXT NOT NULL,
+                    lcc_ratio REAL NOT NULL DEFAULT 1.0,
+                    axis_agreement REAL NOT NULL DEFAULT 0.0
+                );
+                """
+            )
+            # 增量兼容迁移：保留已有真实库数据，补充质检指标列
+            cols = {
+                str(r[1]) for r in cur.execute("PRAGMA table_info(spectral_snapshot_meta)").fetchall()
+            }
+            if "lcc_ratio" not in cols:
+                cur.execute(
+                    "ALTER TABLE spectral_snapshot_meta ADD COLUMN lcc_ratio REAL NOT NULL DEFAULT 1.0"
+                )
+            if "axis_agreement" not in cols:
+                cur.execute(
+                    "ALTER TABLE spectral_snapshot_meta ADD COLUMN axis_agreement REAL NOT NULL DEFAULT 0.0"
+                )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spectral_haidou_scores_v3 (
+                    region TEXT NOT NULL,
+                    puuid TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    mmr INTEGER,
+                    ci_low INTEGER NOT NULL,
+                    ci_high INTEGER NOT NULL,
+                    confidence_label TEXT NOT NULL,
+                    source_text TEXT NOT NULL,
+                    games_count INTEGER NOT NULL,
+                    latest_game_id INTEGER NOT NULL DEFAULT 0,
+                    is_full_profile INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (region, puuid)
+                );
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    # ---------------- 单场 10 人详单永久缓存 ----------------
+    def get_game_detail(self, region: str, game_id: int) -> Optional[dict]:
+        if not game_id:
+            return None
+        reg = (region or "HN1").upper()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_text FROM game_details_v2 WHERE region = ? AND game_id = ?",
+                (reg, int(game_id)),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return None
+
+    def get_game_details_batch(self, region: str, game_ids: List[int]) -> Dict[int, dict]:
+        if not game_ids:
+            return {}
+        reg = (region or "HN1").upper()
+        out: Dict[int, dict] = {}
+        with self._lock:
+            for i in range(0, len(game_ids), 200):
+                chunk = [int(g) for g in game_ids[i : i + 200] if g]
+                if not chunk:
+                    continue
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT game_id, json_text FROM game_details_v2 WHERE region = ? AND game_id IN ({placeholders})",
+                    [reg] + chunk,
+                ).fetchall()
+                for gid, jtxt in rows:
+                    try:
+                        out[int(gid)] = json.loads(jtxt)
+                    except Exception:
+                        continue
+        return out
+
+    def put_game_details_batch(self, region: str, games: List[dict]) -> None:
+        reg = (region or "HN1").upper()
+        now = int(time.time())
+        rows_to_insert: List[Tuple[str, int, str, int]] = []
+        edge_rows: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
+        for g in games:
+            gid = int(g.get("gameId") or 0)
+            parts = g.get("participants") or []
+            if gid and len(parts) >= 6:
+                try:
+                    rows_to_insert.append((reg, gid, json.dumps(g, ensure_ascii=False), now))
+                except Exception:
+                    continue
+                er = extract_hex_edge_from_game(g)
+                if er is not None:
+                    edge_rows.append(er)
+        if rows_to_insert:
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO game_details_v2 (region, game_id, json_text, updated_at) VALUES (?, ?, ?, ?)",
+                    rows_to_insert,
+                )
+                self._conn.commit()
+        if edge_rows:
+            self.put_hyperedges_batch(reg, edge_rows)
+
+    # ---------------- 独立只读 WAL 并发连接 ----------------
+    def _open_readonly_conn(self) -> sqlite3.Connection:
+        """
+        打开独立只读 SQLite 连接（WAL 模式下支持与主连接并发读/写，全程不占用 self._lock）。
+        """
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
+
+    # ---------------- 轻量海克斯大乱斗超边池 hyperedges_v1 ----------------
+    def put_hyperedges_batch_new(
+        self,
+        region: str,
+        edge_rows: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]],
+    ) -> List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]:
+        """
+        批量写入海克斯大乱斗轻量超边，精准返回本次真正新增的超边列表（避免重复 game_id 虚增内存 deg）。
+        """
+        if not edge_rows:
+            return []
+        reg = (region or "HN1").upper()
+        dedup: Dict[int, Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = {}
+        for gid, gc, members, winners in edge_rows:
+            igid = int(gid or 0)
+            if igid and len(members) >= 6 and igid not in dedup:
+                dedup[igid] = (igid, int(gc or 0), members, winners)
+        if not dedup:
+            return []
+
+        gids = list(dedup.keys())
+        existing: Set[int] = set()
+        with self._lock:
+            for i in range(0, len(gids), 200):
+                chunk = gids[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT game_id FROM hyperedges_v1 WHERE region = ? AND game_id IN ({placeholders})",
+                    [reg] + chunk,
+                ).fetchall()
+                for (egid,) in rows:
+                    existing.add(int(egid))
+
+            new_rows = [row for igid, row in dedup.items() if igid not in existing]
+            if not new_rows:
+                return []
+            payload = [
+                (reg, igid, gc, ",".join(members), ",".join(winners))
+                for igid, gc, members, winners in new_rows
+            ]
+            self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO hyperedges_v1
+                (region, game_id, game_creation, members_csv, winners_csv)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+            self._conn.commit()
+        return new_rows
+
+    def put_hyperedges_batch(
+        self,
+        region: str,
+        edge_rows: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]],
+    ) -> int:
+        """批量写入海克斯大乱斗轻量超边，返回本次实际新增条数"""
+        return len(self.put_hyperedges_batch_new(region, edge_rows))
+
+    def migrate_legacy_games_to_hyperedges(self, target_region: str = "HN1") -> int:
+        """
+        若 hyperedges_v1 在目标大区为空，一次性从 game_details_v2（含历史误存为 STAGING.NA 的记录）
+        无损迁移全部有效海克斯大乱斗超边，不破坏原表。
+        """
+        reg = (target_region or "HN1").upper()
+        with self._lock:
+            existing_cnt = self._conn.execute(
+                "SELECT COUNT(*) FROM hyperedges_v1 WHERE region = ?", (reg,)
+            ).fetchone()[0]
+            if existing_cnt > 0:
+                return 0
+            rows = self._conn.execute(
+                "SELECT json_text FROM game_details_v2 WHERE region IN (?, 'STAGING.NA', 'LOCAL')",
+                (reg,),
+            ).fetchall()
+        edge_rows: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
+        for (jtxt,) in rows:
+            try:
+                g = json.loads(jtxt)
+            except Exception:
+                continue
+            er = extract_hex_edge_from_game(g)
+            if er is not None:
+                edge_rows.append(er)
+        if not edge_rows:
+            return 0
+        return self.put_hyperedges_batch(reg, edge_rows)
+
+    def iter_recent_hyperedges(
+        self, region: str, cutoff_ms: int, batch_size: int = 5000
+    ):
+        """
+        流式读取近 30 天全部海克斯大乱斗超边 (gid, gc, members_csv, winners_csv)。
+        使用独立只读 WAL 连接分批 fetchmany，全程 0 秒持有 self._lock，不阻塞采集写库与查分。
+        """
+        reg = (region or "HN1").upper()
+        conn = self._open_readonly_conn()
+        try:
+            cur = conn.execute(
+                """
+                SELECT game_id, game_creation, members_csv, winners_csv
+                FROM hyperedges_v1
+                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                ORDER BY game_id ASC
+                """,
+                (reg, int(cutoff_ms)),
+            )
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for row in batch:
+                    yield row
+        finally:
+            conn.close()
+
+    def count_recent_hyperedges_and_degrees(
+        self, region: str, cutoff_ms: int, batch_size: int = 5000
+    ) -> Tuple[int, Counter]:
+        """独立只读连接流式统计近 30 天全部海克斯大乱斗场次与每位玩家的出现度数（不持主锁）"""
+        reg = (region or "HN1").upper()
+        deg: Counter = Counter()
+        total = 0
+        conn = self._open_readonly_conn()
+        try:
+            cur = conn.execute(
+                """
+                SELECT members_csv FROM hyperedges_v1
+                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                """,
+                (reg, int(cutoff_ms)),
+            )
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for (m_csv,) in batch:
+                    parts = [x for x in str(m_csv).split(",") if x]
+                    if len(parts) < 6:
+                        continue
+                    total += 1
+                    for pu in parts:
+                        deg[pu] += 1
+        finally:
+            conn.close()
+        return total, deg
+
+    def load_recent_hyperedges(
+        self, region: str, cutoff_ms: int, limit: Optional[int] = None
+    ) -> List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]]:
+        """读取近 30 天海克斯大乱斗轻量超边 (gid, game_creation, members, winners)，默认不截断"""
+        reg = (region or "HN1").upper()
+        sql = (
+            "SELECT game_id, game_creation, members_csv, winners_csv "
+            "FROM hyperedges_v1 "
+            "WHERE region = ? AND (game_creation = 0 OR game_creation >= ?) "
+            "ORDER BY game_creation DESC, game_id DESC"
+        )
+        params: list = [reg, int(cutoff_ms)]
+        if limit is not None and int(limit) > 0:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        out: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
+        for gid, gc, m_csv, w_csv in rows:
+            members = tuple(x for x in str(m_csv).split(",") if x)
+            if len(members) < 6:
+                continue
+            winners = tuple(x for x in str(w_csv).split(",") if x)
+            out.append((int(gid), int(gc or 0), members, winners))
+        return out
+
+    def prune_expired_hyperedges(self, region: str, cutoff_ms: int) -> int:
+        reg = (region or "HN1").upper()
+        with self._lock:
+            before = self._conn.total_changes
+            self._conn.execute(
+                """
+                DELETE FROM hyperedges_v1
+                WHERE region = ? AND game_creation > 1000000000000 AND game_creation < ?
+                """,
+                (reg, int(cutoff_ms)),
+            )
+            self._conn.commit()
+            return max(0, self._conn.total_changes - before)
+
+    def get_hyperedge_stats(self, region: str, cutoff_ms: int, batch_size: int = 5000) -> dict:
+        """独立只读连接流式统计超边池概况（不持主锁、不一次性 fetchall）"""
+        reg = (region or "HN1").upper()
+        deg: Counter = Counter()
+        total_edges = 0
+        conn = self._open_readonly_conn()
+        try:
+            crawled_cnt = conn.execute(
+                "SELECT COUNT(*) FROM crawled_players_v1 WHERE region = ?", (reg,)
+            ).fetchone()[0]
+            cur = conn.execute(
+                """
+                SELECT members_csv FROM hyperedges_v1
+                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                """,
+                (reg, int(cutoff_ms)),
+            )
+            while True:
+                batch = cur.fetchmany(batch_size)
+                if not batch:
+                    break
+                for (m_csv,) in batch:
+                    parts = [x for x in str(m_csv).split(",") if x]
+                    if len(parts) < 6:
+                        continue
+                    total_edges += 1
+                    for pu in parts:
+                        deg[pu] += 1
+        finally:
+            conn.close()
+        return {
+            "total_edges": total_edges,
+            "total_players": len(deg),
+            "active_players_ge3": sum(1 for c in deg.values() if c >= 3),
+            "crawled_players": int(crawled_cnt),
+        }
+
+    # ---------------- 采集器断点与复采管理 ----------------
+    def mark_crawled_players(self, region: str, items: List[Tuple[str, int]]) -> None:
+        if not items:
+            return
+        reg = (region or "HN1").upper()
+        now = int(time.time())
+        rows = [(reg, pu, now, int(cnt)) for pu, cnt in items if pu]
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO crawled_players_v1
+                (region, puuid, last_crawled_at, games_found)
+                VALUES (?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
+
+    def get_recently_crawled(self, region: str, recrawl_sec: int = 259200) -> Set[str]:
+        """默认 3 天内已采玩家暂不重复请求，3 天后自动进入复采池保持数据更新"""
+        reg = (region or "HN1").upper()
+        cutoff = int(time.time()) - int(recrawl_sec)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT puuid FROM crawled_players_v1 WHERE region = ? AND last_crawled_at >= ?",
+                (reg, cutoff),
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    # ---------------- 全服冻结谱快照 ----------------
+    def save_spectral_snapshot(
+        self,
+        region: str,
+        meta: dict,
+        entries: List[Tuple[str, float, Optional[int], int, int, str, int]],
+    ) -> None:
+        """原子事务保存全服无监督谱快照并清空过时的临时 Nyström 投影缓存"""
+        reg = (region or "HN1").upper()
+        now = int(time.time())
+        axes_json = json.dumps(meta.get("sorted_axes", []), separators=(",", ":"))
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("DELETE FROM spectral_snapshot_v1 WHERE region = ?", (reg,))
+            if entries:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO spectral_snapshot_v1
+                    (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            reg,
+                            pu,
+                            float(ax),
+                            int(mmr) if mmr is not None else None,
+                            int(lo),
+                            int(hi),
+                            str(conf),
+                            int(gcnt),
+                            now,
+                        )
+                        for pu, ax, mmr, lo, hi, conf, gcnt in entries
+                    ],
+                )
+            cur.execute(
+                """
+                INSERT OR REPLACE INTO spectral_snapshot_meta
+                (region, built_at, total_edges, total_players, scored_players,
+                 lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    reg,
+                    int(meta.get("built_at", now)),
+                    int(meta.get("total_edges", 0)),
+                    int(meta.get("total_players", 0)),
+                    int(meta.get("scored_players", 0)),
+                    float(meta.get("lambda2", 0.0)),
+                    float(meta.get("win_t_stat", 0.0)),
+                    axes_json,
+                    float(meta.get("lcc_ratio", 1.0)),
+                    float(meta.get("axis_agreement", 0.0)),
+                ),
+            )
+            cur.execute("DELETE FROM spectral_haidou_scores_v3 WHERE region = ?", (reg,))
+            self._conn.commit()
+
+    def get_snapshot_meta(self, region: str) -> Optional[dict]:
+        reg = (region or "HN1").upper()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT built_at, total_edges, total_players, scored_players,
+                       lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement
+                FROM spectral_snapshot_meta WHERE region = ?
+                """,
+                (reg,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            sorted_axes = json.loads(row[6]) if row[6] else []
+        except Exception:
+            sorted_axes = []
+        return {
+            "region": reg,
+            "built_at": int(row[0]),
+            "total_edges": int(row[1]),
+            "total_players": int(row[2]),
+            "scored_players": int(row[3]),
+            "lambda2": float(row[4]),
+            "win_t_stat": float(row[5]),
+            "sorted_axes": sorted_axes,
+            "lcc_ratio": float(row[7] if row[7] is not None else 1.0),
+            "axis_agreement": float(row[8] if row[8] is not None else 0.0),
+        }
+
+    def get_snapshot_scores_batch(self, region: str, puuids: List[str]) -> Dict[str, dict]:
+        if not puuids:
+            return {}
+        reg = (region or "HN1").upper()
+        out: Dict[str, dict] = {}
+        with self._lock:
+            for i in range(0, len(puuids), 200):
+                chunk = puuids[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count
+                    FROM spectral_snapshot_v1 WHERE region = ? AND puuid IN ({placeholders})
+                    """,
+                    [reg] + chunk,
+                ).fetchall()
+                for pu, ax, mmr, lo, hi, conf, gcnt in rows:
+                    out[str(pu)] = {
+                        "axis_val": float(ax),
+                        "mmr": int(mmr) if mmr is not None else None,
+                        "ci_low": int(lo),
+                        "ci_high": int(hi),
+                        "confidence_label": str(conf),
+                        "games_count": int(gcnt),
+                    }
+        return out
+
+    def load_all_snapshot_axes(self, region: str) -> Dict[str, float]:
+        reg = (region or "HN1").upper()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT puuid, axis_val FROM spectral_snapshot_v1 WHERE region = ?", (reg,)
+            ).fetchall()
+        return {str(pu): float(ax) for pu, ax in rows}
+
+    # ---------------- 新面孔 Nyström 投影锁定缓存 v3 (无排位污染) ----------------
+    def get_spectral_scores_batch(
+        self, region: str, puuids: List[str], ttl_sec: int = 86400
+    ) -> Dict[str, CachedHaidouScore]:
+        if not puuids:
+            return {}
+        reg = (region or "HN1").upper()
+        cutoff = int(time.time()) - ttl_sec
+        out: Dict[str, CachedHaidouScore] = {}
+        with self._lock:
+            for i in range(0, len(puuids), 200):
+                chunk = puuids[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                sql = (
+                    "SELECT puuid, display_name, mmr, ci_low, ci_high, confidence_label, "
+                    "source_text, games_count, latest_game_id, is_full_profile "
+                    f"FROM spectral_haidou_scores_v3 WHERE region = ? AND updated_at >= ? AND puuid IN ({placeholders})"
+                )
+                rows = self._conn.execute(sql, [reg, cutoff] + chunk).fetchall()
+                for pu, dname, mmr, lo, hi, conf_lbl, src, gcnt, lgid, is_full in rows:
+                    out[str(pu)] = CachedHaidouScore(
+                        region=reg,
+                        puuid=str(pu),
+                        display_name=str(dname),
+                        mmr=int(mmr) if mmr is not None else None,
+                        ci_low=int(lo),
+                        ci_high=int(hi),
+                        confidence_label=str(conf_lbl),
+                        source_text=str(src),
+                        games_count=int(gcnt),
+                        latest_game_id=int(lgid or 0),
+                        is_full_profile=bool(is_full),
+                    )
+        return out
+
+    def put_spectral_score(self, entry: CachedHaidouScore) -> None:
+        self.put_spectral_scores_batch([entry])
+
+    def put_spectral_scores_batch(self, entries: List[CachedHaidouScore]) -> None:
+        if not entries:
+            return
+        now = int(time.time())
+        rows = []
+        for entry in entries:
+            if not entry.puuid:
+                continue
+            reg = (entry.region or "HN1").upper()
+            rows.append(
+                (
+                    reg,
+                    entry.puuid,
+                    entry.display_name or "",
+                    int(entry.mmr) if entry.mmr is not None else None,
+                    int(entry.ci_low),
+                    int(entry.ci_high),
+                    entry.confidence_label or "",
+                    entry.source_text or "",
+                    int(entry.games_count),
+                    int(entry.latest_game_id or 0),
+                    1 if entry.is_full_profile else 0,
+                    now,
+                )
+            )
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO spectral_haidou_scores_v3
+                (region, puuid, display_name, mmr, ci_low, ci_high, confidence_label,
+                 source_text, games_count, latest_game_id, is_full_profile, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
+
+    def invalidate_player(self, region: str, puuid: str) -> None:
+        if not puuid:
+            return
+        reg = (region or "HN1").upper()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM spectral_haidou_scores_v3 WHERE region = ? AND puuid = ?", (reg, puuid)
+            )
+            self._conn.commit()

@@ -1,0 +1,1662 @@
+# -*- coding: utf-8 -*-
+"""
+PyQt5 极简低饱和护眼主界面 + 全透明鼠标穿透游戏内三态 HUD v0.6 (overlay_ui.py)
+设计准则：
+- 配色克制不花眼：采用中性深灰石板三阶 (#121418 / #181B21 / #1F232B) + 柔白灰文字层级 + 单一低饱和石板蓝点缀 (#3B6EA8)
+- 去除全屏彩虹色与花哨 Emoji 装饰，靠排版留白、字重与明度呈现清晰信息层次
+- 完整展示超图谱分解预估海斗分、本区百分位、子采样参考分数区间、数据置信度以及每场对局双方平均海斗分
+"""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+import re
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+import win32api
+from PyQt5.QtCore import (
+    QAbstractNativeEventFilter,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt5.QtGui import QBrush, QColor, QCursor, QFont
+from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from data_loader import HeroInfo, HexDataStore
+from hn1_crawler import CrawlerStatus, Hn1HexCrawler
+from lcu_client import GameSessionSnapshot, LcuConnector
+from mmr_estimator import (
+    AnalyzedMatchRecord,
+    MatchMmrReport,
+    MatchParticipantRow,
+    MmrEstimator,
+    PlayerEstimate,
+    PlayerProfileAnalysis,
+)
+from ocr_watcher import AugmentScanResult, LocalAugmentOcr
+from reco_engine import AugmentRecoEngine, CardEvaluation
+
+
+WM_HOTKEY = 0x0312
+HOTKEY_ID_F8 = 8801
+HOTKEY_ID_F9 = 8802
+HOTKEY_ID_ALT1 = 8811
+HOTKEY_ID_ALT2 = 8812
+HOTKEY_ID_ALT3 = 8813
+MOD_ALT = 0x0001
+VK_F8 = 0x77
+VK_F9 = 0x78
+VK_1 = 0x31
+VK_2 = 0x32
+VK_3 = 0x33
+VK_LBUTTON = 0x01
+
+# 清理底层引擎理由字符串中的花哨符号，保持极简纯文字阅读感
+_SYMBOL_STRIP_RE = re.compile(r"[⚡🎯⏳★]+\s*")
+
+
+def clean_reason_text(s: str) -> str:
+    return _SYMBOL_STRIP_RE.sub("", s).strip()
+
+
+def phys_to_logical_rect(px: int, py: int, pw: int, ph: int) -> Tuple[int, int, int, int]:
+    scr = QApplication.primaryScreen()
+    dpr = scr.devicePixelRatio() if scr else 1.0
+    if dpr <= 0:
+        dpr = 1.0
+    return (
+        int(round(px / dpr)),
+        int(round(py / dpr)),
+        int(round(pw / dpr)),
+        int(round(ph / dpr)),
+    )
+
+
+def make_shadow_label(text: str, style: str, word_wrap: bool = False, blur: int = 6) -> QLabel:
+    """带深黑轮廓投影的纯透明底 HUD 字幕标签"""
+    lbl = QLabel(text)
+    lbl.setWordWrap(word_wrap)
+    lbl.setStyleSheet(f"background: transparent; border: none; {style}")
+    eff = QGraphicsDropShadowEffect(lbl)
+    eff.setBlurRadius(blur)
+    eff.setOffset(1, 1)
+    eff.setColor(QColor(0, 0, 0, 240))
+    lbl.setGraphicsEffect(eff)
+    return lbl
+
+
+class WinHotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(
+        self,
+        on_f8: Callable[[], None],
+        on_f9: Callable[[], None],
+        on_alt_slot: Callable[[int], None],
+    ):
+        super().__init__()
+        self.on_f8 = on_f8
+        self.on_f9 = on_f9
+        self.on_alt_slot = on_alt_slot
+
+    def nativeEventFilter(self, eventType, message):
+        if eventType == b"windows_generic_MSG":
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY:
+                wp = msg.wParam
+                if wp == HOTKEY_ID_F8:
+                    self.on_f8()
+                    return True, 0
+                if wp == HOTKEY_ID_F9:
+                    self.on_f9()
+                    return True, 0
+                if wp in (HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3):
+                    self.on_alt_slot(int(wp - HOTKEY_ID_ALT1))
+                    return True, 0
+        return False, 0
+
+
+class ClickThroughHudBase(QWidget):
+    """全透明底 + 100% 鼠标点击穿透 + 无焦点抢占 + Win32 Topmost 强制置顶的游戏内 HUD 基类"""
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+    def show_topmost(self) -> None:
+        """显示并强制 Win32 HWND_TOPMOST 置顶，避免局内游戏窗口压住浮窗"""
+        self.show()
+        self.raise_()
+        try:
+            # HWND_TOPMOST = -1; SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW = 0x0053
+            ctypes.windll.user32.SetWindowPos(
+                int(self.winId()), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040
+            )
+        except Exception:
+            pass
+
+
+class ChampSelectOverlayWindow(ClickThroughHudBase):
+    """选英雄界面透明底胜率与评分等级 HUD（简洁双色：柔白主字 + 淡砂金重点项）"""
+
+    def __init__(self, store: HexDataStore):
+        super().__init__()
+        self.store = store
+        self.setWindowTitle("HexBox-Lite 选人胜率评级 HUD")
+        self.setMinimumWidth(330)
+        self.setMaximumWidth(420)
+
+        self.root_lay = QVBoxLayout(self)
+        self.root_lay.setContentsMargins(8, 8, 8, 8)
+        self.root_lay.setSpacing(6)
+
+    def sync_to_client_window(self) -> None:
+        rect = LcuConnector.find_lol_client_window()
+        if rect:
+            lx, ly, lw, _lh = phys_to_logical_rect(*rect)
+            w = self.width() or 350
+            self.move(max(0, lx + lw - w - 18), max(0, ly + 92))
+        else:
+            scr = QApplication.primaryScreen()
+            if scr:
+                geo = scr.availableGeometry()
+                self.move(geo.x() + geo.width() - (self.width() or 350) - 36, geo.y() + 90)
+
+    def update_champ_select(
+        self,
+        snap: GameSessionSnapshot,
+        ally_mmr_map: Optional[Dict[str, int]] = None,
+    ) -> None:
+        while self.root_lay.count():
+            it = self.root_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        mmr_lookup = ally_mmr_map or {}
+        my_hero = self.store.resolve_hero(snap.my_champion_id) or self.store.resolve_hero(snap.my_champion_name)
+
+        # 1. 当前所选英雄
+        my_box = QFrame()
+        my_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 68); border-radius: 6px; border: none; }")
+        mb_lay = QVBoxLayout(my_box)
+        mb_lay.setContentsMargins(10, 7, 10, 7)
+        mb_lay.setSpacing(3)
+
+        if my_hero:
+            col = "#DFC184" if my_hero.tier_grade in ("T0", "T1") else "#F3F4F6"
+            mb_lay.addWidget(
+                make_shadow_label(
+                    f"当前英雄：{my_hero.name}   [{my_hero.tier_grade} · {my_hero.strength_score:.0f}分]   胜率 {my_hero.win_rate:.1%}",
+                    f"font-size: 10.5pt; font-weight: bold; color: {col};",
+                    word_wrap=True,
+                )
+            )
+            if my_hero.core_items:
+                mb_lay.addWidget(
+                    make_shadow_label(
+                        "核心出装：" + " / ".join(my_hero.core_items[:4]),
+                        "font-size: 8.8pt; color: #D1D5DB;",
+                        word_wrap=True,
+                    )
+                )
+        else:
+            mb_lay.addWidget(
+                make_shadow_label(
+                    "等待选择英雄...",
+                    "font-size: 10pt; font-weight: bold; color: #E5E7EB;",
+                )
+            )
+        self.root_lay.addWidget(my_box)
+
+        # 2. 替补席与候选池英雄排行
+        pool_ids: List[str] = []
+        for cid in snap.subset_champion_ids + snap.bench_champion_ids:
+            if cid and cid != "0" and cid not in pool_ids:
+                pool_ids.append(cid)
+
+        pool_heroes = [h for cid in pool_ids if (h := self.store.resolve_hero(cid)) is not None]
+        pool_heroes.sort(key=lambda h: h.strength_score, reverse=True)
+
+        if pool_heroes:
+            bench_box = QFrame()
+            bench_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 62); border-radius: 6px; border: none; }")
+            bb_lay = QVBoxLayout(bench_box)
+            bb_lay.setContentsMargins(10, 7, 10, 7)
+            bb_lay.setSpacing(2)
+
+            bb_lay.addWidget(
+                make_shadow_label(
+                    f"可选池 / 替补席排行 ({len(pool_heroes)})",
+                    "font-size: 9.2pt; font-weight: bold; color: #9CA3AF;",
+                )
+            )
+            for bh in pool_heroes[:10]:
+                is_top = bh.tier_grade in ("T0", "T1")
+                bcol = "#DFC184" if is_top else ("#9CA3AF" if bh.tier_grade == "T5" else "#F3F4F6")
+                tip = "  [优先]" if is_top else ""
+                bb_lay.addWidget(
+                    make_shadow_label(
+                        f"{bh.tier_grade} ({bh.strength_score:.0f}分)  {bh.name}   {bh.win_rate:.1%}{tip}",
+                        f"font-size: 9.3pt; font-weight: {'bold' if is_top else 'normal'}; color: {bcol};",
+                    )
+                )
+            self.root_lay.addWidget(bench_box)
+
+        # 3. 己方阵容评级
+        if snap.allies:
+            team_box = QFrame()
+            team_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 62); border-radius: 6px; border: none; }")
+            tb_lay = QVBoxLayout(team_box)
+            tb_lay.setContentsMargins(10, 7, 10, 7)
+            tb_lay.setSpacing(2)
+
+            ally_heroes: List[HeroInfo] = []
+            tb_lay.addWidget(
+                make_shadow_label(
+                    "己方阵容",
+                    "font-size: 9.2pt; font-weight: bold; color: #9CA3AF;",
+                )
+            )
+            for ap in snap.allies:
+                ah = self.store.resolve_hero(ap.champion_id) or self.store.resolve_hero(ap.champion_name)
+                me_mark = "[我] " if ap.is_self else ""
+                mmr_val = mmr_lookup.get(ap.puuid) or mmr_lookup.get(ap.display_name)
+                mmr_tag = f" · 海斗{mmr_val}" if mmr_val else ""
+                if ah:
+                    ally_heroes.append(ah)
+                    acol = "#DFC184" if ap.is_self else "#E5E7EB"
+                    line_txt = f"{me_mark}{ah.tier_grade}  {ah.name}  ({ah.win_rate:.1%}{mmr_tag})"
+                else:
+                    acol = "#9CA3AF"
+                    line_txt = f"{me_mark}选择中 ({ap.display_name.split('#')[0]}{mmr_tag})"
+                tb_lay.addWidget(
+                    make_shadow_label(line_txt, f"font-size: 9pt; color: {acol};")
+                )
+
+            if len(ally_heroes) >= 2:
+                tot_dpm = sum(max(1000.0, x.dpm) for x in ally_heroes)
+                p_share = sum(max(1000.0, x.dpm) * x.phys_ratio for x in ally_heroes) / tot_dpm
+                m_share = sum(max(1000.0, x.dpm) * x.magic_ratio for x in ally_heroes) / tot_dpm
+                warn = " (物理偏多)" if p_share >= 0.72 else (" (法伤偏多)" if m_share >= 0.72 else "")
+                tb_lay.addWidget(
+                    make_shadow_label(
+                        f"队伍伤害结构：物理 {p_share:.0%} / 法伤 {m_share:.0%}{warn}",
+                        "font-size: 8.5pt; color: #9CA3AF;",
+                    )
+                )
+            self.root_lay.addWidget(team_box)
+
+        self.adjustSize()
+        self.sync_to_client_window()
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+
+
+class AugmentOverlayWindow(ClickThroughHudBase):
+    """局内三选一选牌透明底 HUD（极简干净：仅首选卡淡砂金标示，其余柔和纯白）"""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("HexBox-Lite 选牌推荐透明 HUD")
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        self.vbox = QVBoxLayout(self)
+        self.vbox.setContentsMargins(6, 4, 6, 4)
+        self.vbox.setSpacing(6)
+
+        self.top_row = QHBoxLayout()
+        self.top_row.addStretch(1)
+        self.header_lbl = make_shadow_label(
+            "",
+            "font-size: 9.5pt; font-weight: bold; color: #D1D5DB; padding: 2px 10px;",
+        )
+        self.top_row.addWidget(self.header_lbl)
+        self.top_row.addStretch(1)
+        self.vbox.addLayout(self.top_row)
+
+        self.cards_layout = QHBoxLayout()
+        self.cards_layout.setSpacing(22)
+        self.vbox.addLayout(self.cards_layout)
+
+    def align_above_game_cards(self, phys_win_rect: Optional[Tuple[int, int, int, int]]) -> None:
+        if phys_win_rect:
+            lx, ly, lw, lh = phys_to_logical_rect(*phys_win_rect)
+            eff_w = min(float(lw), float(lh) * (16.0 / 9.0))
+            x_off = (float(lw) - eff_w) * 0.5
+            hud_w = int(round(eff_w * 0.58))
+            self.setFixedWidth(max(760, hud_w))
+            self.adjustSize()
+            hud_h = self.height()
+            cx = lx + int(round(x_off + eff_w * 0.5))
+            card_top_y = ly + int(round(lh * 0.24))
+            target_y = max(ly + 10, card_top_y - hud_h + 10)
+            self.move(cx - self.width() // 2, target_y)
+        else:
+            scr = QApplication.primaryScreen()
+            if scr:
+                geo = scr.availableGeometry()
+                self.setFixedWidth(max(820, min(1240, int(geo.width() * 0.56))))
+                self.adjustSize()
+                self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 28)
+
+    def update_evaluations(
+        self,
+        evals: List[CardEvaluation],
+        my_hero: Optional[HeroInfo],
+        picked_augments: List[str],
+        stage: int,
+        ocr_ms: Optional[float] = None,
+        phys_win_rect: Optional[Tuple[int, int, int, int]] = None,
+    ) -> None:
+        while self.cards_layout.count():
+            item = self.cards_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        hname = my_hero.name if my_hero else "当前英雄"
+        picked_str = " / ".join(picked_augments) if picked_augments else "无"
+        self.header_lbl.setText(
+            f"{hname} · 第{stage}轮选牌  (已选: {picked_str}  |  点卡自动记录 或 Alt+1/2/3)"
+        )
+
+        for ev in evals:
+            col_box = QFrame()
+            top_bdr = "border-top: 2px solid #DFC184;" if ev.is_best else "border: none;"
+            col_box.setStyleSheet(
+                f"QFrame {{ background: rgba(10, 13, 18, 68); border-radius: 6px; {top_bdr} }}"
+            )
+            cl = QVBoxLayout(col_box)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(3)
+
+            sc_col = "#DFC184" if ev.is_best else ("#E07A7A" if ev.final_score < 50 else "#F3F4F6")
+            best_tag = "[推荐] " if ev.is_best else ""
+            cl.addWidget(
+                make_shadow_label(
+                    f"{best_tag}{ev.final_score:.1f}分  ({ev.grade})",
+                    f"font-size: 13pt; font-weight: bold; color: {sc_col};",
+                )
+            )
+
+            slot_key = f"Alt+{ev.slot_index + 1}"
+            cl.addWidget(
+                make_shadow_label(
+                    f"{ev.augment_name}  [{slot_key}]",
+                    "font-size: 10pt; font-weight: bold; color: #FFFFFF;",
+                    word_wrap=True,
+                )
+            )
+
+            cl.addWidget(
+                make_shadow_label(
+                    f"英雄{ev.hero_delta:+.0f} · 轮次{ev.stage_delta:+.0f} · 联动{ev.synergy_delta:+.0f} · 克制{ev.matchup_delta:+.0f}",
+                    "font-size: 8.5pt; color: #CBD5E1;",
+                )
+            )
+
+            for raw_r in ev.reasons[:2]:
+                is_warn = "⚠" in raw_r or "冲突" in raw_r
+                r_txt = clean_reason_text(raw_r).replace("⚠", "[冲突]").strip()
+                rc = "#E07A7A" if is_warn else ("#DFC184" if ev.is_best else "#E5E7EB")
+                cl.addWidget(
+                    make_shadow_label(r_txt, f"font-size: 9pt; color: {rc};", word_wrap=True)
+                )
+
+            self.cards_layout.addWidget(col_box, 1)
+
+        self.align_above_game_cards(phys_win_rect)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+
+
+class RosterOverlayWindow(ClickThroughHudBase):
+    """进局双方 10 人预估海斗分全透明穿透 HUD (F8 显隐，简洁无花眼色调)"""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("HexBox-Lite 双方预估海斗分透明 HUD")
+        target_w = 960
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            target_w = max(860, min(1240, int(geo.width() * 0.52)))
+        self.setMinimumWidth(target_w)
+        self._build_ui()
+        self._position_top_hud()
+
+    def _position_top_hud(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            self.move(geo.x() + (geo.width() - self.minimumWidth()) // 2, geo.y() + 48)
+
+    def _build_ui(self) -> None:
+        vbox = QVBoxLayout(self)
+        vbox.setContentsMargins(8, 6, 8, 6)
+        vbox.setSpacing(8)
+
+        self.summary_lbl = make_shadow_label(
+            "双方预估海斗分对比（进入对局读条自动更新 · 按 F8 开关显示）",
+            "font-size: 10.5pt; font-weight: bold; color: #F3F4F6; padding: 3px 8px;",
+            word_wrap=True,
+        )
+        vbox.addWidget(self.summary_lbl)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(20)
+        self.ally_box = QVBoxLayout()
+        self.ally_box.setSpacing(4)
+        self.enemy_box = QVBoxLayout()
+        self.enemy_box.setSpacing(4)
+        cols.addLayout(self.ally_box, 1)
+        cols.addLayout(self.enemy_box, 1)
+        vbox.addLayout(cols)
+
+    def _fill_team_column(self, layout: QVBoxLayout, title: str, players: List[PlayerEstimate]) -> None:
+        while layout.count():
+            it = layout.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        layout.addWidget(
+            make_shadow_label(title, "font-size: 10pt; font-weight: bold; color: #D1D5DB;")
+        )
+
+        if not players:
+            layout.addWidget(
+                make_shadow_label("等待进入对局读条获取双方名单...", "font-size: 9.2pt; color: #9CA3AF;")
+            )
+            return
+
+        for p in players:
+            row_frame = QFrame()
+            bg = "rgba(35, 52, 74, 82)" if p.is_self else "rgba(10, 13, 18, 64)"
+            left_bar = "border-left: 2px solid #DFC184;" if p.is_self else "border: none;"
+            row_frame.setStyleSheet(f"QFrame {{ background: {bg}; border-radius: 5px; {left_bar} }}")
+            rl = QVBoxLayout(row_frame)
+            rl.setContentsMargins(10, 5, 10, 5)
+            rl.setSpacing(2)
+
+            line1 = QHBoxLayout()
+            me_badge = "[我] " if p.is_self else ""
+            line1.addWidget(
+                make_shadow_label(
+                    f"{me_badge}{p.hero_name} · {p.display_name}",
+                    "font-size: 9.6pt; font-weight: bold; color: #F3F4F6;",
+                ),
+                1,
+            )
+
+            if p.estimated_mmr is not None:
+                sc_str = f"海斗 {p.estimated_mmr} ({p.top_percent_text})"
+                sc_col = "#DFC184" if p.estimated_mmr >= 2600 else "#F3F4F6"
+            else:
+                sc_str = "暂无评分"
+                sc_col = "#9CA3AF"
+            line1.addWidget(
+                make_shadow_label(sc_str, f"font-size: 9.8pt; font-weight: bold; color: {sc_col};")
+            )
+            rl.addLayout(line1)
+
+            line2 = QHBoxLayout()
+            premade_str = f" [{p.premade_label}]" if p.premade_label else ""
+            line2.addWidget(
+                make_shadow_label(
+                    f"近30天 {p.recent_games}场 · 胜率 {p.win_rate:.0%} · KDA {p.avg_kda:.1f} · 场均评分 {p.hex_perf_score:.0f}",
+                    "font-size: 8.5pt; color: #CBD5E1;",
+                ),
+                1,
+            )
+            line2.addWidget(
+                make_shadow_label(
+                    f"{p.tag}{premade_str}",
+                    "font-size: 8.5pt; color: #D1D5DB;",
+                )
+            )
+            rl.addLayout(line2)
+
+            layout.addWidget(row_frame)
+
+    def update_report(self, report: MatchMmrReport) -> None:
+        self.summary_lbl.setText(f"{report.summary_text}   [F8 隐藏]")
+        self._fill_team_column(self.ally_box, f"己方阵营（均分 {report.ally_avg_mmr}）", report.allies)
+        self._fill_team_column(self.enemy_box, f"敌方阵营（均分 {report.enemy_avg_mmr}）", report.enemies)
+        self.adjustSize()
+
+
+class FeatureSwitchCard(QFrame):
+    """极简低饱和开关卡片（去除刺眼荧光绿粗框，采用克制石板蓝胶囊开关）"""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        initial: bool = True,
+        action_label: str = "",
+        on_action: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__()
+        self.enabled = initial
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 11, 14, 11)
+        lay.setSpacing(10)
+
+        text_box = QVBoxLayout()
+        text_box.setSpacing(3)
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet("font-size: 10.2pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
+        self.lbl_sub = QLabel(subtitle)
+        self.lbl_sub.setWordWrap(True)
+        self.lbl_sub.setStyleSheet("font-size: 8.6pt; color: #8B949E; border: none; background: transparent;")
+        text_box.addWidget(self.lbl_title)
+        text_box.addWidget(self.lbl_sub)
+        lay.addLayout(text_box, 1)
+
+        if action_label and on_action:
+            self.btn_act = QPushButton(action_label)
+            self.btn_act.setCursor(QCursor(Qt.PointingHandCursor))
+            self.btn_act.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            self.btn_act.setStyleSheet(
+                "QPushButton { background: #21262F; color: #C9D1D9; border: 1px solid #30363D; "
+                "border-radius: 5px; padding: 6px 11px; font-size: 8.8pt; }"
+                "QPushButton:hover { background: #2B313C; }"
+            )
+            self.btn_act.clicked.connect(on_action)
+            lay.addWidget(self.btn_act)
+
+        self.btn_toggle = QPushButton()
+        self.btn_toggle.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_toggle.setMinimumWidth(88)
+        self.btn_toggle.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self.btn_toggle.clicked.connect(self.flip)
+        lay.addWidget(self.btn_toggle)
+
+        self._apply_visual()
+
+    def flip(self) -> None:
+        self.enabled = not self.enabled
+        self._apply_visual()
+        self.toggled.emit(self.enabled)
+
+    def _apply_visual(self) -> None:
+        if self.enabled:
+            self.setStyleSheet(
+                "FeatureSwitchCard { background-color: #181C24; border: 1px solid #364B68; border-radius: 8px; }"
+            )
+            self.btn_toggle.setText("已开启")
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #2D5A8E; color: #F0F4F8; border: none; "
+                "border-radius: 5px; padding: 6px 14px; font-size: 9.2pt; font-weight: bold; }"
+                "QPushButton:hover { background-color: #386BA6; }"
+            )
+        else:
+            self.setStyleSheet(
+                "FeatureSwitchCard { background-color: #16191E; border: 1px solid #262B33; border-radius: 8px; }"
+            )
+            self.btn_toggle.setText("已关闭")
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #242932; color: #8B949E; border: none; "
+                "border-radius: 5px; padding: 6px 14px; font-size: 9.2pt; }"
+                "QPushButton:hover { background-color: #2E3440; }"
+            )
+
+
+class LcuPollWorker(QThread):
+    session_updated = pyqtSignal(object)
+    mmr_ready = pyqtSignal(object)
+
+    def __init__(self, lcu: LcuConnector, estimator: MmrEstimator):
+        super().__init__()
+        self.lcu = lcu
+        self.estimator = estimator
+        self._running = True
+        self._last_roster_sig = ""
+
+    def stop(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        while self._running:
+            phase = "Disconnected"
+            try:
+                snap = self.lcu.fetch_session_snapshot()
+                phase = snap.phase
+                self.session_updated.emit(snap)
+
+                if snap.connected and (snap.allies or snap.enemies):
+                    sig = (
+                        snap.phase
+                        + "|"
+                        + ",".join(p.puuid or p.display_name for p in snap.allies)
+                        + "|"
+                        + ",".join(p.puuid or p.display_name for p in snap.enemies)
+                    )
+                    if sig != self._last_roster_sig:
+                        self._last_roster_sig = sig
+                        report = self.estimator.evaluate_session(snap)
+                        self.mmr_ready.emit(report)
+            except Exception:
+                pass
+
+            wait_ticks = 10 if phase == "ChampSelect" else 28
+            for _ in range(wait_ticks):
+                if not self._running:
+                    break
+                self.msleep(100)
+
+
+class SnapshotRebuildWorker(QThread):
+    finished_ok = pyqtSignal(dict)
+    failed_err = pyqtSignal(str)
+
+    def __init__(self, estimator: MmrEstimator, region: str = "HN1"):
+        super().__init__()
+        self.estimator = estimator
+        self.region = region
+
+    def run(self) -> None:
+        try:
+            meta = self.estimator.rebuild_region_snapshot(self.region)
+            self.finished_ok.emit(meta)
+        except Exception as e:
+            self.failed_err.emit(str(e))
+
+
+class VersionSyncWorker(QThread):
+    finished_ok = pyqtSignal(bool, str)
+
+    def __init__(self, store: HexDataStore, lcu: LcuConnector):
+        super().__init__()
+        self.store = store
+        self.lcu = lcu
+
+    def run(self) -> None:
+        try:
+            ok, msg = self.store.sync_from_lcu(self.lcu)
+            self.finished_ok.emit(ok, msg)
+        except Exception as e:
+            self.finished_ok.emit(False, f"同步异常：{e}")
+
+
+class ProfileQueryWorker(QThread):
+    finished_ok = pyqtSignal(object)
+    failed_err = pyqtSignal(str)
+
+    def __init__(
+        self,
+        lcu: LcuConnector,
+        estimator: MmrEstimator,
+        query_name: str,
+        puuid: str = "",
+        force_refresh: bool = False,
+    ):
+        super().__init__()
+        self.lcu = lcu
+        self.estimator = estimator
+        self.query_name = query_name.strip()
+        self.puuid = puuid.strip()
+        self.force_refresh = force_refresh
+
+    def run(self) -> None:
+        try:
+            if not self.lcu.discover():
+                self.failed_err.emit("未检测到运行中的英雄联盟客户端，请先启动客户端后查询。")
+                return
+
+            target_puuid = self.puuid
+            target_name = self.query_name
+
+            if not target_puuid:
+                info = self.lcu.lookup_player_by_name(self.query_name)
+                if not info or not info.get("puuid"):
+                    hint = (
+                        f"未找到玩家「{self.query_name}」，请确认输入完整 游戏名#编号，且属于本大区。"
+                        if self.query_name
+                        else "暂未读取到当前登录召唤师信息。"
+                    )
+                    self.failed_err.emit(hint)
+                    return
+                target_puuid = info["puuid"]
+                target_name = info["display_name"]
+
+            analysis = self.estimator.analyze_player_profile(
+                target_puuid, target_name, force_refresh=self.force_refresh
+            )
+            self.finished_ok.emit(analysis)
+        except Exception as e:
+            self.failed_err.emit(f"查询异常：{e}")
+
+
+class MainControlWindow(QMainWindow):
+    """极简护眼主界面 + 纯无监督艾欧尼亚海克斯大乱斗超图谱分解工作台"""
+
+    crawler_status_sig = pyqtSignal(object)
+
+    def __init__(
+        self,
+        store: HexDataStore,
+        reco: AugmentRecoEngine,
+        ocr: LocalAugmentOcr,
+        lcu: LcuConnector,
+        estimator: MmrEstimator,
+    ):
+        super().__init__()
+        self.store = store
+        self.reco = reco
+        self.ocr = ocr
+        self.lcu = lcu
+        self.estimator = estimator
+
+        self.setWindowTitle("HexBox-Lite 海克斯大乱斗助手")
+        self._apply_responsive_window_geometry()
+
+        self.current_my_hero: Optional[HeroInfo] = None
+        self.current_enemies: List[HeroInfo] = []
+        self.picked_augments: List[str] = []
+        self.latest_mmr_report: Optional[MatchMmrReport] = None
+        self.latest_snap: Optional[GameSessionSnapshot] = None
+        self.ally_mmr_cache: Dict[str, int] = {}
+        self.current_analysis: Optional[PlayerProfileAnalysis] = None
+        self._query_worker: Optional[ProfileQueryWorker] = None
+
+        self._active_game_id: int = 0
+        self._auto_loaded_self = False
+        self._last_ocr_sig = ""
+        self._active_offer_names: List[str] = []
+        self._last_offer_phys_rect: Optional[Tuple[int, int, int, int]] = None
+        self._pending_clicked_slot: Optional[int] = None
+        self._miss_streak = 0
+        self._last_f8_ts: float = 0.0
+        self._f8_was_down: bool = False
+        self._snapshot_worker: Optional[SnapshotRebuildWorker] = None
+        self._version_worker: Optional[VersionSyncWorker] = None
+
+        self.crawler_status_sig.connect(self._on_crawler_status)
+        self.crawler = Hn1HexCrawler(
+            lcu=self.lcu,
+            cache_db=self.lcu.cache_db,
+            region="HN1",
+            on_status=lambda st: self.crawler_status_sig.emit(st),
+        )
+
+        self.champ_select_overlay = ChampSelectOverlayWindow(self.store)
+        self.augment_overlay = AugmentOverlayWindow()
+        self.roster_overlay = RosterOverlayWindow()
+
+        self._build_ui()
+        self._refresh_pool_status_label()
+        self._register_hotkeys()
+
+        self.worker = LcuPollWorker(self.lcu, self.estimator)
+        self.worker.session_updated.connect(self._on_lcu_snapshot)
+        self.worker.mmr_ready.connect(self._on_mmr_report)
+        self.worker.start()
+
+        self.ocr_timer = QTimer(self)
+        self.ocr_timer.setInterval(1000)
+        self.ocr_timer.timeout.connect(self._auto_ocr_tick)
+        self.ocr_timer.start()
+
+        self.click_watch_timer = QTimer(self)
+        self.click_watch_timer.setInterval(80)
+        self.click_watch_timer.timeout.connect(self._watch_offer_card_click)
+        self.click_watch_timer.start()
+
+    def _apply_responsive_window_geometry(self) -> None:
+        self.setMinimumSize(1060, 680)
+        screen = QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            w = max(1220, min(1880, int(geo.width() * 0.76)))
+            h = max(780, min(1140, int(geo.height() * 0.82)))
+            self.resize(w, h)
+            self.move(geo.x() + (geo.width() - w) // 2, geo.y() + (geo.height() - h) // 2)
+        else:
+            self.resize(1380, 860)
+
+    def _register_hotkeys(self) -> None:
+        user32 = ctypes.windll.user32
+        user32.RegisterHotKey(None, HOTKEY_ID_F8, 0, VK_F8)
+        user32.RegisterHotKey(None, HOTKEY_ID_F9, 0, VK_F9)
+        user32.RegisterHotKey(None, HOTKEY_ID_ALT1, MOD_ALT, VK_1)
+        user32.RegisterHotKey(None, HOTKEY_ID_ALT2, MOD_ALT, VK_2)
+        user32.RegisterHotKey(None, HOTKEY_ID_ALT3, MOD_ALT, VK_3)
+        self._hk_filter = WinHotkeyFilter(
+            self.toggle_roster_overlay, self.manual_ocr_scan, self._on_alt_pick_slot
+        )
+        app = QApplication.instance()
+        if app:
+            app.installNativeEventFilter(self._hk_filter)
+
+    def closeEvent(self, event):
+        user32 = ctypes.windll.user32
+        for hk_id in (HOTKEY_ID_F8, HOTKEY_ID_F9, HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3):
+            user32.UnregisterHotKey(None, hk_id)
+        self.ocr_timer.stop()
+        self.click_watch_timer.stop()
+        self.crawler.stop()
+        self.worker.stop()
+        self.worker.wait(1500)
+        self.champ_select_overlay.close()
+        self.augment_overlay.close()
+        self.roster_overlay.close()
+        self.lcu.cache_db.close()
+        super().closeEvent(event)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        central.setStyleSheet(
+            """
+            QWidget { background-color: #121418; color: #D1D5DB; font-family: "Microsoft YaHei UI"; font-size: 10pt; }
+            QFrame#Panel { background-color: #181B21; border: 1px solid #262B34; border-radius: 8px; }
+            QFrame#MetricBox { background-color: #1C2028; border: 1px solid #2A303B; border-radius: 7px; }
+            QFrame#TeamBanner { background-color: #181B21; border: 1px solid #262B34; border-radius: 7px; }
+            QLineEdit {
+                background-color: #13161B; border: 1px solid #2E3440; border-radius: 6px;
+                padding: 7px 13px; font-size: 10pt; color: #E5E7EB;
+            }
+            QLineEdit:focus { border: 1px solid #4B7BEC; }
+            QPushButton#PrimaryBtn {
+                background-color: #2D5A8E; color: #F0F4F8; border: none;
+                border-radius: 6px; padding: 7px 18px; font-weight: bold; font-size: 9.8pt;
+            }
+            QPushButton#PrimaryBtn:hover { background-color: #386BA6; }
+            QPushButton#SecondaryBtn {
+                background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D;
+                border-radius: 6px; padding: 7px 15px; font-size: 9.8pt;
+            }
+            QPushButton#SecondaryBtn:hover { background-color: #2B313C; }
+            QListWidget {
+                background-color: #181B21; border: 1px solid #262B34; border-radius: 8px; outline: none;
+                font-size: 9.4pt; color: #D1D5DB;
+            }
+            QListWidget::item {
+                border-bottom: 1px solid #20242C; padding: 10px 12px;
+            }
+            QListWidget::item:selected {
+                background-color: #222B38; color: #F3F4F6; border-left: 3px solid #4B8BF5;
+            }
+            QTableWidget {
+                background-color: #181B21; border: 1px solid #262B34; border-radius: 8px;
+                gridline-color: #20242C; outline: none; font-size: 9.4pt; color: #D1D5DB;
+                selection-background-color: #222B38;
+            }
+            QHeaderView::section {
+                background-color: #1E222A; color: #9CA3AF; font-weight: bold;
+                font-size: 9.2pt; border: none; border-bottom: 1px solid #2A303B; padding: 8px 8px;
+            }
+            """
+        )
+
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 15, 18, 15)
+        root.setSpacing(13)
+
+        # 1. 顶部客户端状态条
+        top_status_row = QHBoxLayout()
+        self.lcu_status_lbl = QLabel("客户端状态：等待连接英雄联盟客户端")
+        self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #8B949E;")
+        top_status_row.addWidget(self.lcu_status_lbl, 1)
+
+        self.picked_status_lbl = QLabel("")
+        self.picked_status_lbl.setStyleSheet("font-size: 9.4pt; color: #D1D5DB;")
+        top_status_row.addWidget(self.picked_status_lbl)
+
+        self.btn_reset_picked = QPushButton("清空已选牌")
+        self.btn_reset_picked.setStyleSheet(
+            "QPushButton { background: transparent; color: #8B949E; border: 1px solid #30363D; "
+            "border-radius: 4px; padding: 2px 9px; font-size: 8.8pt; }"
+            "QPushButton:hover { color: #E5E7EB; border-color: #484F58; }"
+        )
+        self.btn_reset_picked.clicked.connect(self._clear_picked_augments)
+        self.btn_reset_picked.hide()
+        top_status_row.addWidget(self.btn_reset_picked)
+        root.addLayout(top_status_row)
+
+        # 2. 三大功能开关卡片
+        switches_row = QHBoxLayout()
+        switches_row.setSpacing(12)
+
+        self.sw_champ = FeatureSwitchCard(
+            title="选人界面胜率与评级",
+            subtitle="选英雄阶段透明悬浮当前与替补席英雄胜率、T0~T5 等级",
+            initial=True,
+        )
+        self.sw_champ.toggled.connect(self._on_champ_switch_toggled)
+
+        self.sw_roster = FeatureSwitchCard(
+            title="进局自动显示双方隐藏分",
+            subtitle="进入读条透明悬浮双方 10 人海斗分（关闭后局内按 F8 仍可随时唤出）",
+            initial=True,
+            action_label="F8 面板",
+            on_action=self.toggle_roster_overlay,
+        )
+        self.sw_roster.toggled.connect(self._on_roster_switch_toggled)
+
+        self.sw_ocr = FeatureSwitchCard(
+            title="局内选牌联动打分",
+            subtitle="三选一卡片上方透明悬浮四维评分（点击选卡自动记录 · F9 重扫）",
+            initial=True,
+            action_label="F9 扫牌",
+            on_action=self.manual_ocr_scan,
+        )
+
+        switches_row.addWidget(self.sw_champ, 1)
+        switches_row.addWidget(self.sw_roster, 1)
+        switches_row.addWidget(self.sw_ocr, 1)
+        root.addLayout(switches_row)
+
+        # 2.5 极简艾欧尼亚海斗数据池与版本持续更新控制条
+        pool_bar = QFrame()
+        pool_bar.setObjectName("TeamBanner")
+        pb_lay = QHBoxLayout(pool_bar)
+        pb_lay.setContentsMargins(14, 7, 14, 7)
+        pb_lay.setSpacing(10)
+
+        self.lbl_pool_status = QLabel("艾欧尼亚(HN1)海斗池：读取中...")
+        self.lbl_pool_status.setStyleSheet("font-size: 9.1pt; color: #9CA3AF; border: none;")
+        pb_lay.addWidget(self.lbl_pool_status, 1)
+
+        self.btn_crawl = QPushButton("开始采集")
+        self.btn_crawl.setObjectName("SecondaryBtn")
+        self.btn_crawl.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_crawl.setStyleSheet(
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
+            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        self.btn_crawl.clicked.connect(self._on_toggle_crawler)
+        pb_lay.addWidget(self.btn_crawl)
+
+        self.btn_rebuild = QPushButton("重建谱快照")
+        self.btn_rebuild.setObjectName("SecondaryBtn")
+        self.btn_rebuild.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_rebuild.setStyleSheet(
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
+            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        self.btn_rebuild.clicked.connect(self._on_rebuild_snapshot_clicked)
+        pb_lay.addWidget(self.btn_rebuild)
+
+        self.btn_sync_ver = QPushButton("同步游戏版本")
+        self.btn_sync_ver.setObjectName("SecondaryBtn")
+        self.btn_sync_ver.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_sync_ver.setStyleSheet(
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
+            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        self.btn_sync_ver.clicked.connect(self._on_sync_version_clicked)
+        pb_lay.addWidget(self.btn_sync_ver)
+        root.addWidget(pool_bar)
+
+        # 3. 隐藏分查询与总览面板
+        search_panel = QFrame()
+        search_panel.setObjectName("Panel")
+        sp_lay = QVBoxLayout(search_panel)
+        sp_lay.setContentsMargins(16, 13, 16, 13)
+        sp_lay.setSpacing(11)
+
+        s_bar = QHBoxLayout()
+        s_bar.setSpacing(10)
+        s_title = QLabel("隐藏分查询与战绩分析")
+        s_title.setStyleSheet("font-size: 10.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+        s_bar.addWidget(s_title)
+
+        self.inp_search = QLineEdit()
+        self.inp_search.setPlaceholderText("输入 游戏名#编号 查询本服预估海斗分与近期战绩（回车查询）")
+        self.inp_search.returnPressed.connect(self.on_search_clicked)
+        s_bar.addWidget(self.inp_search, 1)
+
+        self.btn_search = QPushButton("查询")
+        self.btn_search.setObjectName("PrimaryBtn")
+        self.btn_search.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_search.clicked.connect(self.on_search_clicked)
+        s_bar.addWidget(self.btn_search)
+
+        self.btn_me = QPushButton("查我自己")
+        self.btn_me.setObjectName("SecondaryBtn")
+        self.btn_me.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_me.clicked.connect(lambda: self.trigger_profile_query("", force_refresh=True))
+        s_bar.addWidget(self.btn_me)
+
+        sp_lay.addLayout(s_bar)
+
+        metrics_row = QHBoxLayout()
+        metrics_row.setSpacing(12)
+
+        self.m1_title, self.m1_val, self.m1_sub, box1 = self._make_metric_box(
+            "预估海斗分 (中位 1367 · 前1% 2800)", "--", "基于近 30 天同局匹配超图谱分解"
+        )
+        self.m2_title, self.m2_val, self.m2_sub, box2 = self._make_metric_box(
+            "参考分数区间 & 数据量", "--", "5 折超边重采样位置抖动评估"
+        )
+        self.m3_title, self.m3_val, self.m3_sub, box3 = self._make_metric_box(
+            "近期战绩 & 平均本局评分", "--", "海斗分看匹配位置，本局评分看单场发挥"
+        )
+        self.m4_title, self.m4_val, self.m4_sub, box4 = self._make_metric_box(
+            "近期常用英雄", "--", "按近期场次、胜场与本局评分统计"
+        )
+        self.m4_val.setStyleSheet("font-size: 9.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+
+        metrics_row.addWidget(box1, 11)
+        metrics_row.addWidget(box2, 11)
+        metrics_row.addWidget(box3, 11)
+        metrics_row.addWidget(box4, 11)
+        sp_lay.addLayout(metrics_row)
+
+        root.addWidget(search_panel)
+
+        # 4. 下半部：左侧近期对局列表 + 右侧单场 10 人详单
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(10)
+
+        left_wrap = QWidget()
+        lw_lay = QVBoxLayout(left_wrap)
+        lw_lay.setContentsMargins(0, 0, 0, 0)
+        lw_lay.setSpacing(6)
+        self.lbl_list_head = QLabel("近期对局列表（含双方队伍均分）")
+        self.lbl_list_head.setStyleSheet("font-size: 9.6pt; font-weight: bold; color: #9CA3AF;")
+        lw_lay.addWidget(self.lbl_list_head)
+
+        self.match_list = QListWidget()
+        self.match_list.setWordWrap(True)
+        self.match_list.setSpacing(1)
+        self.match_list.currentRowChanged.connect(self._on_match_selected)
+        lw_lay.addWidget(self.match_list, 1)
+        splitter.addWidget(left_wrap)
+
+        right_wrap = QWidget()
+        rw_lay = QVBoxLayout(right_wrap)
+        rw_lay.setContentsMargins(0, 0, 0, 0)
+        rw_lay.setSpacing(8)
+
+        self.team_banner = QFrame()
+        self.team_banner.setObjectName("TeamBanner")
+        tb_lay = QHBoxLayout(self.team_banner)
+        tb_lay.setContentsMargins(14, 8, 14, 8)
+        self.lbl_team_avg = QLabel("选择左侧对局查看蓝红双方平均海斗分与同局 10 人详单（双击同局玩家可穿透查分）")
+        self.lbl_team_avg.setWordWrap(True)
+        self.lbl_team_avg.setStyleSheet("font-size: 9.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+        tb_lay.addWidget(self.lbl_team_avg, 1)
+        rw_lay.addWidget(self.team_banner)
+
+        self.detail_table = QTableWidget(0, 8)
+        self.detail_table.setHorizontalHeaderLabels([
+            "阵营结果", "召唤师 (双击查分)", "英雄", "预估海斗分", "K / D / A", "伤害 (占比)", "本局评分", "强化符文 / 装备"
+        ])
+        self.detail_table.verticalHeader().setVisible(False)
+        self.detail_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.detail_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.detail_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.detail_table.setSelectionMode(QAbstractItemView.SingleSelection)
+
+        hdr = self.detail_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.Interactive)
+        self.detail_table.setColumnWidth(1, 175)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(7, QHeaderView.Stretch)
+
+        self.detail_table.cellDoubleClicked.connect(self._on_table_player_double_clicked)
+        rw_lay.addWidget(self.detail_table, 1)
+        splitter.addWidget(right_wrap)
+
+        total_w = self.width()
+        splitter.setSizes([int(total_w * 0.35), int(total_w * 0.65)])
+        root.addWidget(splitter, 1)
+
+    @staticmethod
+    def _make_metric_box(title: str, val: str, sub: str):
+        box = QFrame()
+        box.setObjectName("MetricBox")
+        box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(4)
+
+        lt = QLabel(title)
+        lt.setWordWrap(True)
+        lt.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none;")
+        lv = QLabel(val)
+        lv.setWordWrap(True)
+        lv.setStyleSheet("font-size: 14.5pt; font-weight: bold; color: #F3F4F6; border: none;")
+        ls = QLabel(sub)
+        ls.setWordWrap(True)
+        ls.setStyleSheet("font-size: 8.6pt; color: #8B949E; border: none;")
+
+        lay.addWidget(lt)
+        lay.addWidget(lv)
+        lay.addWidget(ls)
+        lay.addStretch(1)
+        return lt, lv, ls, box
+
+    # ---------------- 已选海克斯管理 ----------------
+    def _add_picked_augment(self, aug_name: str) -> None:
+        if aug_name and aug_name in self.store.augments_by_name and aug_name not in self.picked_augments:
+            self.picked_augments.append(aug_name)
+            self._refresh_picked_status()
+
+    def _clear_picked_augments(self) -> None:
+        self.picked_augments.clear()
+        self._last_ocr_sig = ""
+        self._active_offer_names.clear()
+        self._pending_clicked_slot = None
+        self._refresh_picked_status()
+
+    def _refresh_picked_status(self) -> None:
+        if not self.picked_augments:
+            self.picked_status_lbl.setText("")
+            self.btn_reset_picked.hide()
+        else:
+            joined = " / ".join(self.picked_augments)
+            self.picked_status_lbl.setText(f"本局已选海克斯：{joined}")
+            self.btn_reset_picked.show()
+
+    def _on_alt_pick_slot(self, slot_idx: int) -> None:
+        if 0 <= slot_idx < len(self._active_offer_names):
+            chosen = self._active_offer_names[slot_idx]
+            self._add_picked_augment(chosen)
+            self._pending_clicked_slot = None
+            self.augment_overlay.hide()
+
+    def _watch_offer_card_click(self) -> None:
+        # 局内 F8 全局物理按键上升沿兜底检测（防止游戏窗口前台吞掉 WM_HOTKEY）
+        try:
+            f8_down = (ctypes.windll.user32.GetAsyncKeyState(VK_F8) & 0x8000) != 0
+            if f8_down and not self._f8_was_down:
+                self.toggle_roster_overlay()
+            self._f8_was_down = f8_down
+        except Exception:
+            pass
+
+        if not self.augment_overlay.isVisible() or not self._active_offer_names or not self._last_offer_phys_rect:
+            return
+        if (ctypes.windll.user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0:
+            return
+        try:
+            cx, cy = win32api.GetCursorPos()
+            wx, wy, ww, wh = self._last_offer_phys_rect
+            if ww <= 0 or wh <= 0:
+                return
+            rel_y = (cy - wy) / float(wh)
+            if not (0.24 <= rel_y <= 0.78):
+                return
+            eff_w = min(float(ww), float(wh) * (16.0 / 9.0))
+            x_off = (float(ww) - eff_w) * 0.5
+            norm_x = (cx - wx - x_off) / max(1.0, eff_w)
+            if 0.19 <= norm_x < 0.405:
+                self._pending_clicked_slot = 0
+            elif 0.405 <= norm_x < 0.595:
+                self._pending_clicked_slot = 1
+            elif 0.595 <= norm_x <= 0.81:
+                self._pending_clicked_slot = 2
+        except Exception:
+            pass
+
+    def _on_champ_switch_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            self.champ_select_overlay.hide()
+        elif self.latest_snap and self.latest_snap.phase == "ChampSelect":
+            self.champ_select_overlay.update_champ_select(self.latest_snap, self.ally_mmr_cache)
+
+    def _on_roster_switch_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            self.roster_overlay.hide()
+        elif self.latest_mmr_report and self.latest_mmr_report.enemies:
+            self.roster_overlay.show_topmost()
+
+    # ---------------- 艾欧尼亚海斗数据池、快照重建与版本同步 ----------------
+    def _refresh_pool_status_label(self, extra_msg: str = "") -> None:
+        cutoff_ms = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
+        try:
+            self.lcu.cache_db.migrate_legacy_games_to_hyperedges("HN1")
+            st = self.lcu.cache_db.get_hyperedge_stats("HN1", cutoff_ms)
+            meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        except Exception:
+            st = {"total_edges": 0, "active_players_ge3": 0}
+            meta = None
+
+        if meta:
+            ts_str = datetime.fromtimestamp(meta["built_at"]).strftime("%m-%d %H:%M")
+            snap_txt = (
+                f"快照 {meta['scored_players']} 人 "
+                f"(LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
+                f"win_t={meta.get('win_t_stat', 0.0):.2f} · 收敛 {meta.get('axis_agreement', 0.0):.2f} · {ts_str})"
+            )
+        else:
+            snap_txt = "未建快照"
+        ver_txt = f"版本 {self.store.game_version}" if self.store.game_version else "基础包"
+        msg_tail = f"  |  {extra_msg}" if extra_msg else ""
+        self.lbl_pool_status.setText(
+            f"艾欧尼亚(HN1)海斗池：{st['total_edges']} 场 / {st['active_players_ge3']} 活跃人  |  "
+            f"{snap_txt}  |  {ver_txt}{msg_tail}"
+        )
+
+    def _on_toggle_crawler(self) -> None:
+        st = self.crawler.get_status()
+        if st.running and not st.paused:
+            self.crawler.pause()
+            self.btn_crawl.setText("继续采集")
+        else:
+            self.crawler.start()
+            self.btn_crawl.setText("暂停采集")
+
+    def _on_crawler_status(self, st: CrawlerStatus) -> None:
+        if st.running and not st.paused:
+            self.btn_crawl.setText("暂停采集")
+        elif st.paused:
+            self.btn_crawl.setText("继续采集")
+        else:
+            self.btn_crawl.setText("开始采集")
+        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        snap_txt = (
+            f"快照 {meta['scored_players']} 人 "
+            f"(LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
+            f"win_t={meta.get('win_t_stat', 0.0):.2f} · 收敛 {meta.get('axis_agreement', 0.0):.2f})"
+            if meta else "未建快照"
+        )
+        ver_txt = f"版本 {self.store.game_version}" if self.store.game_version else "基础包"
+        self.lbl_pool_status.setText(
+            f"艾欧尼亚(HN1)海斗池：{st.total_edges} 场 / {st.active_players_ge3} 活跃人  |  "
+            f"{snap_txt}  |  {ver_txt}  |  {st.message}"
+        )
+
+    def _on_rebuild_snapshot_clicked(self) -> None:
+        if self._snapshot_worker is not None and self._snapshot_worker.isRunning():
+            return
+        self.btn_rebuild.setEnabled(False)
+        self.btn_rebuild.setText("重建中...")
+        self._refresh_pool_status_label("正在执行 2-Core 稀疏谱分解与整图 5 折重解...")
+        self._snapshot_worker = SnapshotRebuildWorker(self.estimator, region="HN1")
+        self._snapshot_worker.finished_ok.connect(self._on_snapshot_rebuilt)
+        self._snapshot_worker.failed_err.connect(self._on_snapshot_failed)
+        self._snapshot_worker.start()
+
+    def _on_snapshot_rebuilt(self, meta: dict) -> None:
+        self.btn_rebuild.setEnabled(True)
+        self.btn_rebuild.setText("重建谱快照")
+        self._refresh_pool_status_label(
+            f"快照已更新：{meta.get('total_edges', 0)} 场 / {meta.get('scored_players', 0)} 人 | "
+            f"LCC {meta.get('lcc_ratio', 1.0):.0%} · win_t={meta.get('win_t_stat', 0.0):.2f} · "
+            f"收敛 {meta.get('axis_agreement', 0.0):.2f}"
+        )
+
+    def _on_snapshot_failed(self, err: str) -> None:
+        self.btn_rebuild.setEnabled(True)
+        self.btn_rebuild.setText("重建谱快照")
+        self._refresh_pool_status_label(f"快照重建失败：{err}")
+
+    def _on_sync_version_clicked(self) -> None:
+        if self._version_worker is not None and self._version_worker.isRunning():
+            return
+        self.btn_sync_ver.setEnabled(False)
+        self.btn_sync_ver.setText("同步中...")
+        self._version_worker = VersionSyncWorker(self.store, self.lcu)
+        self._version_worker.finished_ok.connect(self._on_version_synced)
+        self._version_worker.start()
+
+    def _on_version_synced(self, ok: bool, msg: str) -> None:
+        self.btn_sync_ver.setEnabled(True)
+        self.btn_sync_ver.setText("同步游戏版本")
+        self._refresh_pool_status_label(msg)
+
+    # ---------------- 隐藏分查询与极简战绩渲染 ----------------
+    def on_search_clicked(self) -> None:
+        q = self.inp_search.text().strip()
+        is_same = bool(
+            self.current_analysis
+            and q
+            and q.lower() == self.current_analysis.display_name.lower()
+        )
+        self.trigger_profile_query(q, force_refresh=is_same)
+
+    def trigger_profile_query(self, query_name: str, puuid: str = "", force_refresh: bool = False) -> None:
+        if self._query_worker is not None and self._query_worker.isRunning():
+            return
+        self.btn_search.setEnabled(False)
+        self.btn_search.setText("计算中...")
+        self.btn_me.setEnabled(False)
+
+        self._query_worker = ProfileQueryWorker(
+            self.lcu, self.estimator, query_name=query_name, puuid=puuid, force_refresh=force_refresh
+        )
+        self.lbl_team_avg.setText("正在构建近 30 天本服活跃超图并求解谱主轴，请稍候...")
+        self._query_worker.finished_ok.connect(self._on_profile_loaded)
+        self._query_worker.failed_err.connect(self._on_profile_failed)
+        self._query_worker.start()
+
+    def _on_profile_failed(self, err_msg: str) -> None:
+        self.btn_search.setEnabled(True)
+        self.btn_search.setText("查询")
+        self.btn_me.setEnabled(True)
+        self.m1_title.setText("查询提示")
+        self.m1_val.setText("未获取数据")
+        self.m1_sub.setText(err_msg)
+        self.lbl_team_avg.setText(err_msg)
+
+    def _on_profile_loaded(self, prof: PlayerProfileAnalysis) -> None:
+        self.btn_search.setEnabled(True)
+        self.btn_search.setText("查询")
+        self.btn_me.setEnabled(True)
+        self.current_analysis = prof
+        self.inp_search.setText(prof.display_name)
+
+        est = prof.estimate
+        reg_badge = f" [{prof.region}]" if prof.region and prof.region != "LOCAL" else ""
+        self.m1_title.setText(f"预估海斗分 · {prof.display_name}{reg_badge}")
+        if est.estimated_mmr is not None:
+            self.m1_val.setText(f"{est.estimated_mmr} 分  ({est.top_percent_text})")
+        else:
+            self.m1_val.setText("暂无评分")
+        sub1 = [est.anchor_source]
+        if prof.lobby_rank_text:
+            sub1.append(prof.lobby_rank_text)
+        self.m1_sub.setText("\n".join(sub1))
+
+        if est.estimated_mmr is not None and est.ci_high > 0:
+            self.m2_val.setText(f"{est.ci_low} ~ {est.ci_high}")
+            mates_txt = "近期同队: " + "、".join(prof.frequent_mates[:2]) if prof.frequent_mates else "近期单排为主"
+            self.m2_sub.setText(f"参考数据量：{est.confidence_label}  |  {mates_txt}")
+        else:
+            self.m2_val.setText("样本不足")
+            self.m2_sub.setText("近 30 天活跃海斗场次过少或位置抖动过大")
+
+        self.m3_val.setText(f"{prof.wins}胜 {prof.losses}负 ({prof.win_rate:.0%}) · 评分 {prof.avg_hex_score:.1f}")
+        kp_txt = f"参团 {prof.avg_kp:.0%} · 伤占 {prof.avg_dmg_share:.0%}" if prof.avg_kp > 0 else "摘要模式"
+        self.m3_sub.setText(f"场均 KDA {prof.avg_kda:.2f}  |  {kp_txt}")
+
+        if prof.top_heroes:
+            lines = [f"{hn}  {g}场{w}胜 (评分 {hs:.0f})" for hn, g, w, hs in prof.top_heroes]
+            self.m4_val.setText("\n".join(lines[:2]))
+            self.m4_sub.setText(lines[2] if len(lines) > 2 else f"近30天有效乱斗 {prof.aram_eval_matches} 场")
+        else:
+            self.m4_val.setText("暂无记录")
+            self.m4_sub.setText("近期无公开战绩")
+
+        self.lbl_list_head.setText(
+            f"近期 {len(prof.matches)} 场对局（近30天活跃乱斗 {prof.aram_eval_matches} 场 / 超图 {prof.hypergraph_edges} 局）"
+        )
+
+        self.match_list.clear()
+        for rec in prof.matches:
+            mr = rec.my_row
+            res_tag = "胜" if mr.win else "负"
+            mvp_tag = " [MVP]" if rec.is_mvp else ""
+            aug_preview = " / ".join(mr.augments[:3]) if mr.augments else "常规符文"
+            a_avg = str(rec.ally_avg_mmr) if rec.ally_avg_mmr is not None else "--"
+            e_avg = str(rec.enemy_avg_mmr) if rec.enemy_avg_mmr is not None else "--"
+            txt = (
+                f"[{res_tag}]  {mr.hero_name}   {mr.kills}/{mr.deaths}/{mr.assists}   "
+                f"本局评分 {mr.hex_score:.0f}{mvp_tag}   {rec.time_str}\n"
+                f"队伍均分：己方 {a_avg}  vs  敌方 {e_avg}   |   {rec.mode_label} · {rec.duration_str}\n"
+                f"强化：{aug_preview}"
+            )
+            item = QListWidgetItem(txt)
+            # 列表整行保持克制中性灰白，不刷满屏红绿
+            item.setForeground(QBrush(QColor("#E5E7EB" if mr.win else "#9CA3AF")))
+            self.match_list.addItem(item)
+
+        if prof.matches:
+            self.match_list.setCurrentRow(0)
+        else:
+            self.detail_table.setRowCount(0)
+            self.lbl_team_avg.setText("暂无可展示的单场 10 人详单")
+
+    def _on_match_selected(self, idx: int) -> None:
+        if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
+            return
+        rec: AnalyzedMatchRecord = self.current_analysis.matches[idx]
+        all_rows: List[MatchParticipantRow] = rec.team_100 + rec.team_200
+
+        blue_win = any(r.win for r in rec.team_100)
+        win_side_txt = "蓝方胜" if blue_win else "红方胜"
+        b_avg_txt = str(rec.blue_avg_mmr) if rec.blue_avg_mmr is not None else "暂无"
+        r_avg_txt = str(rec.red_avg_mmr) if rec.red_avg_mmr is not None else "暂无"
+        b_cov = f"({rec.blue_scored_count}/{len(rec.team_100)}人有分)" if rec.team_100 else ""
+        r_cov = f"({rec.red_scored_count}/{len(rec.team_200)}人有分)" if rec.team_200 else ""
+
+        self.lbl_team_avg.setText(
+            f"蓝方平均海斗分：{b_avg_txt} {b_cov}    |    红方平均海斗分：{r_avg_txt} {r_cov}    "
+            f"|    {rec.mode_label} · {rec.duration_str} · {win_side_txt}   (双击同局玩家查分)"
+        )
+
+        self.detail_table.setRowCount(len(all_rows))
+        bold_font = QFont("Microsoft YaHei UI", 10, QFont.Bold)
+
+        col_win = QColor("#56B886")    # 低饱和灰绿
+        col_loss = QColor("#C97070")   # 低饱和暗玫瑰
+        col_main = QColor("#E5E7EB")
+        col_muted = QColor("#9CA3AF")
+
+        for r_i, p in enumerate(all_rows):
+            side_txt = "蓝方" if p.team_id == 100 else "红方"
+            res_txt = f"{side_txt}·{'胜' if p.win else '负'}"
+            c0 = QTableWidgetItem(res_txt)
+            c0.setForeground(QBrush(col_win if p.win else col_loss))
+
+            name_prefix = "[当前] " if p.is_target else ""
+            c1 = QTableWidgetItem(f"{name_prefix}{p.display_name}")
+            c1.setData(Qt.UserRole, (p.puuid, p.display_name))
+            c1.setForeground(QBrush(col_main))
+            c1.setToolTip(f"双击查询 {p.display_name} 的预估海斗分与近期战绩")
+
+            c2 = QTableWidgetItem(p.hero_name)
+            c2.setForeground(QBrush(col_main))
+
+            if p.estimated_mmr is not None and p.has_direct_anchor:
+                c3 = QTableWidgetItem(str(p.estimated_mmr))
+                c3.setForeground(QBrush(col_main))
+                c3.setToolTip("已锁定正式分：未打新对局前在任何视图中保持不变")
+            elif p.estimated_mmr is not None:
+                c3 = QTableWidgetItem(f"~{p.estimated_mmr}")
+                c3.setForeground(QBrush(col_muted))
+                c3.setToolTip("同局初估分（该玩家尚未深查），双击查询后升级为锁定正式分")
+            else:
+                c3 = QTableWidgetItem("暂无")
+                c3.setForeground(QBrush(col_muted))
+
+            c4 = QTableWidgetItem(f"{p.kills} / {p.deaths} / {p.assists}")
+            c4.setForeground(QBrush(col_main))
+
+            dmg_txt = f"{p.damage:,} ({p.damage_share:.0%})" if p.damage_share > 0 else f"{p.damage:,}"
+            c5 = QTableWidgetItem(dmg_txt)
+            c5.setForeground(QBrush(col_muted))
+
+            c6 = QTableWidgetItem(f"{p.hex_score:.0f}")
+            c6.setForeground(QBrush(col_main if p.hex_score >= 65 else col_muted))
+
+            build_parts: List[str] = []
+            if p.augments:
+                build_parts.append("强化: " + " / ".join(p.augments))
+            if p.items:
+                build_parts.append("装备: " + " · ".join(p.items[:6]))
+            full_build_str = "  |  ".join(build_parts) if build_parts else "-"
+            c7 = QTableWidgetItem(full_build_str)
+            c7.setForeground(QBrush(col_muted))
+            c7.setToolTip("\n".join(build_parts))
+
+            cells = [c0, c1, c2, c3, c4, c5, c6, c7]
+            for col_i, cell in enumerate(cells):
+                if p.is_target:
+                    cell.setBackground(QBrush(QColor(45, 90, 142, 48)))
+                    cell.setFont(bold_font)
+                self.detail_table.setItem(r_i, col_i, cell)
+
+    def _on_table_player_double_clicked(self, row: int, _col: int) -> None:
+        item = self.detail_table.item(row, 1)
+        if not item:
+            return
+        data = item.data(Qt.UserRole)
+        if isinstance(data, tuple) and len(data) == 2:
+            puuid, disp_name = data
+            if puuid or disp_name:
+                self.trigger_profile_query(disp_name, puuid=puuid, force_refresh=False)
+
+    # ---------------- LCU 实时状态联动 ----------------
+    def _on_lcu_snapshot(self, snap: GameSessionSnapshot) -> None:
+        self.latest_snap = snap
+        if not snap.connected:
+            self.lcu_status_lbl.setText("客户端状态：未检测到运行中的英雄联盟客户端")
+            self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #8B949E;")
+            if self.champ_select_overlay.isVisible():
+                self.champ_select_overlay.hide()
+            return
+
+        if not self._auto_loaded_self and snap.my_puuid:
+            self._auto_loaded_self = True
+            self.trigger_profile_query(snap.my_name, puuid=snap.my_puuid, force_refresh=False)
+
+        if snap.game_id and snap.game_id != self._active_game_id:
+            self._active_game_id = snap.game_id
+            if self.picked_augments:
+                self._clear_picked_augments()
+
+        my_h = self.store.resolve_hero(snap.my_champion_id) or self.store.resolve_hero(snap.my_champion_name)
+        if my_h:
+            self.current_my_hero = my_h
+
+        if snap.enemies:
+            real_enemies = [
+                eh for ep in snap.enemies
+                if (eh := (self.store.resolve_hero(ep.champion_id) or self.store.resolve_hero(ep.champion_name)))
+            ]
+            if real_enemies:
+                self.current_enemies = real_enemies
+
+        if snap.phase == "ChampSelect":
+            if self.roster_overlay.isVisible():
+                self.roster_overlay.hide()
+            if self.sw_champ.enabled:
+                self.champ_select_overlay.update_champ_select(snap, self.ally_mmr_cache)
+        else:
+            if self.champ_select_overlay.isVisible():
+                self.champ_select_overlay.hide()
+            if snap.phase in ("Lobby", "Matchmaking") and self.roster_overlay.isVisible():
+                self.roster_overlay.hide()
+
+        h_txt = (
+            f"  |  英雄：{self.current_my_hero.name} ({self.current_my_hero.tier_grade} · {self.current_my_hero.win_rate:.1%})"
+            if self.current_my_hero
+            else ""
+        )
+        self.lcu_status_lbl.setText(
+            f"客户端已连接：{snap.my_name or '在线'}  |  阶段：{snap.phase}{h_txt}"
+        )
+        self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #D1D5DB;")
+
+    def _on_mmr_report(self, report: MatchMmrReport) -> None:
+        self.latest_mmr_report = report
+        for ap in report.allies:
+            if ap.estimated_mmr is not None:
+                self.ally_mmr_cache[ap.display_name] = ap.estimated_mmr
+        if self.latest_snap and self.latest_snap.phase == "ChampSelect" and self.sw_champ.enabled:
+            self.champ_select_overlay.update_champ_select(self.latest_snap, self.ally_mmr_cache)
+
+        self.roster_overlay.update_report(report)
+        if self.sw_roster.enabled and report.enemies:
+            self.roster_overlay.show_topmost()
+
+    def toggle_roster_overlay(self) -> None:
+        """无论主界面自动弹出开关是否关闭，F8 均可随时在局内强制置顶唤出/隐藏隐藏分面板"""
+        now = time.monotonic()
+        if (now - self._last_f8_ts) < 0.35:
+            return
+        self._last_f8_ts = now
+        if self.roster_overlay.isVisible():
+            self.roster_overlay.hide()
+        else:
+            self.roster_overlay.show_topmost()
+
+    def _auto_ocr_tick(self) -> None:
+        if not self.sw_ocr.enabled:
+            return
+        res = self.ocr.capture_and_scan_game(allow_fullscreen_fallback=False)
+        if res is None:
+            return
+        if res.is_offer_screen:
+            self._miss_streak = 0
+            names = [s.matched_name or "" for s in res.slots]
+            sig = "|".join(names)
+            if sig != self._last_ocr_sig:
+                self._last_ocr_sig = sig
+                self._pending_clicked_slot = None
+                self._present_scan_result(res)
+        else:
+            self._miss_streak += 1
+            if self._miss_streak == 2 and self.augment_overlay.isVisible():
+                if self._pending_clicked_slot is not None and 0 <= self._pending_clicked_slot < len(self._active_offer_names):
+                    picked_name = self._active_offer_names[self._pending_clicked_slot]
+                    self._add_picked_augment(picked_name)
+                self._pending_clicked_slot = None
+                self._last_ocr_sig = ""
+                self.augment_overlay.hide()
+
+    def manual_ocr_scan(self) -> None:
+        res = self.ocr.capture_and_scan_game(allow_fullscreen_fallback=True)
+        if res and res.is_offer_screen:
+            self._present_scan_result(res)
+
+    def _present_scan_result(self, res: AugmentScanResult) -> None:
+        cand_names = [s.matched_name or (s.raw_text or "未识别") for s in res.slots]
+        self._active_offer_names = list(cand_names)
+        self._last_offer_phys_rect = res.window_rect
+        stage = min(4, len(self.picked_augments) + 1)
+        evals = self.reco.evaluate_cards(
+            cand_names,
+            my_hero=self.current_my_hero,
+            selected_augments=self.picked_augments,
+            enemy_heroes=self.current_enemies,
+            stage=stage,
+        )
+        self.augment_overlay.update_evaluations(
+            evals,
+            my_hero=self.current_my_hero,
+            picked_augments=self.picked_augments,
+            stage=stage,
+            ocr_ms=res.elapsed_ms,
+            phys_win_rect=res.window_rect,
+        )
