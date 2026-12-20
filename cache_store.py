@@ -15,12 +15,14 @@ from dataclasses import dataclass
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
 
-DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haidou_cache.db")
+_BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DB_PATH = os.path.join(_BASE_DIR, "haidou_cache.db")
 # 有效对局时间戳下界（2020-01-01 毫秒时间戳），彻底拒绝缺失时间戳 (0) 的异常对局
 MIN_VALID_TS_MS = 1_577_836_800_000
 

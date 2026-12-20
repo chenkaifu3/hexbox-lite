@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import sys
 import threading
 from typing import Dict, Optional, Set, Tuple
 
@@ -17,7 +18,8 @@ from PyQt5.QtCore import QObject, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
 
 
-ASSET_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asset_cache")
+_BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+ASSET_CACHE_DIR = os.path.join(_BASE_DIR, "asset_cache")
 MANIFEST_PATHS_FILE = os.path.join(ASSET_CACHE_DIR, "manifest_paths.json")
 
 

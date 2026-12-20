@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -23,7 +24,7 @@ from hex_score import (
 )
 
 
-_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HEXBOX_ROOT = (
     _APP_DIR
     if os.path.exists(os.path.join(_APP_DIR, "data", "hexdata_insights.json"))

@@ -73,7 +73,8 @@ if __name__ == "__main__":
         import ctypes
         import traceback
         err_txt = traceback.format_exc()
-        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup_error.log")
+        _base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+        log_path = os.path.join(_base, "startup_error.log")
         try:
             with open(log_path, "w", encoding="utf-8") as f:
                 f.write(err_txt)
