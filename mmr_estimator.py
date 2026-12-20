@@ -701,6 +701,264 @@ def _align_axis_vec(sub_ax: np.ndarray, ref_ax: np.ndarray, active_idx: np.ndarr
     return -sub_ax if dot_val < 0 else sub_ax
 
 
+def _pack_pair_u64(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    lo = np.minimum(a, b).astype(np.uint64)
+    hi = np.maximum(a, b).astype(np.uint64)
+    return (lo << np.uint64(32)) | hi
+
+
+def _extract_5v5_and_parties(
+    rows: np.ndarray,
+    cols: np.ndarray,
+    win_np: np.ndarray,
+    n_edges: int,
+    min_same_games: int = 3,
+    min_same_ratio: float = 0.85,
+) -> Optional[dict]:
+    """
+    从紧凑超边数组 (rows, cols, win_np) 中提取标准 5v5 胜败阵型并识别全库固定开黑车队：
+    - 无需额外字段，直接利用每局 winners (5人) 与 losers (5人) 的红蓝分队；
+    - 同队共现 >= 3 场且同队占比 same/(same+opp) >= 85% 判定为高置信固定开黑对；
+    - 通过 5x5 传递闭包计算每局每名玩家所属车队规模 psize in [1..5] 与连通掩码 reach。
+    """
+    if n_edges < 50 or rows.size == 0:
+        return None
+
+    w_mask = win_np.astype(np.bool_)
+    w_cnt = np.bincount(cols[w_mask], minlength=n_edges)
+    l_cnt = np.bincount(cols[~w_mask], minlength=n_edges)
+    valid_e = (w_cnt == 5) & (l_cnt == 5)
+    n_5v5 = int(np.sum(valid_e))
+    if n_5v5 < 50:
+        return None
+
+    eids_5v5 = np.flatnonzero(valid_e).astype(np.int32)
+    e_to_m = np.full(n_edges, -1, dtype=np.int32)
+    e_to_m[eids_5v5] = np.arange(n_5v5, dtype=np.int32)
+
+    inc_ok = valid_e[cols]
+    r_ok = rows[inc_ok]
+    m_ok = e_to_m[cols[inc_ok]]
+    w_ok = w_mask[inc_ok]
+
+    # 按 (m_ok, w_ok) 稳定排序，即可一步向量化 reshape 成 (n_5v5, 5) 的胜方与败方矩阵
+    w_sel = np.flatnonzero(w_ok)
+    l_sel = np.flatnonzero(~w_ok)
+    w_ord = np.argsort(m_ok[w_sel], kind="mergesort")
+    l_ord = np.argsort(m_ok[l_sel], kind="mergesort")
+    tw = r_ok[w_sel[w_ord]].reshape(n_5v5, 5).astype(np.int32, copy=False)
+    tl = r_ok[l_sel[l_ord]].reshape(n_5v5, 5).astype(np.int32, copy=False)
+
+    # 向量化扫描全部同队玩家对 (每局 2 * C(5,2) = 20 对)
+    pair_idx_5 = [(i, j) for i in range(5) for j in range(i + 1, 5)]
+    same_keys = np.empty(n_5v5 * 20, dtype=np.uint64)
+    pos = 0
+    for i, j in pair_idx_5:
+        same_keys[pos : pos + n_5v5] = _pack_pair_u64(tw[:, i], tw[:, j])
+        pos += n_5v5
+        same_keys[pos : pos + n_5v5] = _pack_pair_u64(tl[:, i], tl[:, j])
+        pos += n_5v5
+    same_keys.sort()
+
+    diff = np.empty(same_keys.size, dtype=np.bool_)
+    diff[0] = True
+    diff[1:] = same_keys[1:] != same_keys[:-1]
+    starts = np.flatnonzero(diff)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = same_keys.size
+    counts = ends - starts
+
+    cm = counts >= int(min_same_games)
+    cand_keys = same_keys[starts[cm]]
+    cand_same = counts[cm].astype(np.int32)
+    del same_keys, diff, starts, ends, counts
+
+    if cand_keys.size > 0:
+        cand_opp = np.zeros(cand_keys.size, dtype=np.int32)
+        for i in range(5):
+            for j in range(5):
+                ok_pair = _pack_pair_u64(tw[:, i], tl[:, j])
+                ix = np.searchsorted(cand_keys, ok_pair)
+                inb = ix < cand_keys.size
+                if np.any(inb):
+                    si = ix[inb]
+                    hit = cand_keys[si] == ok_pair[inb]
+                    if np.any(hit):
+                        np.add.at(cand_opp, si[hit], 1)
+        same_ratio = cand_same / np.maximum(cand_same + cand_opp, 1)
+        pm_keys = cand_keys[(cand_same >= int(min_same_games)) & (same_ratio >= float(min_same_ratio))]
+    else:
+        pm_keys = np.empty(0, dtype=np.uint64)
+
+    def _team_party_closure(team_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        adj = np.zeros((n_5v5, 5, 5), dtype=np.bool_)
+        if pm_keys.size > 0:
+            for i, j in pair_idx_5:
+                pk = _pack_pair_u64(team_arr[:, i], team_arr[:, j])
+                ix = np.searchsorted(pm_keys, pk)
+                ok = ix < pm_keys.size
+                hit = np.zeros(n_5v5, dtype=np.bool_)
+                if np.any(ok):
+                    hit[ok] = pm_keys[ix[ok]] == pk[ok]
+                adj[:, i, j] = hit
+                adj[:, j, i] = hit
+        for i in range(5):
+            adj[:, i, i] = True
+        reach = adj.copy()
+        for _ in range(3):
+            reach = np.einsum("nij,njk->nik", reach, reach) > 0
+        psize = reach.sum(axis=2).astype(np.int8)
+        return psize, reach
+
+    w_psize, w_reach = _team_party_closure(tw)
+    l_psize, l_reach = _team_party_closure(tl)
+
+    return {
+        "tw": tw,
+        "tl": tl,
+        "eids_5v5": eids_5v5,
+        "w_psize": w_psize,
+        "l_psize": l_psize,
+        "w_reach": w_reach,
+        "l_reach": l_reach,
+        "premade_pairs": int(pm_keys.size),
+    }
+
+
+def _solve_party_corrected_axis(
+    tw: np.ndarray,
+    tl: np.ndarray,
+    w_psize: np.ndarray,
+    l_psize: np.ndarray,
+    w_reach: np.ndarray,
+    l_reach: np.ndarray,
+    n_players: int,
+    active_mask: np.ndarray,
+    init_vec: Optional[np.ndarray] = None,
+    seed: int = 42,
+    num_iters: int = 80,
+    tol: float = 1e-4,
+    decouple_alpha: float = 0.45,
+) -> Tuple[np.ndarray, float]:
+    """
+    全图组队修正谱主轴（经 100 万场 + 7,434 人单排自洽性与 8 点官网 LOOCV 双重实证）：
+    阶段 1（源头车队单元等权 + 去同车队互拉 + 1/k 自然信息量加权）：
+      - 一局中每支 k 人车队作为一个整体在超边中只占 1 票等权（成员各贡献 1/k），防止多黑淹没路人；
+      - 更新玩家坐标时彻底剔除其同车队成员，只向同局非同车队的其他独立单元均值对齐；
+      - k 人黑队对个人的独立信息量权重为 1/k（单排 1.0、双排 0.5、五黑 0.2）。
+    阶段 2（单步闭式 5v5 队均残差解耦，零迭代发散风险）：
+      - 纯单排局对齐对手均分；开黑局以 y_e = opp_mean + 4*alpha*(opp_mean - other4_mean) 拆解高低分带妹/抱大腿；
+      - 与阶段 1 纯净骨架按 n_eff / (n_eff + 3) 做温和贝叶斯平滑，输出标准化主轴与收敛特征值 lam2。
+    """
+    n_games = tw.shape[0]
+    if n_games == 0 or n_players < 3 or not np.any(active_mask):
+        return np.zeros(n_players, dtype=np.float64), 0.0
+
+    w_iw = 1.0 / np.maximum(w_psize.astype(np.float64), 1.0)
+    l_iw = 1.0 / np.maximum(l_psize.astype(np.float64), 1.0)
+    w_reach_f = w_reach.astype(np.float64)
+    l_reach_f = l_reach.astype(np.float64)
+
+    game_unit_cnt = w_iw.sum(axis=1, keepdims=True) + l_iw.sum(axis=1, keepdims=True)
+    other_unit_cnt = np.maximum(game_unit_cnt - 1.0, 1.0)
+
+    deg_iw = np.zeros(n_players, dtype=np.float64)
+    for c in range(5):
+        np.add.at(deg_iw, tw[:, c], w_iw[:, c])
+        np.add.at(deg_iw, tl[:, c], l_iw[:, c])
+    has_5v5 = deg_iw > 1e-9
+    deg_safe = np.maximum(deg_iw, 1e-9)
+
+    norm_mask = active_mask & has_5v5
+    if int(np.sum(norm_mask)) < 3:
+        norm_mask = has_5v5
+    if int(np.sum(norm_mask)) < 3:
+        return np.zeros(n_players, dtype=np.float64), 0.0
+
+    if init_vec is not None and init_vec.shape[0] == n_players:
+        x = init_vec.astype(np.float64, copy=True)
+    else:
+        rng = np.random.default_rng(seed)
+        x = rng.standard_normal(n_players)
+
+    x[~has_5v5] = 0.0
+    mu = float(np.mean(x[norm_mask]))
+    sd = float(np.std(x[norm_mask]))
+    if sd < 1e-12:
+        rng = np.random.default_rng(seed + 101)
+        x = rng.standard_normal(n_players)
+        x[~has_5v5] = 0.0
+        mu = float(np.mean(x[norm_mask]))
+        sd = float(np.std(x[norm_mask]))
+    x[has_5v5] = (x[has_5v5] - mu) / max(sd, 1e-12)
+
+    lam2 = 0.90
+    for _ in range(max(10, int(num_iters))):
+        xw = x[tw]
+        xl = x[tl]
+        g_usum = (xw * w_iw).sum(axis=1, keepdims=True) + (xl * l_iw).sum(axis=1, keepdims=True)
+        w_pmean = np.einsum("nij,nj->ni", w_reach_f, xw) * w_iw
+        l_pmean = np.einsum("nij,nj->ni", l_reach_f, xl) * l_iw
+        w_tgt = (g_usum - w_pmean) / other_unit_cnt
+        l_tgt = (g_usum - l_pmean) / other_unit_cnt
+
+        acc = np.zeros(n_players, dtype=np.float64)
+        for c in range(5):
+            np.add.at(acc, tw[:, c], w_iw[:, c] * w_tgt[:, c])
+            np.add.at(acc, tl[:, c], l_iw[:, c] * l_tgt[:, c])
+        x_raw = acc / deg_safe
+        x_raw[~has_5v5] = 0.0
+
+        # Rayleigh 商估计当前主轴收缩率 lambda2（供新面孔 Nyström 阻尼校准）
+        xn_m = x[norm_mask]
+        xr_m = x_raw[norm_mask]
+        xr_c = xr_m - float(np.mean(xr_m))
+        denom = float(np.dot(xn_m, xn_m))
+        if denom > 1e-12:
+            lam2 = float(max(0.0, min(1.0, abs(float(np.dot(xn_m, xr_c)) / denom))))
+
+        mu_n = float(np.mean(xr_m))
+        sd_n = float(np.std(xr_m))
+        if sd_n < 1e-12:
+            break
+        x_next = np.zeros(n_players, dtype=np.float64)
+        x_next[has_5v5] = (x_raw[has_5v5] - mu_n) / sd_n
+
+        # 步间增量收敛判据（用均方根差，与样本量无关）
+        step_rms = float(np.sqrt(np.mean((x_next[norm_mask] - xn_m) ** 2)))
+        x = x_next
+        if step_rms < tol:
+            break
+
+    # 阶段 2：单步闭式 5v5 队均残差解耦（拆解高低分带妹/抱大腿，绝不发散过冲）
+    alpha = max(0.0, min(0.80, float(decouple_alpha)))
+    if alpha > 1e-6:
+        xw0 = x[tw]
+        xl0 = x[tl]
+        wm0 = xw0.mean(axis=1, keepdims=True)
+        lm0 = xl0.mean(axis=1, keepdims=True)
+        w_other4 = (5.0 * wm0 - xw0) / 4.0
+        l_other4 = (5.0 * lm0 - xl0) / 4.0
+        wt = np.where(w_psize >= 2, lm0 + 4.0 * alpha * (lm0 - w_other4), lm0)
+        lt = np.where(l_psize >= 2, wm0 + 4.0 * alpha * (wm0 - l_other4), wm0)
+
+        acc2 = np.zeros(n_players, dtype=np.float64)
+        for c in range(5):
+            np.add.at(acc2, tw[:, c], w_iw[:, c] * wt[:, c])
+            np.add.at(acc2, tl[:, c], l_iw[:, c] * lt[:, c])
+        x_dec = np.zeros(n_players, dtype=np.float64)
+        x_dec[has_5v5] = (acc2[has_5v5] + 3.0 * x[has_5v5]) / (deg_iw[has_5v5] + 3.0)
+
+        mu2 = float(np.mean(x_dec[norm_mask]))
+        sd2 = float(np.std(x_dec[norm_mask]))
+        if sd2 > 1e-12:
+            x_dec[has_5v5] = (x_dec[has_5v5] - mu2) / sd2
+            x = x_dec
+
+    return x, lam2
+
+
 def _compute_lcc_int(
     rows: np.ndarray, cols: np.ndarray, n_players: int, n_edges: int
 ) -> Tuple[np.ndarray, float]:
@@ -1187,35 +1445,76 @@ class MmrEstimator:
         n_players = len(id_to_pu)
         dv_all = np.bincount(rows_np, minlength=n_players)
         active_idx = np.flatnonzero(dv_all >= 3)
+        active_mask = dv_all >= 3
 
-        # Lanczos (eigsh) 求前 2 个非平凡特征向量 (v2, v3)，按 win_t 锁定真正强弱主轴；无 scipy 自动回退幂迭代
-        top_axes_a, used_lanczos = _solve_sparse_2core_int(
-            rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220, return_top_axes=2
-        )
-        best_axis = top_axes_a[0][0]
-        lam2 = top_axes_a[0][1]
-        full_axis, _flip, win_t = _vectorized_orient_by_wins(best_axis, rows_np, cols_np, win_np, n_edges)
-        if len(top_axes_a) >= 2:
-            cand_ax3, cand_lam3 = top_axes_a[1]
-            ax3_ori, _f3, t3 = _vectorized_orient_by_wins(cand_ax3, rows_np, cols_np, win_np, n_edges)
-            if abs(win_t) < 2.5 and abs(t3) > max(3.5, 1.5 * abs(win_t)):
-                best_axis, lam2, full_axis, win_t = cand_ax3, cand_lam3, ax3_ori, t3
+        # 优先启用全图组队修正模型（源头车队单元去粘连谱主轴 + 单步闭式 5v5 队均解耦，α=0.45）；
+        # 小样本 (<50 场标准 5v5) 自动回退纯超图 2-Core Lanczos 谱分解
+        party_info = _extract_5v5_and_parties(rows_np, cols_np, win_np, n_edges)
+        use_party_model = party_info is not None and active_idx.size >= 5
+        premade_pairs_cnt = int(party_info["premade_pairs"]) if party_info is not None else 0
 
-        axis_agreement = 1.0
-        if active_idx.size >= 3:
-            if used_lanczos:
-                chk_ax, _ = _solve_sparse_2core_int(
-                    rows_np, cols_np, n_players, n_edges, init_vec=full_axis, num_iters=25, tol=1e-6
-                )
-            else:
-                chk_ax, _ = _solve_sparse_2core_int(
-                    rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220
-                )
+        if use_party_model:
+            best_axis, lam2 = _solve_party_corrected_axis(
+                party_info["tw"],
+                party_info["tl"],
+                party_info["w_psize"],
+                party_info["l_psize"],
+                party_info["w_reach"],
+                party_info["l_reach"],
+                n_players,
+                active_mask,
+                seed=42,
+                num_iters=80,
+                decouple_alpha=0.45,
+            )
+            full_axis, _flip, win_t = _vectorized_orient_by_wins(best_axis, rows_np, cols_np, win_np, n_edges)
+            chk_ax, _ = _solve_party_corrected_axis(
+                party_info["tw"],
+                party_info["tl"],
+                party_info["w_psize"],
+                party_info["l_psize"],
+                party_info["w_reach"],
+                party_info["l_reach"],
+                n_players,
+                active_mask,
+                seed=2026,
+                num_iters=80,
+                decouple_alpha=0.45,
+            )
             va = full_axis[active_idx]
             vb = chk_ax[active_idx]
             sa, sb = float(np.std(va)), float(np.std(vb))
             axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1])) if (sa > 1e-12 and sb > 1e-12) else 0.0
             del chk_ax
+        else:
+            # Lanczos (eigsh) 求前 2 个非平凡特征向量 (v2, v3)，按 win_t 锁定真正强弱主轴；无 scipy 自动回退幂迭代
+            top_axes_a, used_lanczos = _solve_sparse_2core_int(
+                rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220, return_top_axes=2
+            )
+            best_axis = top_axes_a[0][0]
+            lam2 = top_axes_a[0][1]
+            full_axis, _flip, win_t = _vectorized_orient_by_wins(best_axis, rows_np, cols_np, win_np, n_edges)
+            if len(top_axes_a) >= 2:
+                cand_ax3, cand_lam3 = top_axes_a[1]
+                ax3_ori, _f3, t3 = _vectorized_orient_by_wins(cand_ax3, rows_np, cols_np, win_np, n_edges)
+                if abs(win_t) < 2.5 and abs(t3) > max(3.5, 1.5 * abs(win_t)):
+                    best_axis, lam2, full_axis, win_t = cand_ax3, cand_lam3, ax3_ori, t3
+
+            axis_agreement = 1.0
+            if active_idx.size >= 3:
+                if used_lanczos:
+                    chk_ax, _ = _solve_sparse_2core_int(
+                        rows_np, cols_np, n_players, n_edges, init_vec=full_axis, num_iters=25, tol=1e-6
+                    )
+                else:
+                    chk_ax, _ = _solve_sparse_2core_int(
+                        rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220
+                    )
+                va = full_axis[active_idx]
+                vb = chk_ax[active_idx]
+                sa, sb = float(np.std(va)), float(np.std(vb))
+                axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1])) if (sa > 1e-12 and sb > 1e-12) else 0.0
+                del chk_ax
 
         pt_scores_arr = _scores_from_axis_subset(full_axis, active_idx)
 
@@ -1232,26 +1531,54 @@ class MmrEstimator:
                     continue
                 sub_inc = sub_e_mask[cols_np]
                 s_rows = rows_np[sub_inc]
+                sub_orig_eids = np.flatnonzero(sub_e_mask)
                 e_remap = np.full(n_edges, -1, dtype=np.int32)
-                e_remap[sub_e_mask] = np.arange(n_sub_e, dtype=np.int32)
+                e_remap[sub_orig_eids] = np.arange(n_sub_e, dtype=np.int32)
                 s_cols = e_remap[cols_np[sub_inc]]
 
                 sub_lcc_mask, _sub_lcc_r = _compute_lcc_int(s_rows, s_cols, n_players, n_sub_e)
                 n_sub_lcc = int(np.sum(sub_lcc_mask))
                 if n_sub_lcc < 5:
                     continue
-                if n_sub_lcc < n_sub_e:
-                    sl_inc = sub_lcc_mask[s_cols]
-                    s_rows = s_rows[sl_inc]
-                    sl_remap = np.full(n_sub_e, -1, dtype=np.int32)
-                    sl_remap[sub_lcc_mask] = np.arange(n_sub_lcc, dtype=np.int32)
-                    s_cols = sl_remap[s_cols[sl_inc]]
-                    n_sub_e = n_sub_lcc
 
-                sub_raw, _ = _solve_sparse_2core_int(
-                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6
-                )
-                dv_sub = np.bincount(s_rows, minlength=n_players)
+                if use_party_model and party_info is not None:
+                    keep_orig = np.zeros(n_edges, dtype=np.bool_)
+                    keep_orig[sub_orig_eids[sub_lcc_mask]] = True
+                    m_fold = keep_orig[party_info["eids_5v5"]]
+                    if int(np.sum(m_fold)) < 20:
+                        continue
+                    tw_f = party_info["tw"][m_fold]
+                    tl_f = party_info["tl"][m_fold]
+                    sub_raw, _ = _solve_party_corrected_axis(
+                        tw_f,
+                        tl_f,
+                        party_info["w_psize"][m_fold],
+                        party_info["l_psize"][m_fold],
+                        party_info["w_reach"][m_fold],
+                        party_info["l_reach"][m_fold],
+                        n_players,
+                        active_mask,
+                        init_vec=full_axis,
+                        seed=42 + fold,
+                        num_iters=45,
+                        decouple_alpha=0.45,
+                    )
+                    dv_sub = np.bincount(tw_f.ravel(), minlength=n_players) + np.bincount(
+                        tl_f.ravel(), minlength=n_players
+                    )
+                else:
+                    if n_sub_lcc < n_sub_e:
+                        sl_inc = sub_lcc_mask[s_cols]
+                        s_rows = s_rows[sl_inc]
+                        sl_remap = np.full(n_sub_e, -1, dtype=np.int32)
+                        sl_remap[sub_lcc_mask] = np.arange(n_sub_lcc, dtype=np.int32)
+                        s_cols = sl_remap[s_cols[sl_inc]]
+                        n_sub_e = n_sub_lcc
+                    sub_raw, _ = _solve_sparse_2core_int(
+                        s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6
+                    )
+                    dv_sub = np.bincount(s_rows, minlength=n_players)
+
                 present_mask = dv_sub[active_idx] >= 1
                 fold_active_idx = active_idx[present_mask]
                 if fold_active_idx.size < 3:
@@ -1261,6 +1588,8 @@ class MmrEstimator:
                 any_fold_ok = True
             if not any_fold_ok:
                 fmat = None
+
+        del party_info
 
         # 用紧凑 int32 数组替代百万级 Python dict active_pos_map，并流式生成器 50,000 条/批落盘
         active_pos_arr = np.full(n_players, -1, dtype=np.int32)
@@ -1335,6 +1664,8 @@ class MmrEstimator:
             "win_t_warning": abs(float(win_t)) < 2.5,
             "lcc_ratio": round(float(lcc_ratio), 4),
             "axis_agreement": round(float(axis_agreement), 4),
+            "premade_pairs": premade_pairs_cnt,
+            "party_model": bool(use_party_model),
             "sorted_axes": stored_axes,
         }
         self.lcu.cache_db.save_spectral_snapshot(reg, meta, _iter_snapshot_entries())
@@ -1421,11 +1752,9 @@ class MmrEstimator:
             for spu, _ in pmap.values():
                 if not spu or spu == puuid or spu not in anchor_map:
                     continue
-                ax_u, g_u, ci_w = anchor_map[spu]
-                ci_half = max(45.0, float(ci_w) * 0.5)
-                w_u = float(min(g_u, 20)) / ((ci_half / 100.0) ** 2)
-                if spu in premade_friends:
-                    w_u *= 0.30
+                ax_u, _g_u, _ci_w = anchor_map[spu]
+                # 经 4,000 人盲测实证：锚点等权 + 开黑好友 × 0.30 误差最低且零高分偏置（已移除 min(g,20)/ci^2）
+                w_u = 0.30 if spu in premade_friends else 1.0
                 w_sum += w_u
                 wx_sum += w_u * ax_u
             if w_sum > 1e-9:

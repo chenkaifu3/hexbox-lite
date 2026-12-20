@@ -36,6 +36,8 @@ from mmr_estimator import (
     CALIBRATION_FILE,
     MmrEstimator,
     _compute_lcc_int,
+    _extract_5v5_and_parties,
+    _solve_party_corrected_axis,
     _solve_sparse_2core_int,
     build_incidence_hypergraph,
     compute_hypergraph_spectral_axis,
@@ -655,6 +657,72 @@ def run_tests() -> None:
     print(
         f"   PASS: Wilson95(30场60%={hs_30}<2万场55%={hs_20k}) | 全局选牌口径一致({ev_hi.base_score}) | "
         f"参团/护盾评估({s_low_kp}->{s_hi_kp}, {s_sup_no}->{s_sup_yes}) | 稳健校准剔离群(slope={cal_rob.slope:.3f}) | zlib压缩+增量表"
+    )
+
+    print("5.9 [v1.7 Full-Graph Party Correction & Equal-Weight Nyström Check]")
+    rng_pm = np.random.default_rng(123)
+    n_pm_p = 100
+    true_skill = np.linspace(-2.0, 2.0, n_pm_p)
+    pm_rows, pm_cols, pm_win = [], [], []
+    pm_eid = 0
+    for _ in range(300):
+        c_skill = float(rng_pm.uniform(-1.8, 1.8))
+        dists = np.abs(true_skill - c_skill) + rng_pm.normal(0.0, 0.22, size=n_pm_p)
+        picked = np.argsort(dists)[:10].tolist()
+        rng_pm.shuffle(picked)
+        w_side = picked[:5]
+        l_side = picked[5:]
+        if float(np.mean(true_skill[w_side])) < float(np.mean(true_skill[l_side])) and rng_pm.random() < 0.7:
+            w_side, l_side = l_side, w_side
+        for u in w_side:
+            pm_rows.append(u)
+            pm_cols.append(pm_eid)
+            pm_win.append(1)
+        for u in l_side:
+            pm_rows.append(u)
+            pm_cols.append(pm_eid)
+            pm_win.append(0)
+        pm_eid += 1
+    mid_pool = list(range(38, 63))
+    for _ in range(20):
+        others = rng_pm.choice(mid_pool, size=8, replace=False).tolist()
+        w_side = [88, 12] + others[:3]
+        l_side = others[3:]
+        for u in w_side:
+            pm_rows.append(u)
+            pm_cols.append(pm_eid)
+            pm_win.append(1)
+        for u in l_side:
+            pm_rows.append(u)
+            pm_cols.append(pm_eid)
+            pm_win.append(0)
+        pm_eid += 1
+    pm_r_np = np.asarray(pm_rows, dtype=np.int32)
+    pm_c_np = np.asarray(pm_cols, dtype=np.int32)
+    pm_w_np = np.asarray(pm_win, dtype=np.uint8)
+    pinfo = _extract_5v5_and_parties(pm_r_np, pm_c_np, pm_w_np, pm_eid)
+    assert pinfo is not None and pinfo["premade_pairs"] >= 1, f"固定双排未被检出: {pinfo}"
+    pm_act = np.bincount(pm_r_np, minlength=n_pm_p) >= 3
+    ax_p1, lam_p1 = _solve_party_corrected_axis(
+        pinfo["tw"], pinfo["tl"], pinfo["w_psize"], pinfo["l_psize"],
+        pinfo["w_reach"], pinfo["l_reach"], n_pm_p, pm_act, seed=42, num_iters=80, decouple_alpha=0.45
+    )
+    ax_p2, _ = _solve_party_corrected_axis(
+        pinfo["tw"], pinfo["tl"], pinfo["w_psize"], pinfo["l_psize"],
+        pinfo["w_reach"], pinfo["l_reach"], n_pm_p, pm_act, seed=2026, num_iters=80, decouple_alpha=0.45
+    )
+    if float(np.dot(ax_p1, true_skill)) < 0:
+        ax_p1 = -ax_p1
+    if float(np.dot(ax_p2, true_skill)) < 0:
+        ax_p2 = -ax_p2
+    pm_corr_init = abs(float(np.corrcoef(ax_p1[pm_act], ax_p2[pm_act])[0, 1]))
+    pm_corr_true = float(np.corrcoef(ax_p1[pm_act], true_skill[pm_act])[0, 1])
+    assert pm_corr_init > 0.99, f"组队修正双初值收敛一致性不足: {pm_corr_init}"
+    assert pm_corr_true > 0.92, f"组队修正轴与真实分段相关性不足: {pm_corr_true}"
+    assert ax_p1[88] - ax_p1[12] > 1.5, f"大神(88)与低分朋友(12)未被有效拆解: {ax_p1[88]:.2f} vs {ax_p1[12]:.2f}"
+    print(
+        f"   PASS: 全图组队修正检出={pinfo['premade_pairs']}对 | 双初值一致={pm_corr_init:.4f} | "
+        f"真实相关性={pm_corr_true:.4f} | 大神vs低分友拆解=({ax_p1[88]:+.2f} vs {ax_p1[12]:+.2f}) | λ2={lam_p1:.3f}"
     )
 
     print("6. [Version Sync Override Hook Check]")
