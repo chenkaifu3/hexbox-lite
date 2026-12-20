@@ -20,7 +20,6 @@ from hex_score import (
     calc_hex_score,
     calc_item_hex_score,
     dedup_game_items_with_tear_merge,
-    eb_conservative_win_rate,
     get_merged_item_display_name,
     is_completed_item,
     normalize_tear_item_id,
@@ -632,7 +631,7 @@ class HexDataStore:
                 if n >= 3 and is_completed_item(iid, item_prices=self.item_prices)
             ]
             peer_weighted = [
-                (eb_conservative_win_rate(w, n, base_win_rate=hero_base), float(n))
+                (wilson_lower_bound(w, n), float(n))
                 for _iid, w, n in completed_entries
                 if n >= 5
             ]

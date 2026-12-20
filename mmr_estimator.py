@@ -1118,19 +1118,16 @@ class MmrEstimator:
         self.lcu.cache_db.migrate_legacy_games_to_hyperedges(reg)
         self.lcu.cache_db.prune_expired_hyperedges(reg, cutoff_ms)
 
-        # 流式读取全部近 30 天海克斯大乱斗超边 -> 紧凑 int32 数组 + 21天半衰期时间衰减权重
-        now_ms = int(time.time() * 1000)
-        half_life_ms = 21.0 * 24.0 * 3600.0 * 1000.0
+        # 流式读取全部近 30 天海克斯大乱斗超边 -> 紧凑 int32 数组（忠于 HexData 原版：近 30 天所有对局严格 1:1 等权，无时间衰减）
         pu_to_id: Dict[str, int] = {}
         id_to_pu: List[str] = []
         rows_arr = array("i")
         cols_arr = array("i")
         win_arr = array("B")
         edge_gids_arr = array("q")
-        edge_w_arr = array("f")
         n_edges = 0
 
-        for gid, gc, m_csv, w_csv in self.lcu.cache_db.iter_recent_hyperedges(reg, cutoff_ms):
+        for gid, _gc, m_csv, w_csv in self.lcu.cache_db.iter_recent_hyperedges(reg, cutoff_ms):
             members = [x for x in str(m_csv).split(",") if x]
             if len(members) < 6:
                 continue
@@ -1138,9 +1135,6 @@ class MmrEstimator:
             eid = n_edges
             n_edges += 1
             edge_gids_arr.append(int(gid))
-            age_ms = max(0.0, float(now_ms - int(gc or now_ms)))
-            ew = max(0.25, min(1.0, 0.5 ** (age_ms / half_life_ms)))
-            edge_w_arr.append(float(ew))
             for pu in members:
                 uid = pu_to_id.get(pu)
                 if uid is None:
@@ -1170,8 +1164,7 @@ class MmrEstimator:
         cols_np = np.frombuffer(cols_arr, dtype=np.int32).copy()
         win_np = np.frombuffer(win_arr, dtype=np.uint8).copy()
         gids_np = np.frombuffer(edge_gids_arr, dtype=np.int64).copy()
-        ew_np = np.frombuffer(edge_w_arr, dtype=np.float32).astype(np.float64, copy=False)
-        del rows_arr, cols_arr, win_arr, edge_gids_arr, edge_w_arr
+        del rows_arr, cols_arr, win_arr, edge_gids_arr
 
         # LCC 最大连通分量提取
         lcc_edge_mask, lcc_ratio = _compute_lcc_int(rows_np, cols_np, n_players, n_edges)
@@ -1182,7 +1175,6 @@ class MmrEstimator:
             old_cols = cols_np[inc_mask]
             win_np = win_np[inc_mask]
             gids_np = gids_np[lcc_edge_mask]
-            ew_np = ew_np[lcc_edge_mask]
             edge_remap = np.full(n_edges, -1, dtype=np.int32)
             edge_remap[lcc_edge_mask] = np.arange(n_lcc_edges, dtype=np.int32)
             cols_np = edge_remap[old_cols]
@@ -1198,7 +1190,7 @@ class MmrEstimator:
 
         # Lanczos (eigsh) 求前 2 个非平凡特征向量 (v2, v3)，按 win_t 锁定真正强弱主轴；无 scipy 自动回退幂迭代
         top_axes_a, used_lanczos = _solve_sparse_2core_int(
-            rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220, edge_weights=ew_np, return_top_axes=2
+            rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220, return_top_axes=2
         )
         best_axis = top_axes_a[0][0]
         lam2 = top_axes_a[0][1]
@@ -1213,11 +1205,11 @@ class MmrEstimator:
         if active_idx.size >= 3:
             if used_lanczos:
                 chk_ax, _ = _solve_sparse_2core_int(
-                    rows_np, cols_np, n_players, n_edges, init_vec=full_axis, num_iters=25, tol=1e-6, edge_weights=ew_np
+                    rows_np, cols_np, n_players, n_edges, init_vec=full_axis, num_iters=25, tol=1e-6
                 )
             else:
                 chk_ax, _ = _solve_sparse_2core_int(
-                    rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220, edge_weights=ew_np
+                    rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220
                 )
             va = full_axis[active_idx]
             vb = chk_ax[active_idx]
@@ -1243,7 +1235,6 @@ class MmrEstimator:
                 e_remap = np.full(n_edges, -1, dtype=np.int32)
                 e_remap[sub_e_mask] = np.arange(n_sub_e, dtype=np.int32)
                 s_cols = e_remap[cols_np[sub_inc]]
-                s_ew = ew_np[sub_e_mask]
 
                 sub_lcc_mask, _sub_lcc_r = _compute_lcc_int(s_rows, s_cols, n_players, n_sub_e)
                 n_sub_lcc = int(np.sum(sub_lcc_mask))
@@ -1255,11 +1246,10 @@ class MmrEstimator:
                     sl_remap = np.full(n_sub_e, -1, dtype=np.int32)
                     sl_remap[sub_lcc_mask] = np.arange(n_sub_lcc, dtype=np.int32)
                     s_cols = sl_remap[s_cols[sl_inc]]
-                    s_ew = s_ew[sub_lcc_mask]
                     n_sub_e = n_sub_lcc
 
                 sub_raw, _ = _solve_sparse_2core_int(
-                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6, edge_weights=s_ew
+                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6
                 )
                 dv_sub = np.bincount(s_rows, minlength=n_players)
                 present_mask = dv_sub[active_idx] >= 1

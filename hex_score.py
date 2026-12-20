@@ -24,9 +24,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 WILSON_Z_95 = 1.96
 HEXSCORE_BASE = 65.0
-HEXSCORE_SLOPE = 4.2       # 每高出基准 +1% 保守胜率约 +4.2 分
-HEXSCORE_PRIOR_K = 120.0   # Beta-Binomial 经验贝叶斯先验伪场次
-HEXSCORE_Z_CONSERV = 1.15  # 温和保守下界（防小样本虚高，不误杀千场中样本）
+HEXSCORE_SLOPE = 4.2       # 统一标尺：基准持平 65.0，每高出基准 +1% Wilson95 保守胜率约 +4.2 分
 
 # 女神泪三系同一合成路线合并映射（叠满形态归并至基础合成件 ID）
 TEAR_ITEM_MERGE_MAP: Dict[str, str] = {
@@ -120,63 +118,35 @@ def wilson_lower_bound(wins: float, games: float, z: float = WILSON_Z_95) -> flo
     return max(0.0, min(1.0, (center - rad) / denom))
 
 
-def eb_conservative_win_rate(
-    wins: float,
-    games: float,
-    base_win_rate: float = 0.50,
-    prior_k: float = HEXSCORE_PRIOR_K,
-    z: float = HEXSCORE_Z_CONSERV,
-) -> float:
-    """
-    经验贝叶斯收缩 + 温和保守下界：
-    1. p_eb = (wins + k * p0) / (games + k)，将极小样本自然拉向基准；
-    2. 在总有效样本 n_eff = games + k 上扣除温和标准误 z * se_eb，并减半对先验的惩罚，
-       既能压住 30 场 60%（显著低于 2 万场 55%），又不会把 1,000 场 52% 强卡反扣成负分。
-    """
-    n = max(0.0, float(games))
-    p0 = max(0.05, min(0.95, float(base_win_rate)))
-    if n <= 0.0:
-        return p0
-    w = max(0.0, min(n, float(wins)))
-    k = max(1.0, float(prior_k))
-    n_post = n + k
-    p_eb = (w + k * p0) / n_post
-    se_post = math.sqrt(max(1e-9, p_eb * (1.0 - p_eb) / n_post))
-    # 对比同规模基准下界的保守差额：仅当样本量较小时施加额外观测不确定性惩罚
-    # 小样本 (n=30) 惩罚显著，中样本 (n=1000) 仅扣 ~0.8% 不会误伤 +2% 强卡
-    penalty = z * se_post * math.sqrt(k / (n + k) + 0.18)
-    return max(0.0, min(1.0, p_eb - penalty))
-
-
 def calc_hex_score(
     wins: float,
     games: float,
     base_win_rate: float = 0.50,
-    z: float = HEXSCORE_Z_CONSERV,
+    z: float = WILSON_Z_95,
 ) -> Tuple[float, float, float]:
     """
-    统一口径 HexScore：
-    返回 (hex_score[5.0~99.5], conservative_wr[0~1], lift_pct_points)
-    - 英雄、海克斯、装备全部共用 基准 65.0 / 斜率 4.2 的统一标尺；
-    - 严格单调保序：基准持平为 65.0，每高出基准 +1% 保守胜率约 +4.2 分。
+    严格遵照 HexData 官方 03/排序 规则的统一口径 HexScore：
+    - 核心采用 Wilson 95% 置信下界 (z=1.96) 衡量相对基准胜率的保守超额表现；
+    - 英雄、海克斯、装备全部共用 基准 65.0 / 斜率 4.2 的统一标尺，与 TIER_BASE_SCORES 中位 65 对齐；
+    - 返回 (hex_score[5.0~99.5], wilson_low_wr[0~1], lift_pct_points)。
     """
     n = float(games)
     base = max(0.05, min(0.95, float(base_win_rate)))
     if n <= 0.0:
         return HEXSCORE_BASE, base, 0.0
-    p_cons = eb_conservative_win_rate(wins, n, base_win_rate=base, z=z)
-    lift_pct = (p_cons - base) * 100.0
+    w_low = wilson_lower_bound(wins, n, z=z)
+    lift_pct = (w_low - base) * 100.0
     score = max(5.0, min(99.5, HEXSCORE_BASE + lift_pct * HEXSCORE_SLOPE))
-    return round(score, 1), round(p_cons, 4), round(lift_pct, 2)
+    return round(score, 1), round(w_low, 4), round(lift_pct, 2)
 
 
 def calc_stage_hex_score(
     stage_wins: float,
     stage_games: float,
     stage_base_win_rate: float,
-    z: float = HEXSCORE_Z_CONSERV,
+    z: float = WILSON_Z_95,
 ) -> Tuple[float, float, float]:
-    """分轮次 HexScore：与全局采用完全相同公式，仅替换为对应轮次的胜场、场次与轮次基准胜率"""
+    """分轮次 HexScore：与全局采用完全相同 Wilson 95% 公式，仅替换为对应轮次的胜场、场次与轮次基准胜率"""
     return calc_hex_score(stage_wins, stage_games, stage_base_win_rate, z=z)
 
 
@@ -207,7 +177,7 @@ def calc_stage_shift_conservative(
 
 def calc_weighted_augment_hex_score(
     hero_aug_records: Sequence[Tuple[int, int, float]],
-    z: float = HEXSCORE_Z_CONSERV,
+    z: float = WILSON_Z_95,
 ) -> Tuple[float, float, float, int]:
     """
     全强化符文排行（严格按实际搭配场次加权，绝不按各英雄等权平均）：
@@ -273,10 +243,10 @@ def calc_item_hex_score(
     hero_total_games: int,
     hero_all_item_wilson_lows: Sequence[float | Tuple[float, float]],
     shrink_k: float = 400.0,
-    z: float = HEXSCORE_Z_CONSERV,
+    z: float = WILSON_Z_95,
 ) -> ItemHexScoreResult:
     """
-    装备 HexScore 严格按 65% / 35% 双部分构成（与英雄/海克斯统一基准 65.0 / 斜率 4.2）：
+    装备 HexScore 严格按 65% / 35% 双部分构成（采用 Wilson 95% 置信下界 + 统一基准 65.0 / 斜率 4.2）：
     - 65%：该装备在同一英雄所有成装中的相对表现（采用场次加权中位数基准，防冷门散件拉偏）；
     - 35%：持有与未持有该装备时的胜率差，对照样本偏少时向 0 收缩（仅反映历史关联，非因果收益）；
     - 修复门控漏洞：n1 <= 0 严禁绕过门槛（can_recommend=False）。
@@ -289,7 +259,7 @@ def calc_item_hex_score(
     w1 = max(0, min(n1, int(item_wins)))
     hero_base = (hero_total_wins / float(hero_total_games)) if hero_total_games > 0 else 0.50
     raw_wr = (w1 / float(n1)) if n1 > 0 else hero_base
-    w_low = eb_conservative_win_rate(w1, n1, base_win_rate=hero_base, z=z) if n1 > 0 else 0.0
+    w_low = wilson_lower_bound(w1, n1, z=z) if n1 > 0 else 0.0
 
     # 1. 65% 部分：同英雄所有成装中的相对表现（支持 (wr, games) 加权中位数或等权序列）
     weighted_peers: List[Tuple[float, float]] = []

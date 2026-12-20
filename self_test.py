@@ -591,14 +591,14 @@ def run_tests() -> None:
         f"30天不活跃历史参考(~{prof_hist.estimate.estimated_mmr})"
     )
 
-    print("5.6 [v1.6 Audit Fixes: Robust Calib, Mid-Sample EB, Completed Items, Card Calib, Zlib & Frontier]")
+    print("5.6 [v1.6.1 Audit Fixes: Wilson95 z=1.96, Equal-Weight 30d Hypergraph, Robust Calib, Zlib & Frontier]")
     from data_loader import HeroInfo
     from hex_score import is_completed_item
-    # (1) 经验贝叶斯温和下界：1000场52%强卡 不应输给 20000场50.5%平庸卡，且 30场60% 仍严格输给 20000场55%
-    hs_1k_52, _, _ = calc_hex_score(520, 1000, 0.50)
-    hs_20k_505, _, _ = calc_hex_score(10100, 20000, 0.50)
-    assert hs_1k_52 > 65.0 and hs_1k_52 > hs_20k_505, (
-        f"中样本强卡(1000场52%={hs_1k_52})应高于2万场50.5%({hs_20k_505})"
+    # (1) 严格对齐官方 Wilson 95% 置信下界 (z=1.96)：30场60%下界=42.3%，远低于20,000场55%下界=54.3%
+    hs_30, wl_30, _ = calc_hex_score(18, 30, 0.50)
+    hs_20k, wl_20k, _ = calc_hex_score(11000, 20000, 0.50)
+    assert abs(wl_30 - wilson_lower_bound(18, 30, z=1.96)) < 1e-3 and hs_30 < hs_20k - 40.0, (
+        f"Wilson 95% (z=1.96) 核验异常: 30场60%=({hs_30},{wl_30}), 2万场55%=({hs_20k},{wl_20k})"
     )
     # (2) 装备空样本门控修复 + 成装过滤（排除鞋子/散件）
     it_zero = calc_item_hex_score("3089", "灭世者的死亡之帽", 0, 0, 5000, 10000, [])
@@ -653,7 +653,7 @@ def run_tests() -> None:
     h_tot_agg, _h_it_agg = cache_db.load_hero_item_agg("HN1")
     assert len(h_tot_agg) > 0, "hero_item_agg_v1 增量聚合表未写入!"
     print(
-        f"   PASS: EB中样本({hs_1k_52}>{hs_20k_505}) | 全局选牌口径一致({ev_hi.base_score}) | "
+        f"   PASS: Wilson95(30场60%={hs_30}<2万场55%={hs_20k}) | 全局选牌口径一致({ev_hi.base_score}) | "
         f"参团/护盾评估({s_low_kp}->{s_hi_kp}, {s_sup_no}->{s_sup_yes}) | 稳健校准剔离群(slope={cal_rob.slope:.3f}) | zlib压缩+增量表"
     )
 
