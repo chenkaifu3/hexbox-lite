@@ -245,6 +245,145 @@ class ClickThroughHudBase(QWidget):
             pass
 
 
+class MatchCardWidget(QFrame):
+    """左侧近期对局列表定制卡片：左侧胜负色条 + 38px真实英雄头像 + 突出显示KDA/参团/双方均分/海克斯图标"""
+
+    def __init__(
+        self,
+        rec: AnalyzedMatchRecord,
+        assets: Optional[GameAssetManager],
+        store: HexDataStore,
+    ):
+        super().__init__()
+        mr = rec.my_row
+        is_win = mr.win
+        bar_col = "#4AB884" if is_win else "#C9656F"
+        card_bg = "rgba(26, 42, 38, 120)" if is_win else "rgba(44, 26, 30, 115)"
+
+        self.setObjectName("MatchCard")
+        self.setStyleSheet(
+            f"QFrame#MatchCard {{ background: {card_bg}; border: 1px solid #252B36; "
+            f"border-left: 3px solid {bar_col}; border-radius: 6px; }}"
+        )
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(9, 7, 10, 7)
+        outer.setSpacing(9)
+
+        outer.addWidget(
+            AsyncIconLabel(
+                assets, "champion", mr.hero_id, size=38, radius=6,
+                fallback_text=mr.hero_name, tooltip=mr.hero_name,
+                border_color=bar_col,
+            )
+        )
+
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(3)
+
+        # 第 1 行：胜/负徽章 + 英雄名 + KDA + 参团 + MVP + 时间
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(6)
+
+        res_badge = QLabel("胜" if is_win else "负")
+        res_badge.setStyleSheet(
+            f"background: {'rgba(74, 184, 132, 42)' if is_win else 'rgba(201, 101, 111, 42)'}; "
+            f"color: {'#6EE7B7' if is_win else '#F59CA5'}; border: none; border-radius: 3px; "
+            f"padding: 1px 5px; font-size: 8.3pt; font-weight: bold;"
+        )
+        row1.addWidget(res_badge)
+
+        h_lbl = QLabel(mr.hero_name)
+        h_lbl.setStyleSheet("background: transparent; border: none; font-size: 9.6pt; font-weight: bold; color: #F3F4F6;")
+        row1.addWidget(h_lbl)
+
+        kda_lbl = QLabel(f"{mr.kills}/{mr.deaths}/{mr.assists}")
+        kda_lbl.setStyleSheet("background: transparent; border: none; font-size: 9.4pt; font-weight: bold; color: #DFC184;")
+        row1.addWidget(kda_lbl)
+
+        if mr.kill_participation > 0:
+            kp_pct = int(round(mr.kill_participation * 100))
+            kp_lbl = QLabel(f"参团{kp_pct}%")
+            kp_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 8.2pt; "
+                f"color: {'#DFC184' if kp_pct >= 70 else '#9CA3AF'};"
+            )
+            row1.addWidget(kp_lbl)
+
+        if rec.is_mvp:
+            mvp_lbl = QLabel("MVP")
+            mvp_lbl.setStyleSheet(
+                "background: rgba(223, 193, 132, 45); color: #F3D99B; border: 1px solid rgba(223, 193, 132, 110); "
+                "border-radius: 3px; padding: 0px 4px; font-size: 7.8pt; font-weight: bold;"
+            )
+            row1.addWidget(mvp_lbl)
+
+        row1.addStretch(1)
+        t_lbl = QLabel(rec.time_str)
+        t_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.1pt; color: #7C8594;")
+        row1.addWidget(t_lbl)
+        body.addLayout(row1)
+
+        # 第 2 行：醒目的双方队伍平均海斗分 + 对局模式/时长
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(5)
+        a_avg = str(rec.ally_avg_mmr) if rec.ally_avg_mmr is not None else "--"
+        e_avg = str(rec.enemy_avg_mmr) if rec.enemy_avg_mmr is not None else "--"
+        mmr_lbl = QLabel(
+            f"<span style='color:#6CB6FF; font-weight:bold;'>己方 {a_avg}</span>"
+            f"<span style='color:#6B7280;'> vs </span>"
+            f"<span style='color:#F08C96; font-weight:bold;'>敌方 {e_avg}</span>"
+        )
+        mmr_lbl.setTextFormat(Qt.RichText)
+        mmr_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.7pt;")
+        row2.addWidget(mmr_lbl)
+        row2.addStretch(1)
+
+        mode_short = rec.mode_label.replace("海克斯大乱斗", "海斗")
+        m_lbl = QLabel(f"{mode_short} · {rec.duration_str}")
+        m_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.1pt; color: #8B949E;")
+        row2.addWidget(m_lbl)
+        body.addLayout(row2)
+
+        # 第 3 行：海克斯真实小图标 + 本局评分胶囊
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 0, 0, 0)
+        row3.setSpacing(4)
+        if mr.augment_ids or mr.augments:
+            for idx_a, aname in enumerate(mr.augments[:4]):
+                aid = mr.augment_ids[idx_a] if idx_a < len(mr.augment_ids) else ""
+                aug_info = store.augments_by_name.get(aname)
+                rbdr = {"棱彩": "#B784F2", "黄金": "#C9AD72", "白银": "#7B8798"}.get(
+                    aug_info.rarity if aug_info else "", "#4B5563"
+                )
+                row3.addWidget(
+                    AsyncIconLabel(
+                        assets, "augment", aid, size=18, radius=3,
+                        fallback_text=aname, aug_name=aname,
+                        tooltip=f"海克斯：{aname}", border_color=rbdr,
+                    )
+                )
+        else:
+            no_aug = QLabel("常规符文")
+            no_aug.setStyleSheet("background: transparent; border: none; font-size: 8pt; color: #6B7280;")
+            row3.addWidget(no_aug)
+
+        row3.addStretch(1)
+        sc_col = "#DFC184" if mr.hex_score >= 78 else ("#E5E7EB" if mr.hex_score >= 65 else "#9CA3AF")
+        sc_lbl = QLabel(f"评分 {mr.hex_score:.0f}")
+        sc_lbl.setStyleSheet(
+            f"background: rgba(255, 255, 255, 10); color: {sc_col}; border: none; "
+            f"border-radius: 3px; padding: 1px 6px; font-size: 8.1pt; font-weight: bold;"
+        )
+        row3.addWidget(sc_lbl)
+        body.addLayout(row3)
+
+        outer.addLayout(body, 1)
+
+
 class ChampSelectOverlayWindow(ClickThroughHudBase):
     """选英雄界面透明底胜率与评分等级 HUD（含英雄真实头像 + 女神泪合并推荐出装图标）"""
 
@@ -1114,21 +1253,9 @@ class MainControlWindow(QMainWindow):
         self.lcu.cache_db.close()
         super().closeEvent(event)
 
-    def _on_asset_icon_ready(self, cat: str, key: str) -> None:
-        """左侧对局列表的英雄头像热刷新（表格与浮窗内由 AsyncIconLabel 自动热刷新）"""
-        if cat not in ("champion", "manifest") or not self.current_analysis:
-            return
-        for row_i, rec in enumerate(self.current_analysis.matches):
-            if row_i >= self.match_list.count():
-                break
-            hid = rec.my_row.hero_id
-            if cat == "manifest" or key == hid:
-                it = self.match_list.item(row_i)
-                if it is not None:
-                    pix = self.assets.get_icon(
-                        "champion", hid, size=32, radius=5, fallback_text=rec.my_row.hero_name
-                    )
-                    it.setIcon(QIcon(pix))
+    def _on_asset_icon_ready(self, _cat: str, _key: str) -> None:
+        """图标由各 AsyncIconLabel 信号自动热刷新，此处保留钩子兼容"""
+        return
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -1155,23 +1282,26 @@ class MainControlWindow(QMainWindow):
             }
             QPushButton#SecondaryBtn:hover { background-color: #2B313C; }
             QListWidget {
-                background-color: #181B21; border: 1px solid #262B34; border-radius: 8px; outline: none;
-                font-size: 9.4pt; color: #D1D5DB;
+                background-color: #14171D; border: 1px solid #242933; border-radius: 8px; outline: none;
+                padding: 4px;
             }
             QListWidget::item {
-                border-bottom: 1px solid #20242C; padding: 10px 12px;
+                border: none; padding: 3px 2px; border-radius: 6px;
             }
             QListWidget::item:selected {
-                background-color: #222B38; color: #F3F4F6; border-left: 3px solid #4B8BF5;
+                background-color: rgba(75, 139, 245, 42);
+            }
+            QListWidget::item:hover:!selected {
+                background-color: rgba(255, 255, 255, 10);
             }
             QTableWidget {
-                background-color: #181B21; border: 1px solid #262B34; border-radius: 8px;
-                gridline-color: #20242C; outline: none; font-size: 9.4pt; color: #D1D5DB;
-                selection-background-color: #222B38;
+                background-color: #161920; border: 1px solid #242933; border-radius: 8px;
+                gridline-color: transparent; outline: none; font-size: 9.3pt; color: #D1D5DB;
+                selection-background-color: rgba(75, 139, 245, 48);
             }
             QHeaderView::section {
-                background-color: #1E222A; color: #9CA3AF; font-weight: bold;
-                font-size: 9.2pt; border: none; border-bottom: 1px solid #2A303B; padding: 8px 8px;
+                background-color: #1C2029; color: #9CA3AF; font-weight: bold;
+                font-size: 8.9pt; border: none; border-bottom: 1px solid #2A313E; padding: 8px 6px;
             }
             """
         )
@@ -1325,24 +1455,119 @@ class MainControlWindow(QMainWindow):
         metrics_row = QHBoxLayout()
         metrics_row.setSpacing(12)
 
-        self.m1_title, self.m1_val, self.m1_sub, box1 = self._make_metric_box(
-            "预估海斗分 (中位 1367 · 前1% 2800)", "--", "基于近 30 天同局匹配超图谱分解"
+        # 卡 1：主视觉焦点卡（超大号预估海斗分 + 右上分段胶囊 + 底部来源摘要）
+        self.box_mmr = QFrame()
+        self.box_mmr.setStyleSheet(
+            "QFrame { background-color: #1A2230; border: 1px solid #2F405B; "
+            "border-left: 3px solid #5B9BF0; border-radius: 8px; }"
         )
-        self.m2_title, self.m2_val, self.m2_sub, box2 = self._make_metric_box(
-            "参考分数区间 & 数据量", "--", "5 折超边重采样位置抖动评估"
+        b1_lay = QVBoxLayout(self.box_mmr)
+        b1_lay.setContentsMargins(15, 11, 14, 11)
+        b1_lay.setSpacing(5)
+        b1_top = QHBoxLayout()
+        b1_top.setSpacing(6)
+        self.m1_title = QLabel("预估海斗分")
+        self.m1_title.setStyleSheet("font-size: 8.9pt; font-weight: bold; color: #9FB4D1; border: none; background: transparent;")
+        self.m1_badge = QLabel("等待查询")
+        self.m1_badge.setStyleSheet(
+            "background: rgba(91, 155, 240, 32); color: #8AC0FF; border: none; "
+            "border-radius: 4px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
         )
-        self.m3_title, self.m3_val, self.m3_sub, box3 = self._make_metric_box(
-            "近期战绩 & 平均本局评分", "--", "海斗分看匹配位置，本局评分看单场发挥"
-        )
-        self.m4_title, self.m4_val, self.m4_sub, box4 = self._make_metric_box(
-            "近期常用英雄", "--", "按近期场次、胜场与本局评分统计"
-        )
-        self.m4_val.setStyleSheet("font-size: 9.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+        b1_top.addWidget(self.m1_title, 1)
+        b1_top.addWidget(self.m1_badge)
+        b1_lay.addLayout(b1_top)
 
-        metrics_row.addWidget(box1, 11)
-        metrics_row.addWidget(box2, 11)
-        metrics_row.addWidget(box3, 11)
-        metrics_row.addWidget(box4, 11)
+        self.m1_val = QLabel("--")
+        self.m1_val.setStyleSheet("font-size: 21pt; font-weight: bold; color: #F8FAFC; border: none; background: transparent;")
+        b1_lay.addWidget(self.m1_val)
+
+        self.m1_sub = QLabel("基于近 30 天艾欧尼亚超图谱分解（中位 1367 · 前1% 2800）")
+        self.m1_sub.setWordWrap(True)
+        self.m1_sub.setStyleSheet("font-size: 8.4pt; color: #8B9BB0; border: none; background: transparent;")
+        b1_lay.addWidget(self.m1_sub)
+        b1_lay.addStretch(1)
+
+        # 卡 2：置信区间与数据量 + 近期开黑同队
+        self.box_ci = QFrame()
+        self.box_ci.setObjectName("MetricBox")
+        b2_lay = QVBoxLayout(self.box_ci)
+        b2_lay.setContentsMargins(14, 11, 14, 11)
+        b2_lay.setSpacing(5)
+        b2_top = QHBoxLayout()
+        self.m2_title = QLabel("参考区间与置信度")
+        self.m2_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
+        self.m2_badge = QLabel("--")
+        self.m2_badge.setStyleSheet(
+            "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; "
+            "padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
+        )
+        b2_top.addWidget(self.m2_title, 1)
+        b2_top.addWidget(self.m2_badge)
+        b2_lay.addLayout(b2_top)
+
+        self.m2_val = QLabel("--")
+        self.m2_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
+        b2_lay.addWidget(self.m2_val)
+
+        self.m2_sub = QLabel("5 折超边重采样位置抖动评估")
+        self.m2_sub.setWordWrap(True)
+        self.m2_sub.setStyleSheet("font-size: 8.4pt; color: #8B949E; border: none; background: transparent;")
+        b2_lay.addWidget(self.m2_sub)
+        b2_lay.addStretch(1)
+
+        # 卡 3：近期胜率、KDA、参团、伤占与场均评分
+        self.box_perf = QFrame()
+        self.box_perf.setObjectName("MetricBox")
+        b3_lay = QVBoxLayout(self.box_perf)
+        b3_lay.setContentsMargins(14, 11, 14, 11)
+        b3_lay.setSpacing(5)
+        b3_top = QHBoxLayout()
+        self.m3_title = QLabel("近期战绩表现")
+        self.m3_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
+        self.m3_badge = QLabel("评分 --")
+        self.m3_badge.setStyleSheet(
+            "background: #252B36; color: #D1D5DB; border: none; border-radius: 4px; "
+            "padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
+        )
+        b3_top.addWidget(self.m3_title, 1)
+        b3_top.addWidget(self.m3_badge)
+        b3_lay.addLayout(b3_top)
+
+        self.m3_val = QLabel("--")
+        self.m3_val.setTextFormat(Qt.RichText)
+        self.m3_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
+        b3_lay.addWidget(self.m3_val)
+
+        self.m3_sub = QLabel("海斗分看匹配位置，本局评分看单场发挥")
+        self.m3_sub.setTextFormat(Qt.RichText)
+        self.m3_sub.setWordWrap(True)
+        self.m3_sub.setStyleSheet("font-size: 8.5pt; color: #9CA3AF; border: none; background: transparent;")
+        b3_lay.addWidget(self.m3_sub)
+        b3_lay.addStretch(1)
+
+        # 卡 4：近期常用英雄（真实头像横排列表）
+        self.box_heroes = QFrame()
+        self.box_heroes.setObjectName("MetricBox")
+        b4_lay = QVBoxLayout(self.box_heroes)
+        b4_lay.setContentsMargins(14, 10, 14, 10)
+        b4_lay.setSpacing(4)
+        self.m4_title = QLabel("近期常用英雄")
+        self.m4_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
+        b4_lay.addWidget(self.m4_title)
+
+        self.top_heroes_lay = QVBoxLayout()
+        self.top_heroes_lay.setContentsMargins(0, 0, 0, 0)
+        self.top_heroes_lay.setSpacing(4)
+        self.m4_empty_lbl = QLabel("查询玩家后展示常用英雄与胜率")
+        self.m4_empty_lbl.setStyleSheet("font-size: 8.6pt; color: #6B7280; border: none; background: transparent;")
+        self.top_heroes_lay.addWidget(self.m4_empty_lbl)
+        b4_lay.addLayout(self.top_heroes_lay)
+        b4_lay.addStretch(1)
+
+        metrics_row.addWidget(self.box_mmr, 14)
+        metrics_row.addWidget(self.box_ci, 10)
+        metrics_row.addWidget(self.box_perf, 11)
+        metrics_row.addWidget(self.box_heroes, 12)
         sp_lay.addLayout(metrics_row)
 
         root.addWidget(search_panel)
@@ -1387,6 +1612,7 @@ class MainControlWindow(QMainWindow):
         self.detail_table.setHorizontalHeaderLabels([
             "阵营", "召唤师 (双击查分)", "英雄", "预估海斗分", "K/D/A · 参团", "伤害 (占比)", "评分", "强化符文 / 装备"
         ])
+        self.detail_table.setShowGrid(False)
         self.detail_table.verticalHeader().setVisible(False)
         self.detail_table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.detail_table.verticalHeader().setDefaultSectionSize(44)
@@ -1414,31 +1640,6 @@ class MainControlWindow(QMainWindow):
         total_w = self.width()
         splitter.setSizes([int(total_w * 0.35), int(total_w * 0.65)])
         root.addWidget(splitter, 1)
-
-    @staticmethod
-    def _make_metric_box(title: str, val: str, sub: str):
-        box = QFrame()
-        box.setObjectName("MetricBox")
-        box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(4)
-
-        lt = QLabel(title)
-        lt.setWordWrap(True)
-        lt.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none;")
-        lv = QLabel(val)
-        lv.setWordWrap(True)
-        lv.setStyleSheet("font-size: 14.5pt; font-weight: bold; color: #F3F4F6; border: none;")
-        ls = QLabel(sub)
-        ls.setWordWrap(True)
-        ls.setStyleSheet("font-size: 8.6pt; color: #8B949E; border: none;")
-
-        lay.addWidget(lt)
-        lay.addWidget(lv)
-        lay.addWidget(ls)
-        lay.addStretch(1)
-        return lt, lv, ls, box
 
     # ---------------- 已选海克斯管理 ----------------
     def _add_picked_augment(self, aug_name: str) -> None:
@@ -1752,7 +1953,8 @@ class MainControlWindow(QMainWindow):
         self.btn_search.setText("查询")
         self.btn_me.setEnabled(True)
         self.m1_title.setText("查询提示")
-        self.m1_val.setText("未获取数据")
+        self.m1_badge.setText("未获取")
+        self.m1_val.setText("--")
         self.m1_sub.setText(err_msg)
         self.lbl_team_avg.setText(err_msg)
 
@@ -1765,71 +1967,178 @@ class MainControlWindow(QMainWindow):
 
         est = prof.estimate
         reg_badge = f" [{prof.region}]" if prof.region and prof.region != "LOCAL" else ""
-        self.m1_title.setText(f"预估海斗分 · {prof.display_name}{reg_badge}")
-        if est.estimated_mmr is not None:
-            if est.is_historical:
-                self.m1_val.setText(f"~{est.estimated_mmr} 分  (历史参考 · {est.top_percent_text})")
-                self.m1_val.setStyleSheet("font-size: 13.2pt; font-weight: bold; color: #DFC184; border: none;")
-            else:
-                self.m1_val.setText(f"{est.estimated_mmr} 分  ({est.top_percent_text})")
-                self.m1_val.setStyleSheet("font-size: 14.5pt; font-weight: bold; color: #F3F4F6; border: none;")
-        else:
-            self.m1_val.setText("暂无评分")
-            self.m1_val.setStyleSheet("font-size: 14.5pt; font-weight: bold; color: #9CA3AF; border: none;")
-        sub1 = [est.anchor_source]
-        if prof.lobby_rank_text:
-            sub1.append(prof.lobby_rank_text)
-        self.m1_sub.setText("\n".join(sub1))
+        self.m1_title.setText(f"{prof.display_name}{reg_badge}")
 
+        # 卡 1：超大主视觉海斗分 + 分段胶囊徽章 + 自适应左侧强调色条
+        if est.estimated_mmr is not None:
+            mmr = est.estimated_mmr
+            if est.is_historical:
+                accent = "#C9AD72"
+                bg_c = "#211E1A"
+                bdr_c = "#4A4131"
+                badge_txt = f"历史参考 · {est.top_percent_text}"
+                badge_bg, badge_fg = "rgba(201, 173, 114, 38)", "#E8CFA0"
+                val_txt = f"~{mmr}"
+                val_col = "#E8CFA0"
+            elif mmr >= 2600:
+                accent = "#DFC184"
+                bg_c = "#221F19"
+                bdr_c = "#524630"
+                badge_txt = f"{est.top_percent_text} · {est.tag}"
+                badge_bg, badge_fg = "rgba(223, 193, 132, 42)", "#F3D99B"
+                val_txt = f"{mmr}"
+                val_col = "#F3D99B"
+            elif mmr >= 2000:
+                accent = "#5B9BF0"
+                bg_c = "#1A2230"
+                bdr_c = "#2F405B"
+                badge_txt = f"{est.top_percent_text} · {est.tag}"
+                badge_bg, badge_fg = "rgba(91, 155, 240, 38)", "#8AC0FF"
+                val_txt = f"{mmr}"
+                val_col = "#F8FAFC"
+            else:
+                accent = "#56B886"
+                bg_c = "#18221F"
+                bdr_c = "#2B423A"
+                badge_txt = f"{est.top_percent_text} · {est.tag}"
+                badge_bg, badge_fg = "rgba(86, 184, 134, 36)", "#7EE2B0"
+                val_txt = f"{mmr}"
+                val_col = "#F3F4F6"
+
+            self.box_mmr.setStyleSheet(
+                f"QFrame {{ background-color: {bg_c}; border: 1px solid {bdr_c}; "
+                f"border-left: 3px solid {accent}; border-radius: 8px; }}"
+            )
+            self.m1_badge.setText(badge_txt)
+            self.m1_badge.setStyleSheet(
+                f"background: {badge_bg}; color: {badge_fg}; border: none; "
+                f"border-radius: 4px; padding: 2px 8px; font-size: 8.3pt; font-weight: bold;"
+            )
+            self.m1_val.setText(f"{val_txt} 分")
+            self.m1_val.setStyleSheet(
+                f"font-size: 21pt; font-weight: bold; color: {val_col}; border: none; background: transparent;"
+            )
+            sub_main = prof.lobby_rank_text if prof.lobby_rank_text else f"近30天有效海斗 {prof.aram_eval_matches} 场"
+            if est.is_historical:
+                sub_main = f"近30天不活跃 · 基于30天前 {est.recent_games} 场海斗参考"
+            self.m1_sub.setText(sub_main)
+            self.box_mmr.setToolTip(est.anchor_source)
+        else:
+            self.box_mmr.setStyleSheet(
+                "QFrame { background-color: #1C2028; border: 1px solid #2A303B; "
+                "border-left: 3px solid #6B7280; border-radius: 8px; }"
+            )
+            self.m1_badge.setText("样本不足")
+            self.m1_badge.setStyleSheet(
+                "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; padding: 2px 7px; font-size: 8.2pt;"
+            )
+            self.m1_val.setText("暂无评分")
+            self.m1_val.setStyleSheet("font-size: 18pt; font-weight: bold; color: #9CA3AF; border: none; background: transparent;")
+            self.m1_sub.setText(est.anchor_source)
+            self.box_mmr.setToolTip(est.anchor_source)
+
+        # 卡 2：参考区间 + 置信度胶囊 + 同队开黑信息
         if est.estimated_mmr is not None and est.ci_high > 0:
             self.m2_val.setText(f"{est.ci_low} ~ {est.ci_high}")
-            mates_txt = "近期同队: " + "、".join(prof.frequent_mates[:2]) if prof.frequent_mates else "近期单排为主"
-            if est.is_historical:
-                self.m2_sub.setText(f"参考数据量：历史参考（近30天不活跃，未入活跃超图）  |  {mates_txt}")
+            conf_lbl = est.confidence_label
+            if conf_lbl == "较充足":
+                cbg, cfg = "rgba(86, 184, 134, 36)", "#7EE2B0"
+            elif conf_lbl == "历史参考":
+                cbg, cfg = "rgba(201, 173, 114, 38)", "#E8CFA0"
+            elif conf_lbl == "一般":
+                cbg, cfg = "rgba(91, 155, 240, 34)", "#8AC0FF"
             else:
-                self.m2_sub.setText(f"参考数据量：{est.confidence_label}  |  {mates_txt}")
+                cbg, cfg = "#252B36", "#9CA3AF"
+            self.m2_badge.setText(f"数据{conf_lbl}")
+            self.m2_badge.setStyleSheet(
+                f"background: {cbg}; color: {cfg}; border: none; border-radius: 4px; "
+                f"padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
+            )
+            mates_txt = "常同队：" + "、".join(prof.frequent_mates[:2]) if prof.frequent_mates else "近期单排为主"
+            self.m2_sub.setText(f"近30天活跃海斗 {prof.aram_eval_matches} 场\n{mates_txt}")
         else:
-            self.m2_val.setText("样本不足")
+            self.m2_val.setText("--")
+            self.m2_badge.setText("不足")
+            self.m2_badge.setStyleSheet(
+                "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; padding: 2px 7px; font-size: 8.1pt;"
+            )
             self.m2_sub.setText("近 30 天及历史海斗有效场次过少或位置抖动过大")
 
-        self.m3_val.setText(f"{prof.wins}胜 {prof.losses}负 ({prof.win_rate:.0%}) · 评分 {prof.avg_hex_score:.1f}")
-        kp_txt = f"参团 {prof.avg_kp:.0%} · 伤占 {prof.avg_dmg_share:.0%}" if prof.avg_kp > 0 else "摘要模式"
-        self.m3_sub.setText(f"场均 KDA {prof.avg_kda:.2f}  |  {kp_txt}")
+        # 卡 3：大号胜率着色 + 胜负场 + KDA/参团/伤占 + 场均评分胶囊
+        wr_col = "#56C28F" if prof.win_rate >= 0.55 else ("#E07A84" if prof.win_rate < 0.45 else "#F3F4F6")
+        self.m3_val.setText(
+            f"<span style='color:{wr_col}; font-size:17pt;'>{prof.win_rate:.0%}</span>"
+            f"<span style='color:#9CA3AF; font-size:10pt; font-weight:normal;'>  &nbsp;{prof.wins}胜 {prof.losses}负</span>"
+        )
+        sc_col = "#F3D99B" if prof.avg_hex_score >= 75 else ("#8AC0FF" if prof.avg_hex_score >= 65 else "#D1D5DB")
+        self.m3_badge.setText(f"场均评分 {prof.avg_hex_score:.1f}")
+        self.m3_badge.setStyleSheet(
+            f"background: rgba(255,255,255,14); color: {sc_col}; border: none; "
+            f"border-radius: 4px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
+        )
+        if prof.avg_kp > 0:
+            kp_c = "#DFC184" if prof.avg_kp >= 0.70 else "#D1D5DB"
+            self.m3_sub.setText(
+                f"KDA <b style='color:#E5E7EB;'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; "
+                f"参团 <b style='color:{kp_c};'>{prof.avg_kp:.0%}</b> &nbsp;·&nbsp; "
+                f"伤占 <b style='color:#D1D5DB;'>{prof.avg_dmg_share:.0%}</b>"
+            )
+        else:
+            self.m3_sub.setText(f"场均 KDA <b style='color:#E5E7EB;'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; 摘要模式")
+
+        # 卡 4：近期常用英雄（带真实圆角头像的 3 行紧凑列表）
+        while self.top_heroes_lay.count():
+            it = self.top_heroes_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+            elif it.layout():
+                sub_l = it.layout()
+                while sub_l.count():
+                    sit = sub_l.takeAt(0)
+                    if sit.widget():
+                        sit.widget().deleteLater()
 
         if prof.top_heroes:
-            lines = [f"{hn}  {g}场{w}胜 (评分 {hs:.0f})" for hn, g, w, hs in prof.top_heroes]
-            self.m4_val.setText("\n".join(lines[:2]))
-            self.m4_sub.setText(lines[2] if len(lines) > 2 else f"近30天有效乱斗 {prof.aram_eval_matches} 场")
+            for hn, g_cnt, w_cnt, hs in prof.top_heroes[:3]:
+                hinfo = self.store.resolve_hero(hn)
+                hid = hinfo.id if hinfo else ""
+                h_wr = (w_cnt / float(g_cnt)) if g_cnt > 0 else 0.0
+                row_w = QWidget()
+                row_w.setStyleSheet("background: transparent; border: none;")
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(0, 0, 0, 0)
+                rl.setSpacing(6)
+                rl.addWidget(
+                    AsyncIconLabel(
+                        self.assets, "champion", hid, size=22, radius=4,
+                        fallback_text=hn, tooltip=hn, border_color="#384152",
+                    )
+                )
+                n_lbl = QLabel(hn)
+                n_lbl.setStyleSheet("font-size: 9pt; font-weight: bold; color: #E5E7EB; background: transparent; border: none;")
+                rl.addWidget(n_lbl, 1)
+                w_col = "#56C28F" if h_wr >= 0.60 else ("#E07A84" if h_wr < 0.40 else "#CBD5E1")
+                s_lbl = QLabel(f"{g_cnt}场{w_cnt}胜 · 评{hs:.0f}")
+                s_lbl.setStyleSheet(f"font-size: 8.3pt; color: {w_col}; background: transparent; border: none;")
+                rl.addWidget(s_lbl)
+                self.top_heroes_lay.addWidget(row_w)
         else:
-            self.m4_val.setText("暂无记录")
-            self.m4_sub.setText("近期无公开战绩")
+            empty_l = QLabel("近期无公开英雄记录")
+            empty_l.setStyleSheet("font-size: 8.6pt; color: #6B7280; background: transparent; border: none;")
+            self.top_heroes_lay.addWidget(empty_l)
 
         self.lbl_list_head.setText(
-            f"近期 {len(prof.matches)} 场对局（近30天活跃乱斗 {prof.aram_eval_matches} 场 / 超图 {prof.hypergraph_edges} 局）"
+            f"近期 {len(prof.matches)} 场对局（近30天有效海斗 {prof.aram_eval_matches} 场 · 全服超图 {prof.hypergraph_edges:,} 局）"
         )
 
+        # 左侧近期对局定制卡片列表
         self.match_list.clear()
         for rec in prof.matches:
-            mr = rec.my_row
-            res_tag = "胜" if mr.win else "负"
-            mvp_tag = " [MVP]" if rec.is_mvp else ""
-            kp_str = f" · 参团{mr.kill_participation:.0%}" if mr.kill_participation > 0 else ""
-            aug_preview = " / ".join(mr.augments[:3]) if mr.augments else "常规符文"
-            a_avg = str(rec.ally_avg_mmr) if rec.ally_avg_mmr is not None else "--"
-            e_avg = str(rec.enemy_avg_mmr) if rec.enemy_avg_mmr is not None else "--"
-            txt = (
-                f"[{res_tag}] {mr.hero_name}  {mr.kills}/{mr.deaths}/{mr.assists}{kp_str}  "
-                f"评分{mr.hex_score:.0f}{mvp_tag}  {rec.time_str}\n"
-                f"队伍均分：己方 {a_avg} vs 敌方 {e_avg}  |  {rec.mode_label} · {rec.duration_str}\n"
-                f"强化：{aug_preview}"
-            )
-            item = QListWidgetItem(txt)
-            pix = self.assets.get_icon(
-                "champion", mr.hero_id, size=32, radius=5, fallback_text=mr.hero_name
-            )
-            item.setIcon(QIcon(pix))
-            item.setForeground(QBrush(QColor("#E5E7EB" if mr.win else "#9CA3AF")))
+            card = MatchCardWidget(rec, self.assets, self.store)
+            item = QListWidgetItem(self.match_list)
+            item.setSizeHint(QSize(260, 82))
             self.match_list.addItem(item)
+            self.match_list.setItemWidget(item, card)
 
         if prof.matches:
             self.match_list.setCurrentRow(0)
@@ -1851,27 +2160,32 @@ class MainControlWindow(QMainWindow):
         b_cov = f"({rec.blue_scored_count}/{len(rec.team_100)}人)" if rec.team_100 else ""
         r_cov = f"({rec.red_scored_count}/{len(rec.team_200)}人)" if rec.team_200 else ""
 
+        diff_txt = ""
+        if rec.blue_avg_mmr is not None and rec.red_avg_mmr is not None:
+            d = rec.blue_avg_mmr - rec.red_avg_mmr
+            diff_txt = f"<span style='color:#9CA3AF; font-weight:normal;'> (差 {'+' if d >= 0 else ''}{d})</span>"
+
         self.lbl_team_avg.setText(
-            f"<span style='color:#6CB6FF;'>蓝方均分 {b_avg_txt}</span>"
-            f"<span style='color:#8B949E;'> {b_cov}</span>"
+            f"<span style='color:#6CB6FF; font-size:11pt;'>蓝方均分 {b_avg_txt}</span>"
+            f"<span style='color:#8B949E; font-weight:normal;'> {b_cov}</span>"
+            f"<span style='color:#4B5563;'>  &nbsp;vs&nbsp;  </span>"
+            f"<span style='color:#F08C96; font-size:11pt;'>红方均分 {r_avg_txt}</span>"
+            f"<span style='color:#8B949E; font-weight:normal;'> {r_cov}</span>{diff_txt}"
             f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
-            f"<span style='color:#F08C96;'>红方均分 {r_avg_txt}</span>"
-            f"<span style='color:#8B949E;'> {r_cov}</span>"
-            f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
-            f"<span style='color:#D1D5DB;'>{rec.mode_label} · {rec.duration_str} · </span>"
             f"<span style='color:{win_col};'>{win_side_txt}</span>"
-            f"<span style='color:#8B949E; font-weight:normal;'>   (双击同局玩家查分)</span>"
+            f"<span style='color:#9CA3AF; font-weight:normal;'> · {rec.mode_label} · {rec.duration_str} · 双击玩家查分</span>"
         )
 
         self.detail_table.clearContents()
         self.detail_table.setRowCount(len(all_rows))
         bold_font = QFont("Microsoft YaHei UI", 9, QFont.Bold)
+        mmr_font = QFont("Microsoft YaHei UI", 10, QFont.Bold)
 
         # 低饱和护眼红蓝方与本人高亮配色
-        bg_blue = QColor(20, 34, 52)
-        bg_red = QColor(44, 23, 29)
-        bg_self_blue = QColor(42, 52, 62)
-        bg_self_red = QColor(62, 42, 36)
+        bg_blue = QColor(19, 32, 49)
+        bg_red = QColor(43, 22, 28)
+        bg_self_blue = QColor(44, 54, 62)
+        bg_self_red = QColor(64, 43, 35)
 
         col_blue_txt = QColor("#6CB6FF")
         col_red_txt = QColor("#F08C96")
@@ -1880,7 +2194,7 @@ class MainControlWindow(QMainWindow):
         col_gold = QColor("#DFC184")
 
         for r_i, p in enumerate(all_rows):
-            self.detail_table.setRowHeight(r_i, 44)
+            self.detail_table.setRowHeight(r_i, 45)
             is_blue = (p.team_id == 100)
             if p.is_target:
                 row_bg = bg_self_blue if is_blue else bg_self_red
@@ -1922,20 +2236,28 @@ class MainControlWindow(QMainWindow):
             )
             hl.addWidget(h_lbl, 1)
 
+            # 第 3 列：醒目分级海斗分（加粗大字 + 段位色彩分层）
             if p.estimated_mmr is not None and p.has_direct_anchor:
                 c3 = QTableWidgetItem(str(p.estimated_mmr))
                 c3.setTextAlignment(Qt.AlignCenter)
-                c3.setForeground(QBrush(col_gold if p.estimated_mmr >= 2600 else col_main))
+                c3.setFont(mmr_font)
+                if p.estimated_mmr >= 2600:
+                    c3.setForeground(QBrush(col_gold))
+                elif p.estimated_mmr >= 2000:
+                    c3.setForeground(QBrush(QColor("#8AC0FF")))
+                else:
+                    c3.setForeground(QBrush(col_main))
                 c3.setToolTip("已锁定正式分：未打新对局前在任何视图中保持不变")
             elif p.estimated_mmr is not None:
                 c3 = QTableWidgetItem(f"~{p.estimated_mmr}")
                 c3.setTextAlignment(Qt.AlignCenter)
+                c3.setFont(bold_font)
                 c3.setForeground(QBrush(col_muted))
                 c3.setToolTip("初估或历史参考分，双击查询可深查")
             else:
                 c3 = QTableWidgetItem("暂无")
                 c3.setTextAlignment(Qt.AlignCenter)
-                c3.setForeground(QBrush(col_muted))
+                c3.setForeground(QBrush(QColor("#6B7280")))
 
             # 第 4 列：K/D/A + 参团率 KP%
             c4 = QTableWidgetItem("")
@@ -1946,7 +2268,7 @@ class MainControlWindow(QMainWindow):
             kl.setSpacing(1)
             k_top = QLabel(f"{p.kills} / {p.deaths} / {p.assists}")
             k_top.setAlignment(Qt.AlignCenter)
-            k_top.setStyleSheet("background: transparent; border: none; font-size: 9.2pt; font-weight: bold; color: #F3F4F6;")
+            k_top.setStyleSheet("background: transparent; border: none; font-size: 9.3pt; font-weight: bold; color: #F3F4F6;")
             kp_pct = int(round(p.kill_participation * 100))
             kp_col = "#DFC184" if kp_pct >= 70 else "#9CA3AF"
             kp_sub = QLabel(f"参团 {kp_pct}% · {p.kda_ratio:.1f}")
@@ -1958,11 +2280,29 @@ class MainControlWindow(QMainWindow):
             dmg_txt = f"{p.damage:,}\n({p.damage_share:.0%})" if p.damage_share > 0 else f"{p.damage:,}"
             c5 = QTableWidgetItem(dmg_txt)
             c5.setTextAlignment(Qt.AlignCenter)
-            c5.setForeground(QBrush(col_muted))
+            c5.setForeground(QBrush(col_main if p.damage_share >= 0.28 else col_muted))
 
-            c6 = QTableWidgetItem(f"{p.hex_score:.0f}")
-            c6.setTextAlignment(Qt.AlignCenter)
-            c6.setForeground(QBrush(col_gold if p.hex_score >= 78 else (col_main if p.hex_score >= 65 else col_muted)))
+            # 第 6 列：醒目圆角评分徽章
+            c6 = QTableWidgetItem("")
+            score_cell = QWidget()
+            score_cell.setStyleSheet("background: transparent;")
+            sl = QHBoxLayout(score_cell)
+            sl.setContentsMargins(4, 0, 4, 0)
+            sl.setAlignment(Qt.AlignCenter)
+            if p.hex_score >= 78:
+                s_bg, s_fg = "rgba(223, 193, 132, 42)", "#F3D99B"
+            elif p.hex_score >= 65:
+                s_bg, s_fg = "rgba(108, 182, 255, 30)", "#93C5FD"
+            else:
+                s_bg, s_fg = "rgba(156, 163, 175, 22)", "#9CA3AF"
+            sc_pill = QLabel(f"{p.hex_score:.0f}")
+            sc_pill.setAlignment(Qt.AlignCenter)
+            sc_pill.setFixedWidth(34)
+            sc_pill.setStyleSheet(
+                f"background: {s_bg}; color: {s_fg}; border: none; border-radius: 4px; "
+                f"padding: 2px 0px; font-size: 9.2pt; font-weight: bold;"
+            )
+            sl.addWidget(sc_pill)
 
             # 第 7 列：海克斯符文真实图标 + 6 格装备真实图标
             c7 = QTableWidgetItem("")
@@ -2010,12 +2350,13 @@ class MainControlWindow(QMainWindow):
             cells = [c0, c1, c2, c3, c4, c5, c6, c7]
             for col_i, cell in enumerate(cells):
                 cell.setBackground(QBrush(row_bg))
-                if p.is_target and col_i in (0, 1, 3, 6):
+                if p.is_target and col_i in (0, 1):
                     cell.setFont(bold_font)
                 self.detail_table.setItem(r_i, col_i, cell)
 
             self.detail_table.setCellWidget(r_i, 2, hero_cell)
             self.detail_table.setCellWidget(r_i, 4, kda_cell)
+            self.detail_table.setCellWidget(r_i, 6, score_cell)
             self.detail_table.setCellWidget(r_i, 7, build_cell)
 
     def _on_table_player_double_clicked(self, row: int, _col: int) -> None:
