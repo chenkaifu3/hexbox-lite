@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -43,8 +44,9 @@ class GameAssetManager(QObject):
         self._manifest_loaded = False
         self._manifest_syncing = False
 
-        # 内存 QPixmap 缓存 & 下载中集合
-        self._pix_cache: Dict[Tuple[str, str, int, int], QPixmap] = {}
+        # 内存 QPixmap 有界 LRU 缓存 & 下载中集合（防止长期使用无限增长）
+        self._pix_cache: OrderedDict[Tuple[str, str, int, int], QPixmap] = OrderedDict()
+        self._pix_cache_cap: int = 400
         self._inflight: Set[Tuple[str, str]] = set()
         self._failed_once: Set[Tuple[str, str]] = set()
 
@@ -268,6 +270,7 @@ class GameAssetManager(QObject):
         with self._lock:
             cached = self._pix_cache.get(cache_k)
             if cached is not None:
+                self._pix_cache.move_to_end(cache_k)
                 return cached
 
         fpath = self._disk_path(category, k)
@@ -277,6 +280,9 @@ class GameAssetManager(QObject):
                 pix = self._scale_rounded(raw, size, radius)
                 with self._lock:
                     self._pix_cache[cache_k] = pix
+                    self._pix_cache.move_to_end(cache_k)
+                    while len(self._pix_cache) > self._pix_cache_cap:
+                        self._pix_cache.popitem(last=False)
                 return pix
 
         # 触发后台异步下载

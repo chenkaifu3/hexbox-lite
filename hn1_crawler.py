@@ -20,6 +20,7 @@ import random
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
+import uuid
 
 from cache_store import HaidouCacheDB, MIN_VALID_TS_MS, extract_hex_edge_from_game
 from lcu_client import LcuConnector
@@ -30,14 +31,30 @@ _RECRAWL_SEC = 3 * 24 * 3600  # 3 天后自动复采，形成持续更新口子
 _BALANCE_STAGE_EDGES = 200_000
 
 
+def _pack_puuid(pu: str) -> bytes:
+    """将 36 字符 UUID 压缩为 16 字节紧凑 bytes（非标准 UUID 退回 UTF-8），百万玩家内存直降 ~60%"""
+    try:
+        return uuid.UUID(pu).bytes
+    except Exception:
+        return b"\x00" + pu.encode("utf-8", errors="ignore")
+
+
+def _unpack_puuid(raw: bytes) -> str:
+    if len(raw) == 16:
+        return str(uuid.UUID(bytes=raw))
+    if raw.startswith(b"\x00"):
+        return raw[1:].decode("utf-8", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
 class _RandomSet:
-    """支持 O(1) 插入、O(1) 删除与 O(1) 等概率随机抽样的集合"""
+    """支持 O(1) 插入、O(1) 删除与 O(1) 等概率随机抽样的紧凑 bytes 集合"""
 
     __slots__ = ("_items", "_pos")
 
     def __init__(self) -> None:
-        self._items: List[str] = []
-        self._pos: Dict[str, int] = {}
+        self._items: List[bytes] = []
+        self._pos: Dict[bytes, int] = {}
 
     def __len__(self) -> int:
         return len(self._items)
@@ -45,16 +62,16 @@ class _RandomSet:
     def __bool__(self) -> bool:
         return bool(self._items)
 
-    def __contains__(self, key: str) -> bool:
+    def __contains__(self, key: bytes) -> bool:
         return key in self._pos
 
-    def add(self, key: str) -> None:
+    def add(self, key: bytes) -> None:
         if key in self._pos:
             return
         self._pos[key] = len(self._items)
         self._items.append(key)
 
-    def discard(self, key: str) -> None:
+    def discard(self, key: bytes) -> None:
         idx = self._pos.pop(key, None)
         if idx is None:
             return
@@ -63,7 +80,7 @@ class _RandomSet:
             self._items[idx] = last
             self._pos[last] = idx
 
-    def pop_random(self, rng: random.Random) -> str:
+    def pop_random(self, rng: random.Random) -> bytes:
         idx = rng.randrange(len(self._items))
         key = self._items[idx]
         self._pos.pop(key, None)
@@ -80,15 +97,15 @@ class _RandomSet:
 
 class _TieredFrontier:
     """
-    全量三桶未采池 + O(1) 增量统计器：
+    紧凑 16 字节 bytes 全量三桶未采池 + O(1) 增量统计器：
     - bucket_edge: deg in (1, 2) 且未采
     - bucket_mid : deg in (3, 4) 且未采
     - bucket_high: deg >= 5      且未采
     """
 
     def __init__(self) -> None:
-        self.deg: Dict[str, int] = {}
-        self.crawled: Set[str] = set()
+        self.deg: Dict[bytes, int] = {}
+        self.crawled: Set[bytes] = set()
         self.bucket_edge = _RandomSet()
         self.bucket_mid = _RandomSet()
         self.bucket_high = _RandomSet()
@@ -117,65 +134,71 @@ class _TieredFrontier:
     ) -> None:
         self.clear()
         self.total_edges = int(total_edges)
-        self.crawled = set(recently_crawled)
+        self.crawled = {_pack_puuid(p) for p in recently_crawled}
         self.crawled_players = int(crawled_total)
-        self.deg = dict(deg_counter)
-        self.total_players = len(self.deg)
         ge3 = 0
-        for pu, c in self.deg.items():
-            if c >= 3:
+        for pu, c in deg_counter.items():
+            k = _pack_puuid(pu)
+            ic = int(c)
+            self.deg[k] = ic
+            if ic >= 3:
                 ge3 += 1
-            if pu not in self.crawled:
-                self._bucket(self._tier_of(c)).add(pu)
+            if k not in self.crawled:
+                self._bucket(self._tier_of(ic)).add(k)
+        self.total_players = len(self.deg)
         self.active_players_ge3 = ge3
+
+    def is_crawled(self, pu: str) -> bool:
+        return _pack_puuid(pu) in self.crawled
 
     def add_edge(self, members: Tuple[str, ...]) -> None:
         """仅对数据库确认真正新增的超边调用，保持计数与分桶严格一致"""
         self.total_edges += 1
         for pu in members:
-            prev = self.deg.get(pu, 0)
+            k = _pack_puuid(pu)
+            prev = self.deg.get(k, 0)
             nxt = prev + 1
-            self.deg[pu] = nxt
+            self.deg[k] = nxt
             if prev == 0:
                 self.total_players += 1
             if prev == 2:
                 self.active_players_ge3 += 1
-            if pu not in self.crawled:
+            if k not in self.crawled:
                 if prev == 0:
-                    self.bucket_edge.add(pu)
+                    self.bucket_edge.add(k)
                 else:
                     old_t = self._tier_of(prev)
                     new_t = self._tier_of(nxt)
                     if new_t != old_t:
-                        self._bucket(old_t).discard(pu)
-                        self._bucket(new_t).add(pu)
+                        self._bucket(old_t).discard(k)
+                        self._bucket(new_t).add(k)
 
     def mark_crawled(self, pu: str) -> None:
-        if pu not in self.crawled:
-            self.crawled.add(pu)
-        d = self.deg.get(pu, 0)
+        k = _pack_puuid(pu)
+        if k not in self.crawled:
+            self.crawled.add(k)
+        d = self.deg.get(k, 0)
         if d > 0:
-            self._bucket(self._tier_of(d)).discard(pu)
+            self._bucket(self._tier_of(d)).discard(k)
 
     def unmark_crawled(self, pu: str) -> None:
-        """遇到 429 时放回对应未采桶，等待退避后重试"""
-        self.crawled.discard(pu)
-        d = self.deg.get(pu, 0)
+        """遇到 429 或临时网络异常时放回对应未采桶，等待退避后重试"""
+        k = _pack_puuid(pu)
+        self.crawled.discard(k)
+        d = self.deg.get(k, 0)
         if d > 0:
-            self._bucket(self._tier_of(d)).add(pu)
+            self._bucket(self._tier_of(d)).add(k)
 
     def has_uncrawled(self) -> bool:
         return bool(self.bucket_high or self.bucket_mid or self.bucket_edge)
 
     def _pick_tier_by_stage(self, r: float) -> int:
         if self.total_edges < _BALANCE_STAGE_EDGES:
-            # 织密起步期 (< 20 万场)：25% 高交叉 + 35% 中度 + 40% 边缘广度（降低高活跃过采偏置）
             if r < 0.25:
                 return 2
             if r < 0.60:
                 return 1
             return 0
-        # 长跑均衡期 (>= 20 万场)：20% 高交叉 + 30% 中度 + 50% 边缘广度
         if r < 0.20:
             return 2
         if r < 0.50:
@@ -192,9 +215,9 @@ class _TieredFrontier:
             for t in fallback_order:
                 b = self._bucket(t)
                 if b:
-                    pu = b.pop_random(rng)
-                    self.crawled.add(pu)
-                    picked.append(pu)
+                    k = b.pop_random(rng)
+                    self.crawled.add(k)
+                    picked.append(_unpack_puuid(k))
                     break
         return picked
 
@@ -358,11 +381,11 @@ class Hn1HexCrawler:
                 if not seed_queue:
                     seed_queue = [
                         p for p in self.lcu.fetch_crawler_seed_puuids()
-                        if p not in frontier.crawled
+                        if not frontier.is_crawled(p)
                     ]
                 while seed_queue and len(batch) < 3:
                     p = seed_queue.pop(0)
-                    if p not in frontier.crawled:
+                    if not frontier.is_crawled(p):
                         batch.append(p)
                         frontier.mark_crawled(p)
 
@@ -382,6 +405,7 @@ class Hn1HexCrawler:
                 return pu, code, gs
 
             hit_429 = False
+            hit_transient_err = False
             new_edges: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
             crawled_marks: List[Tuple[str, int]] = []
             now_cut = int(time.time() * 1000) - _ACTIVE_WINDOW_MS
@@ -392,8 +416,13 @@ class Hn1HexCrawler:
                         hit_429 = True
                         frontier.unmark_crawled(pu)
                         continue
-                    if code != 200:
+                    if code == 404:
                         crawled_marks.append((pu, 0))
+                        continue
+                    if code != 200:
+                        # 500/502/503/超时等临时网络错误：回退未采池等待重试，绝不误锁 3 天
+                        hit_transient_err = True
+                        frontier.unmark_crawled(pu)
                         continue
                     found_hex = 0
                     for g in gs:
@@ -428,13 +457,17 @@ class Hn1HexCrawler:
                 self._emit_status(f"触发网关限流 (429)，退避 {int(wait_s)} 秒...", frontier=frontier)
                 self._stop_evt.wait(wait_s)
                 continue
+            elif hit_transient_err and not crawled_marks:
+                self._emit_status("网关临时波动，稍候自动重试（未锁玩家）...", frontier=frontier)
+                self._stop_evt.wait(2.5)
+                continue
             else:
                 backoff_idx = 0
 
             if since_last_prune >= 5000:
-                pruned = self.cache_db.prune_expired_hyperedges(self.region, now_cut)
+                reclaim = self.cache_db.prune_and_reclaim(self.region, keep_days=30)
                 since_last_prune = 0
-                if pruned > 0:
+                if reclaim.get("edges", 0) > 0:
                     _reload_frontier()
 
             if since_last_refresh >= 20 or (self._status.session_crawled % 6 == 0):

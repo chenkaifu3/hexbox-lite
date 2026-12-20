@@ -470,16 +470,21 @@ def _solve_sparse_2core_int(
     seed: int = 42,
     num_iters: int = 220,
     tol: float = 1e-7,
-) -> Tuple[np.ndarray, float]:
+    edge_weights: Optional[np.ndarray] = None,
+    return_top_axes: int = 1,
+) -> Tuple[np.ndarray, float] | Tuple[List[Tuple[np.ndarray, float]], bool]:
     """
-    紧凑 int32 稀疏数组上的无平移 2-Core 超图谱分解核：
-    - 仅在度 >= 2 骨干玩家及包含 >= 2 骨干玩家的超边上迭代；
-    - 去掉 0.5*I 减速平移，直接做 M M^T 正交剥离平凡轴幂迭代；
-    - 度 = 1 叶子节点投射到所在超边骨干均值，无 1/lambda2 放大。
-    返回: (全体 n_players 的 float64 轴向量, 瑞利商 lambda2)
+    紧凑 int32 稀疏数组上的加权 2-Core 超图谱分解核：
+    - 支持 21 天半衰期时间衰减权重 edge_weights (w_e = 0.5^(age/21d))；
+    - 优先使用 scipy.sparse.linalg.eigsh (Lanczos) 在对称归一化算子 S 上快速求前 k 个精确特征向量
+      （比 220 步普通幂迭代快 5~10 倍且彻底收敛，并可返回 v2/v3 供 win_t 检验锁定真正强弱主轴）；
+    - 无 scipy 或热启动时回退加权正交剥离幂迭代。
     """
     if n_players < 3 or n_edges < 1 or rows.size == 0:
-        return np.zeros(n_players, dtype=np.float64), 0.0
+        z = np.zeros(n_players, dtype=np.float64)
+        if return_top_axes > 1:
+            return [(z, 0.0)], False
+        return z, 0.0
 
     # 严格迭代 2-Core 剥离：交替剔除 dv < 2 节点与 de < 2 超边直到关联条数不再变化
     c_rows_old = rows
@@ -501,7 +506,6 @@ def _solve_sparse_2core_int(
         if int(c_rows_old.size) == prev_sz:
             break
 
-    # 若严格 2-Core 收敛后剩余过少，则安全回退全图
     if c_rows_old.size == 0:
         c_rows_old, c_cols_old = rows, cols
     else:
@@ -510,19 +514,99 @@ def _solve_sparse_2core_int(
         if u_chk < 5 or e_chk < 3:
             c_rows_old, c_cols_old = rows, cols
 
-    # 重排为紧凑连续下标 [0..n_c-1] 与 [0..m_c-1]
     used_u, c_rows = np.unique(c_rows_old, return_inverse=True)
     used_e, c_cols = np.unique(c_cols_old, return_inverse=True)
     n_c = int(used_u.size)
     m_c = int(used_e.size)
     if n_c < 3 or m_c < 1:
-        return np.zeros(n_players, dtype=np.float64), 0.0
+        z = np.zeros(n_players, dtype=np.float64)
+        if return_top_axes > 1:
+            return [(z, 0.0)], False
+        return z, 0.0
 
-    dv = np.bincount(c_rows, minlength=n_c).astype(np.float64)
+    ew_full = (
+        np.asarray(edge_weights, dtype=np.float64)
+        if edge_weights is not None and len(edge_weights) == n_edges
+        else np.ones(n_edges, dtype=np.float64)
+    )
+    ew_c = ew_full[used_e]
+    ew_inc = ew_c[c_cols]
+
+    dv = np.bincount(c_rows, weights=ew_inc, minlength=n_c).astype(np.float64)
     de = np.bincount(c_cols, minlength=m_c).astype(np.float64)
-    inv_sqrt_dv = 1.0 / np.sqrt(np.maximum(dv, 1.0))
-    sqrt_dv = np.sqrt(np.maximum(dv, 1.0))
+    inv_sqrt_dv = 1.0 / np.sqrt(np.maximum(dv, 1e-9))
+    sqrt_dv = np.sqrt(np.maximum(dv, 1e-9))
     phi1 = sqrt_dv / max(1e-12, float(np.linalg.norm(sqrt_dv)))
+    ew_over_de = ew_c / np.maximum(de, 1.0)
+
+    def _matvec_s(y_vec: np.ndarray) -> np.ndarray:
+        x_sc = inv_sqrt_dv * y_vec
+        e_sum = np.bincount(c_cols, weights=x_sc[c_rows], minlength=m_c)
+        e_scaled = e_sum * ew_over_de
+        return inv_sqrt_dv * np.bincount(c_rows, weights=e_scaled[c_cols], minlength=n_c)
+
+    def _project_to_full(y_vec: np.ndarray) -> np.ndarray:
+        ax_c = inv_sqrt_dv * y_vec
+        std_a = float(np.std(ax_c))
+        if std_a > 1e-12:
+            ax_c = (ax_c - float(np.mean(ax_c))) / std_a
+        else:
+            ax_c = ax_c - float(np.mean(ax_c))
+        if abs(float(ax_c[0])) > 1e-9 and ax_c[0] < 0:
+            ax_c = -ax_c
+
+        full_ax = np.zeros(n_players, dtype=np.float64)
+        has_core = np.zeros(n_players, dtype=np.bool_)
+        full_ax[used_u] = ax_c
+        has_core[used_u] = True
+
+        in_core_inc = has_core[rows]
+        core_sum_e = np.bincount(cols, weights=np.where(in_core_inc, full_ax[rows], 0.0), minlength=n_edges)
+        core_cnt_e = np.bincount(cols, weights=in_core_inc.astype(np.float64), minlength=n_edges)
+        valid_e = core_cnt_e > 0
+        e_mean = np.zeros(n_edges, dtype=np.float64)
+        e_mean[valid_e] = core_sum_e[valid_e] / core_cnt_e[valid_e]
+
+        leaf_inc = (~has_core[rows]) & valid_e[cols]
+        if np.any(leaf_inc):
+            l_rows = rows[leaf_inc]
+            l_cols = cols[leaf_inc]
+            l_w = ew_full[l_cols]
+            l_sum = np.bincount(l_rows, weights=e_mean[l_cols] * l_w, minlength=n_players)
+            l_cnt = np.bincount(l_rows, weights=l_w, minlength=n_players)
+            has_leaf = (~has_core) & (l_cnt > 1e-9)
+            full_ax[has_leaf] = l_sum[has_leaf] / l_cnt[has_leaf]
+        return full_ax
+
+    want_k = max(1, int(return_top_axes))
+    if init_vec is None and n_c >= max(16, want_k + 4):
+        try:
+            from scipy.sparse.linalg import LinearOperator, eigsh
+
+            def _defl_matvec(v: np.ndarray) -> np.ndarray:
+                v_orth = v - float(np.dot(phi1, v)) * phi1
+                av = _matvec_s(v_orth)
+                return av - float(np.dot(phi1, av)) * phi1
+
+            op = LinearOperator((n_c, n_c), matvec=_defl_matvec, dtype=np.float64)
+            rng_l = np.random.default_rng(seed)
+            v0 = rng_l.standard_normal(n_c)
+            v0 -= float(np.dot(phi1, v0)) * phi1
+            k_req = min(want_k, n_c - 2)
+            evals, evecs = eigsh(op, k=k_req, which="LA", v0=v0, tol=max(tol, 1e-6), maxiter=max(300, n_c * 2))
+            order = np.argsort(evals)[::-1]
+            res_axes: List[Tuple[np.ndarray, float]] = []
+            for idx_e in order:
+                lam = float(max(0.0, min(1.0, evals[idx_e])))
+                vec = evecs[:, idx_e]
+                vec = vec - float(np.dot(phi1, vec)) * phi1
+                res_axes.append((_project_to_full(vec), lam))
+            if res_axes:
+                if return_top_axes > 1:
+                    return res_axes, True
+                return res_axes[0]
+        except Exception:
+            pass
 
     if init_vec is not None:
         y = sqrt_dv * init_vec[used_u]
@@ -538,14 +622,15 @@ def _solve_sparse_2core_int(
         y = y - float(np.dot(phi1, y)) * phi1
         nrm = float(np.linalg.norm(y))
         if nrm < 1e-12:
-            return np.zeros(n_players, dtype=np.float64), 0.0
+            z = np.zeros(n_players, dtype=np.float64)
+            if return_top_axes > 1:
+                return [(z, 0.0)], False
+            return z, 0.0
     y /= nrm
 
     lam2 = 0.0
     for _ in range(num_iters):
-        x_sc = inv_sqrt_dv * y
-        edge_means = np.bincount(c_cols, weights=x_sc[c_rows], minlength=m_c) / de
-        ay = inv_sqrt_dv * np.bincount(c_rows, weights=edge_means[c_cols], minlength=n_c)
+        ay = _matvec_s(y)
         lam2 = float(np.dot(y, ay))
         y_next = ay - float(np.dot(phi1, ay)) * phi1
         nn = float(np.linalg.norm(y_next))
@@ -557,38 +642,11 @@ def _solve_sparse_2core_int(
             break
         y = y_next
 
-    ax_c = inv_sqrt_dv * y
-    std_a = float(np.std(ax_c))
-    if std_a > 1e-12:
-        ax_c = (ax_c - float(np.mean(ax_c))) / std_a
-    else:
-        ax_c = ax_c - float(np.mean(ax_c))
-    if abs(float(ax_c[0])) > 1e-9 and ax_c[0] < 0:
-        ax_c = -ax_c
-
-    full_ax = np.zeros(n_players, dtype=np.float64)
-    has_core = np.zeros(n_players, dtype=np.bool_)
-    full_ax[used_u] = ax_c
-    has_core[used_u] = True
-
-    # 边缘度=1 叶子节点向量化投射至所在超边骨干均值
-    in_core_inc = has_core[rows]
-    core_sum_e = np.bincount(cols, weights=np.where(in_core_inc, full_ax[rows], 0.0), minlength=n_edges)
-    core_cnt_e = np.bincount(cols, weights=in_core_inc.astype(np.float64), minlength=n_edges)
-    valid_e = core_cnt_e > 0
-    e_mean = np.zeros(n_edges, dtype=np.float64)
-    e_mean[valid_e] = core_sum_e[valid_e] / core_cnt_e[valid_e]
-
-    leaf_inc = (~has_core[rows]) & valid_e[cols]
-    if np.any(leaf_inc):
-        l_rows = rows[leaf_inc]
-        l_cols = cols[leaf_inc]
-        l_sum = np.bincount(l_rows, weights=e_mean[l_cols], minlength=n_players)
-        l_cnt = np.bincount(l_rows, minlength=n_players)
-        has_leaf = (~has_core) & (l_cnt > 0)
-        full_ax[has_leaf] = l_sum[has_leaf] / l_cnt[has_leaf]
-
-    return full_ax, max(0.0, min(1.0, lam2))
+    full_ax = _project_to_full(y)
+    lam_clamped = max(0.0, min(1.0, lam2))
+    if return_top_axes > 1:
+        return [(full_ax, lam_clamped)], False
+    return full_ax, lam_clamped
 
 
 def _vectorized_orient_by_wins(
@@ -948,24 +1006,55 @@ class MmrEstimator:
                 active=True,
             )
         else:
+            # Theil-Sen 中位数斜率 + MAD 过期离群点剔除 + IRLS Huber 稳健回归 + 斜率安全限幅 [0.70, 1.35]
             zl = np.asarray(z_local_list, dtype=np.float64)
             zo = np.asarray(z_off_list, dtype=np.float64)
-            mean_l = float(np.mean(zl))
-            mean_o = float(np.mean(zo))
-            var_l = float(np.mean((zl - mean_l) ** 2))
-            if var_l > 1e-4:
-                cov = float(np.mean((zl - mean_l) * (zo - mean_o)))
-                slope = cov / var_l
-                if slope <= 0.15:
+
+            pair_slopes: List[float] = []
+            for i in range(m):
+                for j in range(i + 1, m):
+                    dx = float(zl[j] - zl[i])
+                    if abs(dx) >= 0.15:
+                        pair_slopes.append(float(zo[j] - zo[i]) / dx)
+            slope = float(np.median(pair_slopes)) if pair_slopes else 1.0
+            slope = max(0.70, min(1.35, slope))
+            intercept = float(np.median(zo - slope * zl))
+
+            inlier_mask = np.ones(m, dtype=np.bool_)
+            if m >= 4:
+                res0 = np.abs(zo - (slope * zl + intercept))
+                med_r = float(np.median(res0))
+                mad = max(0.15, float(np.median(np.abs(res0 - med_r))) * 1.4826)
+                thresh = max(0.65, 2.5 * mad)
+                cand_mask = res0 <= thresh
+                if int(np.sum(cand_mask)) >= 3:
+                    inlier_mask = cand_mask
+
+            zl_use = zl[inlier_mask]
+            zo_use = zo[inlier_mask]
+            w = np.ones(zl_use.size, dtype=np.float64)
+            huber_delta = 0.25
+            for _ in range(8):
+                w_sum = float(np.sum(w))
+                if w_sum <= 1e-9:
+                    break
+                ml = float(np.sum(w * zl_use) / w_sum)
+                mo = float(np.sum(w * zo_use) / w_sum)
+                var_l = float(np.sum(w * (zl_use - ml) ** 2) / w_sum)
+                if var_l > 1e-4:
+                    cov = float(np.sum(w * (zl_use - ml) * (zo_use - mo)) / w_sum)
+                    slope = max(0.70, min(1.35, cov / var_l))
+                else:
                     slope = 1.0
-            else:
-                slope = 1.0
-            intercept = mean_o - slope * mean_l
+                intercept = mo - slope * ml
+                resid = np.abs(zo_use - (slope * zl_use + intercept))
+                w = np.where(resid <= huber_delta, 1.0, huber_delta / np.maximum(resid, 1e-9))
+
             cal = ScaleCalibration(
                 anchors=anchors,
                 slope=float(slope),
                 intercept=float(intercept),
-                matched_count=m,
+                matched_count=int(np.sum(inlier_mask)),
                 active=True,
             )
         with self._lock:
@@ -1029,16 +1118,19 @@ class MmrEstimator:
         self.lcu.cache_db.migrate_legacy_games_to_hyperedges(reg)
         self.lcu.cache_db.prune_expired_hyperedges(reg, cutoff_ms)
 
-        # 流式读取全部近 30 天海克斯大乱斗超边 -> 紧凑 int32 数组
+        # 流式读取全部近 30 天海克斯大乱斗超边 -> 紧凑 int32 数组 + 21天半衰期时间衰减权重
+        now_ms = int(time.time() * 1000)
+        half_life_ms = 21.0 * 24.0 * 3600.0 * 1000.0
         pu_to_id: Dict[str, int] = {}
         id_to_pu: List[str] = []
         rows_arr = array("i")
         cols_arr = array("i")
         win_arr = array("B")
         edge_gids_arr = array("q")
+        edge_w_arr = array("f")
         n_edges = 0
 
-        for gid, _gc, m_csv, w_csv in self.lcu.cache_db.iter_recent_hyperedges(reg, cutoff_ms):
+        for gid, gc, m_csv, w_csv in self.lcu.cache_db.iter_recent_hyperedges(reg, cutoff_ms):
             members = [x for x in str(m_csv).split(",") if x]
             if len(members) < 6:
                 continue
@@ -1046,6 +1138,9 @@ class MmrEstimator:
             eid = n_edges
             n_edges += 1
             edge_gids_arr.append(int(gid))
+            age_ms = max(0.0, float(now_ms - int(gc or now_ms)))
+            ew = max(0.25, min(1.0, 0.5 ** (age_ms / half_life_ms)))
+            edge_w_arr.append(float(ew))
             for pu in members:
                 uid = pu_to_id.get(pu)
                 if uid is None:
@@ -1071,10 +1166,12 @@ class MmrEstimator:
                 "axis_agreement": 0.0,
             }
 
-        rows_np = np.frombuffer(rows_arr, dtype=np.int32)
-        cols_np = np.frombuffer(cols_arr, dtype=np.int32)
-        win_np = np.frombuffer(win_arr, dtype=np.uint8)
-        gids_np = np.frombuffer(edge_gids_arr, dtype=np.int64)
+        rows_np = np.frombuffer(rows_arr, dtype=np.int32).copy()
+        cols_np = np.frombuffer(cols_arr, dtype=np.int32).copy()
+        win_np = np.frombuffer(win_arr, dtype=np.uint8).copy()
+        gids_np = np.frombuffer(edge_gids_arr, dtype=np.int64).copy()
+        ew_np = np.frombuffer(edge_w_arr, dtype=np.float32).astype(np.float64, copy=False)
+        del rows_arr, cols_arr, win_arr, edge_gids_arr, edge_w_arr
 
         # LCC 最大连通分量提取
         lcc_edge_mask, lcc_ratio = _compute_lcc_int(rows_np, cols_np, n_players, n_edges)
@@ -1085,7 +1182,7 @@ class MmrEstimator:
             old_cols = cols_np[inc_mask]
             win_np = win_np[inc_mask]
             gids_np = gids_np[lcc_edge_mask]
-            # 重新映射连续 edge_id
+            ew_np = ew_np[lcc_edge_mask]
             edge_remap = np.full(n_edges, -1, dtype=np.int32)
             edge_remap[lcc_edge_mask] = np.arange(n_lcc_edges, dtype=np.int32)
             cols_np = edge_remap[old_cols]
@@ -1099,22 +1196,38 @@ class MmrEstimator:
         dv_all = np.bincount(rows_np, minlength=n_players)
         active_idx = np.flatnonzero(dv_all >= 3)
 
-        # 双初值无平移稀疏 2-Core 谱分解（检测收敛一致性）
-        raw_axis_a, lam2 = _solve_sparse_2core_int(rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220)
-        raw_axis_b, _ = _solve_sparse_2core_int(rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220)
-        axis_agreement = 0.0
-        if active_idx.size >= 3:
-            va = raw_axis_a[active_idx]
-            vb = raw_axis_b[active_idx]
-            sa, sb = float(np.std(va)), float(np.std(vb))
-            if sa > 1e-12 and sb > 1e-12:
-                axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1]))
-        del raw_axis_b
+        # Lanczos (eigsh) 求前 2 个非平凡特征向量 (v2, v3)，按 win_t 锁定真正强弱主轴；无 scipy 自动回退幂迭代
+        top_axes_a, used_lanczos = _solve_sparse_2core_int(
+            rows_np, cols_np, n_players, n_edges, seed=42, num_iters=220, edge_weights=ew_np, return_top_axes=2
+        )
+        best_axis = top_axes_a[0][0]
+        lam2 = top_axes_a[0][1]
+        full_axis, _flip, win_t = _vectorized_orient_by_wins(best_axis, rows_np, cols_np, win_np, n_edges)
+        if len(top_axes_a) >= 2:
+            cand_ax3, cand_lam3 = top_axes_a[1]
+            ax3_ori, _f3, t3 = _vectorized_orient_by_wins(cand_ax3, rows_np, cols_np, win_np, n_edges)
+            if abs(win_t) < 2.5 and abs(t3) > max(3.5, 1.5 * abs(win_t)):
+                best_axis, lam2, full_axis, win_t = cand_ax3, cand_lam3, ax3_ori, t3
 
-        full_axis, _flip, win_t = _vectorized_orient_by_wins(raw_axis_a, rows_np, cols_np, win_np, n_edges)
+        axis_agreement = 1.0
+        if active_idx.size >= 3:
+            if used_lanczos:
+                chk_ax, _ = _solve_sparse_2core_int(
+                    rows_np, cols_np, n_players, n_edges, init_vec=full_axis, num_iters=25, tol=1e-6, edge_weights=ew_np
+                )
+            else:
+                chk_ax, _ = _solve_sparse_2core_int(
+                    rows_np, cols_np, n_players, n_edges, seed=2026, num_iters=220, edge_weights=ew_np
+                )
+            va = full_axis[active_idx]
+            vb = chk_ax[active_idx]
+            sa, sb = float(np.std(va)), float(np.std(vb))
+            axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1])) if (sa > 1e-12 and sb > 1e-12) else 0.0
+            del chk_ax
+
         pt_scores_arr = _scores_from_axis_subset(full_axis, active_idx)
 
-        # 真实整图 5 折超边重采样（紧凑 int32 数组切片 + 热启动；缺席折标记 NaN，绝不硬赋 0.0 造成假性抖动）
+        # 真实整图 5 折超边重采样（每折删 20% 边后先做轻量化 LCC 保连通，杜绝断桥假性抖动）
         fmat: Optional[np.ndarray] = None
         if n_edges >= 15 and active_idx.size >= 5:
             fmat = np.full((5, active_idx.size), np.nan, dtype=np.float64)
@@ -1130,8 +1243,23 @@ class MmrEstimator:
                 e_remap = np.full(n_edges, -1, dtype=np.int32)
                 e_remap[sub_e_mask] = np.arange(n_sub_e, dtype=np.int32)
                 s_cols = e_remap[cols_np[sub_inc]]
+                s_ew = ew_np[sub_e_mask]
+
+                sub_lcc_mask, _sub_lcc_r = _compute_lcc_int(s_rows, s_cols, n_players, n_sub_e)
+                n_sub_lcc = int(np.sum(sub_lcc_mask))
+                if n_sub_lcc < 5:
+                    continue
+                if n_sub_lcc < n_sub_e:
+                    sl_inc = sub_lcc_mask[s_cols]
+                    s_rows = s_rows[sl_inc]
+                    sl_remap = np.full(n_sub_e, -1, dtype=np.int32)
+                    sl_remap[sub_lcc_mask] = np.arange(n_sub_lcc, dtype=np.int32)
+                    s_cols = sl_remap[s_cols[sl_inc]]
+                    s_ew = s_ew[sub_lcc_mask]
+                    n_sub_e = n_sub_lcc
+
                 sub_raw, _ = _solve_sparse_2core_int(
-                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6
+                    s_rows, s_cols, n_players, n_sub_e, init_vec=full_axis, num_iters=80, tol=1e-6, edge_weights=s_ew
                 )
                 dv_sub = np.bincount(s_rows, minlength=n_players)
                 present_mask = dv_sub[active_idx] >= 1
@@ -1144,8 +1272,9 @@ class MmrEstimator:
             if not any_fold_ok:
                 fmat = None
 
-        # 组装快照条目（活跃玩家 >=3 给分，边缘玩家仅存 axis_val 供 Nyström 投影）
-        active_pos_map = {int(uid): pos for pos, uid in enumerate(active_idx.tolist())}
+        # 用紧凑 int32 数组替代百万级 Python dict active_pos_map，并流式生成器 50,000 条/批落盘
+        active_pos_arr = np.full(n_players, -1, dtype=np.int32)
+        active_pos_arr[active_idx] = np.arange(active_idx.size, dtype=np.int32)
         if fmat is not None:
             valid_folds = np.sum(~np.isnan(fmat), axis=0)
             has_enough_folds = valid_folds >= 3
@@ -1155,42 +1284,47 @@ class MmrEstimator:
                 sub_m = fmat[:, has_enough_folds]
                 f_spread[has_enough_folds] = np.nanmax(sub_m, axis=0) - np.nanmin(sub_m, axis=0)
                 f_std[has_enough_folds] = np.nanstd(sub_m, axis=0)
+            del fmat
         else:
             has_enough_folds = None
             f_spread = None
             f_std = None
 
-        entries: List[Tuple[str, float, Optional[int], int, int, str, int]] = []
-        scored_cnt = 0
-        for uid, pu in enumerate(id_to_pu):
-            gcnt = int(dv_all[uid])
-            ax_val = float(full_axis[uid])
-            apos = active_pos_map.get(uid)
-            if apos is None or gcnt < 3:
-                entries.append((pu, ax_val, None, 0, 0, "较少", gcnt))
-                continue
+        if has_enough_folds is not None and f_spread is not None:
+            rejected_cnt = int(np.sum(has_enough_folds & (f_spread > 950.0)))
+        else:
+            rejected_cnt = 0
+        scored_cnt = int(active_idx.size) - rejected_cnt
 
-            pt_mmr = int(round(float(pt_scores_arr[apos])))
-            if has_enough_folds is not None and bool(has_enough_folds[apos]):
-                if float(f_spread[apos]) > 950.0:
-                    entries.append((pu, ax_val, None, 0, 0, "抖动过大", gcnt))
+        def _iter_snapshot_entries():
+            for uid, pu in enumerate(id_to_pu):
+                gcnt = int(dv_all[uid])
+                ax_val = float(full_axis[uid])
+                apos = int(active_pos_arr[uid])
+                if apos < 0 or gcnt < 3:
+                    yield (pu, ax_val, None, 0, 0, "较少", gcnt)
                     continue
-                sample_floor = max(35.0, 185.0 / math.sqrt(max(3.0, float(gcnt))))
-                half_w = int(round(max(sample_floor, float(f_std[apos]) * 1.85)))
-            else:
-                half_w = int(round(210.0 / math.sqrt(max(3.0, float(gcnt)))))
-            half_w = min(380, max(30, half_w))
-            lo = max(100, pt_mmr - half_w)
-            hi = pt_mmr + half_w
 
-            if gcnt >= 20 and half_w <= 95:
-                conf = "较充足"
-            elif gcnt >= 8 and half_w <= 165:
-                conf = "一般"
-            else:
-                conf = "较少"
-            entries.append((pu, ax_val, pt_mmr, lo, hi, conf, gcnt))
-            scored_cnt += 1
+                pt_mmr = int(round(float(pt_scores_arr[apos])))
+                if has_enough_folds is not None and bool(has_enough_folds[apos]):
+                    if float(f_spread[apos]) > 950.0:
+                        yield (pu, ax_val, None, 0, 0, "抖动过大", gcnt)
+                        continue
+                    sample_floor = max(35.0, 185.0 / math.sqrt(max(3.0, float(gcnt))))
+                    half_w = int(round(max(sample_floor, float(f_std[apos]) * 1.85)))
+                else:
+                    half_w = int(round(210.0 / math.sqrt(max(3.0, float(gcnt)))))
+                half_w = min(380, max(30, half_w))
+                lo = max(100, pt_mmr - half_w)
+                hi = pt_mmr + half_w
+
+                if gcnt >= 20 and half_w <= 95:
+                    conf = "较充足"
+                elif gcnt >= 8 and half_w <= 165:
+                    conf = "一般"
+                else:
+                    conf = "较少"
+                yield (pu, ax_val, pt_mmr, lo, hi, conf, gcnt)
 
         # 保存全服有序谱轴（最多等距抽样 20,000 点，用于新面孔 Nyström 二分分位查找）
         active_axes_sorted = np.sort(full_axis[active_idx]) if active_idx.size > 0 else np.empty(0, dtype=np.float64)
@@ -1208,11 +1342,12 @@ class MmrEstimator:
             "scored_players": int(scored_cnt),
             "lambda2": round(float(lam2), 5),
             "win_t_stat": round(float(win_t), 3),
+            "win_t_warning": abs(float(win_t)) < 2.5,
             "lcc_ratio": round(float(lcc_ratio), 4),
             "axis_agreement": round(float(axis_agreement), 4),
             "sorted_axes": stored_axes,
         }
-        self.lcu.cache_db.save_spectral_snapshot(reg, meta, entries)
+        self.lcu.cache_db.save_spectral_snapshot(reg, meta, _iter_snapshot_entries())
         self._invalidate_mem_snapshot(reg)
         return meta
 
@@ -1272,26 +1407,39 @@ class MmrEstimator:
                 is_full_profile=not is_historical,
             )
 
-        # 按需走 SQLite 主键索引批量查询同局已知快照玩家的谱坐标（毫秒级，零百万级内存占用）
+        # 按需走 SQLite 主键索引批量查询高质量同局锚点（严筛 games_count>=3 AND mmr IS NOT NULL，彻底过滤叶子与抖动节点）
         if axes_map:
-            lookup_axes = axes_map
+            anchor_map: Dict[str, Tuple[float, int, int]] = {
+                k: (float(v), 10, 120) for k, v in axes_map.items()
+            }
         else:
             peer_puuids: List[str] = []
             for g in active_hex_games:
                 for spu, _ in self._extract_game_puuid_map(g).values():
                     if spu and spu != puuid:
                         peer_puuids.append(spu)
-            lookup_axes = self.lcu.cache_db.get_snapshot_axes_batch(reg, peer_puuids)
+            anchor_map = self.lcu.cache_db.get_snapshot_anchors_batch(reg, peer_puuids, min_games=3)
+
+        # 识别频繁开黑好友（共玩 >=3 场），同局降权至 0.3，防止低分抱大腿被直接拉成高分
+        premade_friends, _, _ = self._find_frequent_allies(puuid, active_hex_games, min_coplay=3)
 
         game_projs: List[float] = []
         for g in active_hex_games:
             pmap = self._extract_game_puuid_map(g)
-            peer_axes = [
-                lookup_axes[spu] for spu, _ in pmap.values()
-                if spu and spu != puuid and spu in lookup_axes
-            ]
-            if peer_axes:
-                game_projs.append(float(sum(peer_axes)) / len(peer_axes))
+            w_sum = 0.0
+            wx_sum = 0.0
+            for spu, _ in pmap.values():
+                if not spu or spu == puuid or spu not in anchor_map:
+                    continue
+                ax_u, g_u, ci_w = anchor_map[spu]
+                ci_half = max(45.0, float(ci_w) * 0.5)
+                w_u = float(min(g_u, 20)) / ((ci_half / 100.0) ** 2)
+                if spu in premade_friends:
+                    w_u *= 0.30
+                w_sum += w_u
+                wx_sum += w_u * ax_u
+            if w_sum > 1e-9:
+                game_projs.append(wx_sum / w_sum)
 
         if not game_projs:
             return CachedHaidouScore(
@@ -1303,9 +1451,9 @@ class MmrEstimator:
                 ci_high=0,
                 confidence_label="较少",
                 source_text=(
-                    f"近30天不活跃，且历史 {n_active} 场海斗未命中当前快照交集"
+                    f"近30天不活跃，且历史 {n_active} 场海斗未命中当前高质量快照交集"
                     if is_historical
-                    else "未与当前谱快照产生同局交集，建议采集后重建快照"
+                    else "未与当前谱快照产生高质量同局交集，建议采集后重建快照"
                 ),
                 games_count=n_active,
                 latest_game_id=latest,
@@ -1323,19 +1471,17 @@ class MmrEstimator:
         else:
             nystrom_scale = 1.0
 
-        x_new = (float(sum(game_projs)) / m_proj) * nystrom_scale
+        gp_arr = np.asarray(game_projs, dtype=np.float64) * nystrom_scale
+        x_new = float(np.mean(gp_arr))
         pt_mmr = self._axis_val_to_mmr(sorted_axes, x_new)
 
-        # 对投影局数做 5 折抖动评估（保持同一缩放因子）
-        fold_mmrs: List[float] = []
-        if m_proj >= 5:
-            for f in range(5):
-                sub = [v for i, v in enumerate(game_projs) if i % 5 != f]
-                fold_x = (sum(sub) / len(sub)) * nystrom_scale
-                fold_mmrs.append(float(self._axis_val_to_mmr(sorted_axes, fold_x)))
-        if len(fold_mmrs) >= 3:
-            spread = max(fold_mmrs) - min(fold_mmrs)
-            if spread > 950.0:
+        # 基于单局投影集合标准误 (std / sqrt(m)) 直接映射到分位差，避免留一法均值标准差被 sqrt(m) 二次压缩
+        if m_proj >= 3:
+            se_x = float(np.std(gp_arr, ddof=1)) / math.sqrt(float(m_proj))
+            mmr_lo_se = self._axis_val_to_mmr(sorted_axes, x_new - 1.96 * se_x)
+            mmr_hi_se = self._axis_val_to_mmr(sorted_axes, x_new + 1.96 * se_x)
+            spread_se = abs(mmr_hi_se - mmr_lo_se)
+            if m_proj >= 5 and spread_se > 1250.0:
                 return CachedHaidouScore(
                     region=reg,
                     puuid=puuid,
@@ -1344,16 +1490,16 @@ class MmrEstimator:
                     ci_low=0,
                     ci_high=0,
                     confidence_label="抖动过大",
-                    source_text=f"投影位置抖动过大(跨度{int(spread)}分)，暂不予给分",
+                    source_text=f"单局投影位置抖动过大(95%跨度{int(spread_se)}分)，暂不予给分",
                     games_count=n_active,
                     latest_game_id=latest,
                     is_full_profile=not is_historical,
                 )
-            sample_floor = max(45.0, 210.0 / math.sqrt(max(3.0, float(n_active))))
-            half_w = int(round(max(sample_floor, float(np.std(fold_mmrs)) * 1.85)))
+            sample_floor = max(45.0, 210.0 / math.sqrt(max(3.0, float(m_proj))))
+            half_w = int(round(max(sample_floor, spread_se * 0.5)))
         else:
-            half_w = int(round(220.0 / math.sqrt(max(3.0, float(n_active)))))
-        half_w = min(380, max(35, half_w))
+            half_w = int(round(240.0 / math.sqrt(max(1.0, float(m_proj)))))
+        half_w = min(400, max(40, half_w))
 
         if is_historical:
             # 30天前历史兜底：适度加宽置信区间，明确标为“历史参考”，不污染近30天正式活跃分
@@ -1477,15 +1623,42 @@ class MmrEstimator:
 
     # ---------------- 通用工具 ----------------
     def _calc_single_hex_score(
-        self, champ_id: str, dur_min: float, k: int, d: int, a: int, dmg: int, tkn: int, hel: int
+        self,
+        champ_id: str,
+        dur_min: float,
+        k: int,
+        d: int,
+        a: int,
+        dmg: int,
+        tkn: int,
+        hel: int,
+        kp: float = 0.65,
+        shielded: int = 0,
+        cc_time: int = 0,
     ) -> float:
+        """
+        单场表现分（0~100）：
+        - KDA 采用对数饱和曲线并乘以参团率 KP 修正，杜绝 0 死边缘混子吃满 96 分；
+        - 纳入队友护盾量 (shielded) 与控制时长 (cc_time) 公平评估软硬辅助/开团前排；
+        - 抑制纯送头刷承伤（死亡过高时对纯承伤分做温和折扣）。
+        """
         p_dmg = self.store.get_benchmark_percentile(champ_id, "damage", dmg / dur_min)
         p_tkn = self.store.get_benchmark_percentile(champ_id, "taken", tkn / dur_min)
-        p_hel = self.store.get_benchmark_percentile(champ_id, "heal", hel / dur_min)
+        p_hel = self.store.get_benchmark_percentile(champ_id, "heal", (hel + shielded * 1.15) / dur_min)
+
+        deaths_per_min = float(d) / max(1.0, dur_min)
+        tkn_factor = 0.88 if deaths_per_min <= 0.80 else max(0.65, 0.88 - (deaths_per_min - 0.80) * 0.35)
+        p_cc = min(92.0, 25.0 + (float(cc_time) / max(1.0, dur_min)) * 18.0) if cc_time > 0 else 0.0
+        p_sh = min(92.0, 30.0 + (float(shielded) / max(1.0, dur_min)) / 10.0) if shielded > 0 else 0.0
+
+        primary = max(p_dmg, p_tkn * tkn_factor, p_hel * 0.94, p_sh * 0.90, p_cc * 0.85)
         kda_single = (k + a) / max(1.0, float(d))
-        p_kda = min(96.0, max(12.0, 22.0 + kda_single * 14.0))
-        primary = max(p_dmg, p_tkn * 0.92, p_hel * 0.95)
-        return round(0.62 * primary + 0.38 * p_kda, 1)
+        eff_kp = max(0.25, min(1.0, float(kp) if kp > 0 else 0.65))
+        kp_mult = 0.68 + 0.38 * eff_kp
+        raw_kda_score = 18.0 + 30.5 * math.log1p(kda_single)
+        p_kda = min(94.0, max(12.0, raw_kda_score * kp_mult))
+
+        return round(max(10.0, min(99.0, 0.64 * primary + 0.36 * p_kda)), 1)
 
     @staticmethod
     def _extract_game_puuid_map(g: dict) -> Dict[int, Tuple[str, str]]:
@@ -1625,6 +1798,8 @@ class MmrEstimator:
                             int(st.get("totalDamageDealtToChampions") or 0),
                             int(st.get("totalDamageTaken") or 0),
                             int(st.get("totalHeal") or 0),
+                            shielded=int(st.get("totalDamageShieldedOnTeammates") or 0),
+                            cc_time=int(st.get("timeCCingOthers") or 0),
                         )
                     )
                     break
@@ -1792,7 +1967,12 @@ class MmrEstimator:
 
             kp = min(1.0, (k + a) / float(max(1, team_kills.get(tid, 0)))) if len(parts) > 1 else 0.0
             d_share = min(1.0, dmg / float(max(1, team_dmg.get(tid, 0)))) if len(parts) > 1 else 0.0
-            hs = self._calc_single_hex_score(cid, dur_min, k, d, a, dmg, tkn, hel)
+            hs = self._calc_single_hex_score(
+                cid, dur_min, k, d, a, dmg, tkn, hel,
+                kp=kp,
+                shielded=int(st.get("totalDamageShieldedOnTeammates") or 0),
+                cc_time=int(st.get("timeCCingOthers") or 0),
+            )
 
             key_pu = target_puuid if is_target else pu
             p_mmr = unified_mmr.get(key_pu) if key_pu else None

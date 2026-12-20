@@ -107,16 +107,18 @@ class AugmentRecoEngine:
         delta = 0.0
         reason = None
 
-        # 1. 优先查询本地 augment_matchup_v1 统计克制偏移 (1% 胜率差约折算 2.2 分)
+            # 1. 优先查询本地 augment_matchup_v1 统计克制偏移（小样本按 paired_games 向 0 收缩，防噪声过拟合）
         if my_hero:
             h_deltas = self.store.hero_matchup_deltas.get(my_hero.id, {}).get(aug_name, {})
+            m_games = int(self.store.hero_aug_matchup_games.get(my_hero.id, {}).get(aug_name, 0) or 0)
+            m_shrink = (m_games / (m_games + 400.0)) if m_games > 0 else 0.75
             if phys_share >= 0.60 and "physical" in h_deltas:
-                d = h_deltas["physical"] * 220.0
+                d = h_deltas["physical"] * 220.0 * m_shrink
                 delta += d
                 if abs(d) >= 1.5:
                     reason = f"敌方物理偏高({phys_share:.0%})，克制修正 {'+' if d>0 else ''}{d:.1f}"
             elif magic_share >= 0.60 and "magic" in h_deltas:
-                d = h_deltas["magic"] * 220.0
+                d = h_deltas["magic"] * 220.0 * m_shrink
                 delta += d
                 if abs(d) >= 1.5:
                     reason = f"敌方法伤偏高({magic_share:.0%})，克制修正 {'+' if d>0 else ''}{d:.1f}"
@@ -140,6 +142,21 @@ class AugmentRecoEngine:
             reason = f"敌方菜刀队(物理 {phys_share:.0%})，护甲减伤收益极高 (+6)"
 
         return max(-10.0, min(12.0, delta)), reason
+
+    @staticmethod
+    def _soft_saturate_score(raw_total: float) -> float:
+        """
+        对四维叠加后的总分做平滑软饱和（替代硬截断 99.5），
+        在 [25, 86] 区间近似线性，超过 86 分后渐近逼近 99.5，保证两张顶级神卡仍可拉开区分度。
+        """
+        import math
+        if raw_total > 86.0:
+            excess = raw_total - 86.0
+            return round(86.0 + 13.5 * math.tanh(excess / 22.0), 1)
+        if raw_total < 25.0:
+            deficit = 25.0 - raw_total
+            return round(25.0 - 20.0 * math.tanh(deficit / 25.0), 1)
+        return round(raw_total, 1)
 
     def evaluate_cards(
         self,
@@ -169,20 +186,19 @@ class AugmentRecoEngine:
             aug_id = aug_info.id if aug_info else ""
             rarity = aug_info.rarity if aug_info else "未知"
             base_tier = aug_info.tier if aug_info else 3
-            hero_base_wr = my_hero.win_rate if my_hero else 0.50
 
-            # 统计样本与 Wilson 95% 下界 HexScore 基准
+            # 统计样本与基准分：
+            # 1) aug_info.wins / games 为全英雄池全局统计，必须对照全局基准 0.50（绝不能减当前英雄胜率 hero_base_wr）；
+            # 2) 统一映射到中位 65.0 的选牌基座量纲，与 TIER_BASE_SCORES (50~79) 对齐；
+            # 3) 仅用海克斯自身全局样本量 a_games 判定推荐资格，不再用单英雄 matchup/单轮 n_eff 误杀热门神卡。
             a_games = aug_info.games if aug_info else 0
             a_wins = aug_info.wins if aug_info else 0
-            if a_games <= 0 and my_hero:
-                # 尝试复用单英雄 × 海克斯搭配真实样本场次（用于样本门槛判定）
-                a_games = int(self.store.hero_aug_matchup_games.get(my_hero.id, {}).get(name, 0) or 0)
 
             wilson_low: Optional[float] = None
             vs_lift: Optional[float] = None
             if aug_info and aug_info.games > 0 and aug_info.wins >= 0:
-                # 有真实胜负统计：严格采用 Wilson 95% 置信下界相对英雄基准胜率计算 HexScore
-                hs_val, w_low, lift_pct = calc_hex_score(a_wins, aug_info.games, hero_base_wr)
+                # 统一 HexScore 标尺（基准 65.0 / 斜率 4.2），与 TIER_BASE_SCORES (50~79, 中位 65) 完全同量纲
+                hs_val, w_low, lift_pct = calc_hex_score(a_wins, aug_info.games, 0.50)
                 base_score = hs_val
                 wilson_low = w_low
                 vs_lift = lift_pct
@@ -200,12 +216,10 @@ class AugmentRecoEngine:
                     sign = "+" if hero_delta >= 0 else ""
                     reasons.append(f"{h_reason} ({sign}{hero_delta:.0f})")
 
-            # 维度2: 轮次阶段偏移（使用方差保守下界收缩，防小样本轮次虚高）
+            # 维度2: 轮次阶段偏移（使用方差保守下界收缩，防小样本轮次虚高；不覆盖海克斯全局样本资格）
             raw_shift = self.store.stage_shifts.get((name, cur_stage), 0.0)
             raw_var = self.store.stage_shift_vars.get((name, cur_stage), 0.0)
-            eff_shift, stage_neff = calc_stage_shift_conservative(raw_shift, raw_var)
-            if a_games <= 0 and stage_neff > 0:
-                a_games = stage_neff
+            eff_shift, _stage_neff = calc_stage_shift_conservative(raw_shift, raw_var)
             stage_delta = max(-12.0, min(14.0, eff_shift * 85.0))
             if stage_delta >= 3.0:
                 reasons.append(f"第{cur_stage}轮处于强势窗口 (+{stage_delta:.0f})")
@@ -227,14 +241,14 @@ class AugmentRecoEngine:
             if wilson_low is not None and vs_lift is not None:
                 reasons.insert(
                     0,
-                    f"Wilson95保守胜率 {wilson_low:.1%}（相对基准 {vs_lift:+.1f}%）",
+                    f"Wilson95下界 {wilson_low:.1%}（相对全局 {vs_lift:+.1f}%）",
                 )
 
             if not reasons:
                 reasons.append(f"通用梯度 T{base_tier}（{rarity}阶稳健选项）")
 
             raw_total = base_score + hero_delta + stage_delta + matchup_delta + synergy_delta
-            final_score = round(max(5.0, min(99.5, raw_total)), 1)
+            final_score = self._soft_saturate_score(raw_total)
 
             a_tier_lbl, a_can_rec, a_is_high = classify_sample_tier(a_games)
             a_is_low = bool(a_games > 0 and not a_can_rec)

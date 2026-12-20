@@ -586,9 +586,75 @@ def run_tests() -> None:
         mock_lcu.get_match_history = orig_gh
 
     print(
-        f"   PASS: Wilson95压分(30场60%={hs_small} < 2万场55%={hs_large}) | 场次加权({w_low:.3f}) | "
+        f"   PASS: Wilson95/EB压分(30场60%={hs_small} < 2万场55%={hs_large}) | 场次加权({w_low:.3f}) | "
         f"女神泪三系合并 | 装备65/35收缩({it_small.hex_score}<{it_large.hex_score}) | "
         f"30天不活跃历史参考(~{prof_hist.estimate.estimated_mmr})"
+    )
+
+    print("5.6 [v1.6 Audit Fixes: Robust Calib, Mid-Sample EB, Completed Items, Card Calib, Zlib & Frontier]")
+    from data_loader import HeroInfo
+    from hex_score import is_completed_item
+    # (1) 经验贝叶斯温和下界：1000场52%强卡 不应输给 20000场50.5%平庸卡，且 30场60% 仍严格输给 20000场55%
+    hs_1k_52, _, _ = calc_hex_score(520, 1000, 0.50)
+    hs_20k_505, _, _ = calc_hex_score(10100, 20000, 0.50)
+    assert hs_1k_52 > 65.0 and hs_1k_52 > hs_20k_505, (
+        f"中样本强卡(1000场52%={hs_1k_52})应高于2万场50.5%({hs_20k_505})"
+    )
+    # (2) 装备空样本门控修复 + 成装过滤（排除鞋子/散件）
+    it_zero = calc_item_hex_score("3089", "灭世者的死亡之帽", 0, 0, 5000, 10000, [])
+    assert not it_zero.can_recommend, "n1<=0 不得绕过低样本门槛返回 can_recommend=True!"
+    assert not is_completed_item("1001") and not is_completed_item("3006") and is_completed_item("3003") and is_completed_item("3040")
+    # (3) 选牌全局海克斯基准口径对齐：强势英雄(56%) vs 弱势英雄(44%) 不应改变全局海克斯 base_score
+    hi_hero = HeroInfo(id="991", name="强势测试", win_rate=0.56, pick_rate=0.05)
+    lo_hero = HeroInfo(id="992", name="弱势测试", win_rate=0.44, pick_rate=0.05)
+    test_aug = store.augments_by_name[list(store.augments_by_name.keys())[0]]
+    sv_aug = (test_aug.games, test_aug.wins)
+    try:
+        test_aug.games, test_aug.wins = 5000, 2600  # 全局 52% 胜率
+        ev_hi = reco_t.evaluate_cards([test_aug.name], my_hero=hi_hero)[0]
+        ev_lo = reco_t.evaluate_cards([test_aug.name], my_hero=lo_hero)[0]
+        assert ev_hi.base_score == ev_lo.base_score and ev_hi.base_score > 65.0, (
+            f"全局海克斯基准分被英雄胜率错配扭曲: hi={ev_hi.base_score}, lo={ev_lo.base_score}"
+        )
+    finally:
+        test_aug.games, test_aug.wins = sv_aug
+    # (4) 连续线性插值分位 + 单场表现分对低参团混子折减 & 护盾/控制加分
+    p_a = store.get_benchmark_percentile(ashe.id, "damage", 1500.0)
+    p_b = store.get_benchmark_percentile(ashe.id, "damage", 1560.0)
+    assert p_b >= p_a
+    s_low_kp = est._calc_single_hex_score(ashe.id, 15.0, 4, 0, 2, 18000, 12000, 1000, kp=0.25)
+    s_hi_kp = est._calc_single_hex_score(ashe.id, 15.0, 4, 0, 2, 18000, 12000, 1000, kp=0.85)
+    assert s_hi_kp > s_low_kp + 4.0, f"参团率修正未拉开差距: hi_kp={s_hi_kp}, lo_kp={s_low_kp}"
+    s_sup_no = est._calc_single_hex_score(ashe.id, 15.0, 1, 3, 18, 9000, 14000, 3000, kp=0.75, shielded=0, cc_time=0)
+    s_sup_yes = est._calc_single_hex_score(ashe.id, 15.0, 1, 3, 18, 9000, 14000, 3000, kp=0.75, shielded=10000, cc_time=55)
+    assert s_sup_yes > s_sup_no + 5.0, f"护盾/控制时长未纳入辅助评估: yes={s_sup_yes}, no={s_sup_no}"
+    # (5) 稳健校准斜率限幅 [0.70, 1.35] 与离群点抗干扰
+    try:
+        cal_rob = est.save_calibration_anchors("HN1", [
+            {"puuid": "p_05", "display_name": "p_05#HN1", "official_mmr": 900},
+            {"puuid": "p_25", "display_name": "p_25#HN1", "official_mmr": 1400},
+            {"puuid": "p_50", "display_name": "p_50#HN1", "official_mmr": 1850},
+            {"puuid": "p_70", "display_name": "p_70#HN1", "official_mmr": 2400},
+            {"puuid": "p_10", "display_name": "p_10#HN1", "official_mmr": 4200},  # 故意塞入极端过期离群锚点
+        ])
+        assert 0.70 <= cal_rob.slope <= 1.35, f"稳健校准斜率越界: {cal_rob.slope}"
+        assert cal_rob.matched_count == 4, f"MAD 未剔除极端离群锚点: matched={cal_rob.matched_count}"
+    finally:
+        if had_cal and cal_backup is not None:
+            with open(CALIBRATION_FILE, "wb") as f:
+                f.write(cal_backup)
+        elif os.path.exists(CALIBRATION_FILE):
+            os.remove(CALIBRATION_FILE)
+        est._calib_cache.clear()
+    # (6) game_details_v2 zlib 压缩 BLOB 与增量 hero_item_agg_v1 验证
+    with cache_db._lock:
+        raw_blob = cache_db._conn.execute("SELECT json_text FROM game_details_v2 LIMIT 1").fetchone()
+    assert raw_blob is not None and isinstance(raw_blob[0], (bytes, bytearray)), "game_details_v2 未启用 zlib BLOB 压缩!"
+    h_tot_agg, _h_it_agg = cache_db.load_hero_item_agg("HN1")
+    assert len(h_tot_agg) > 0, "hero_item_agg_v1 增量聚合表未写入!"
+    print(
+        f"   PASS: EB中样本({hs_1k_52}>{hs_20k_505}) | 全局选牌口径一致({ev_hi.base_score}) | "
+        f"参团/护盾评估({s_low_kp}->{s_hi_kp}, {s_sup_no}->{s_sup_yes}) | 稳健校准剔离群(slope={cal_rob.slope:.3f}) | zlib压缩+增量表"
     )
 
     print("6. [Version Sync Override Hook Check]")

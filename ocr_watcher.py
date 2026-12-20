@@ -170,10 +170,11 @@ class LocalAugmentOcr:
             if not cand_clean:
                 continue
             ratio = difflib.SequenceMatcher(None, cleaned, cand_clean).ratio()
-            # 若目标名完整出现在 OCR 串中（例如边框噪点在首尾多识别了 1 个符号），给予额外奖励
-            if len(cand_clean) >= 2 and cand_clean in cleaned:
+            # 若目标名完整出现在 OCR 串中，仅在长度>=3或高覆盖率(>=0.65)时给予子串奖励，防2字短词误触发
+            if cand_clean in cleaned:
                 cover = len(cand_clean) / max(len(cleaned), 1)
-                ratio = max(ratio, min(0.96, 0.72 + 0.28 * cover))
+                if len(cand_clean) >= 3 or cover >= 0.65:
+                    ratio = max(ratio, min(0.96, 0.72 + 0.28 * cover))
             if ratio > best_score:
                 best_score = ratio
                 best_name = canonical
@@ -208,11 +209,12 @@ class LocalAugmentOcr:
         self,
         frame_bgr: np.ndarray,
         window_rect: Optional[Tuple[int, int, int, int]] = None,
+        rois_override: Optional[List[Tuple[int, int, int, int]]] = None,
     ) -> AugmentScanResult:
-        """从完整游戏画面 BGR 数组裁剪 3 个标题框并识别"""
+        """从游戏画面（或局部标题条带）BGR 数组裁剪 3 个标题框并识别"""
         t0 = time.perf_counter()
         h, w = frame_bgr.shape[:2]
-        rois = self.compute_card_rois(w, h)
+        rois = rois_override if rois_override is not None else self.compute_card_rois(w, h)
 
         crops: List[np.ndarray] = []
         enh_crops: List[np.ndarray] = []
@@ -313,24 +315,36 @@ class LocalAugmentOcr:
             return None
 
     def capture_and_scan_game(self, allow_fullscreen_fallback: bool = False) -> Optional[AugmentScanResult]:
-        """截取当前运行中的英雄联盟游戏窗口并识别三选一海克斯"""
+        """仅截取包含 3 个海克斯标题框的最小横向条带并识别（相比全屏截图减少 >90% 内存分配与拷贝）"""
         win_info = self.find_lol_game_window()
         if win_info:
             _hwnd, (sx, sy, w, h) = win_info
-            bbox = (sx, sy, sx + w, sy + h)
             rect = (sx, sy, w, h)
+            rois = self.compute_card_rois(w, h)
+            pad = 8
+            min_x = max(0, min(r[0] for r in rois) - pad)
+            min_y = max(0, min(r[1] for r in rois) - pad)
+            max_x = min(w, max(r[0] + r[2] for r in rois) + pad)
+            max_y = min(h, max(r[1] + r[3] for r in rois) + pad)
+            if max_x > min_x and max_y > min_y:
+                strip_bbox = (sx + min_x, sy + min_y, sx + max_x, sy + max_y)
+                rel_rois = [(r[0] - min_x, r[1] - min_y, r[2], r[3]) for r in rois]
+            else:
+                strip_bbox = (sx, sy, sx + w, sy + h)
+                rel_rois = rois
         elif allow_fullscreen_fallback:
-            bbox = None
+            strip_bbox = None
             rect = None
+            rel_rois = None
         else:
             return None
 
         try:
-            pil_shot = ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab()
+            pil_shot = ImageGrab.grab(bbox=strip_bbox, all_screens=True) if strip_bbox else ImageGrab.grab()
             arr = np.array(pil_shot.convert("RGB"))
             if rect is None:
                 rect = (0, 0, arr.shape[1], arr.shape[0])
             bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            return self.recognize_from_bgr_frame(bgr, window_rect=rect)
+            return self.recognize_from_bgr_frame(bgr, window_rect=rect, rois_override=rel_rois)
         except Exception:
             return None

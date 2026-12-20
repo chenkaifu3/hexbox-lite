@@ -87,9 +87,10 @@ class LcuConnector:
         # LRU 有界内存缓存，防止长期挂机采集/高频查分导致内存缓涨与并发竞态
         # (region, puuid) -> (fetched_ts, requested_count, games_list)
         self._history_mem_cache: OrderedDict[Tuple[str, str], Tuple[float, int, List[dict]]] = OrderedDict()
-        self._history_cache_cap = 500
+        self._history_cache_cap = 60
+        self._history_cache_ttl = 90.0
         self._summoner_cache: OrderedDict[str, dict] = OrderedDict()
-        self._summoner_cache_cap = 2000
+        self._summoner_cache_cap = 1500
         self._known_players: OrderedDict[str, Dict[str, str]] = OrderedDict()
         self._known_players_cap = 10000
         self._cherry_augments_loaded = False
@@ -647,6 +648,8 @@ class LcuConnector:
                 "totalDamageDealtToChampions": int(p.get("totalDamageDealtToChampions") or 0),
                 "totalDamageTaken": int(p.get("totalDamageTaken") or 0),
                 "totalHeal": int(p.get("totalHeal") or 0),
+                "totalDamageShieldedOnTeammates": int(p.get("totalDamageShieldedOnTeammates") or 0),
+                "timeCCingOthers": int(p.get("timeCCingOthers") or 0),
                 "goldEarned": int(p.get("goldEarned") or 0),
             }
             for i in range(7):
@@ -767,6 +770,16 @@ class LcuConnector:
 
         return [final_map.get(int(g.get("gameId") or 0), g) for g in unique_games]
 
+    def _evict_expired_history_locked(self, now: float) -> None:
+        """在持锁状态下主动清理超过 TTL 的战绩内存缓存，防止大对象长期滞留"""
+        ttl = self._history_cache_ttl
+        while self._history_mem_cache:
+            oldest_k, oldest_v = next(iter(self._history_mem_cache.items()))
+            if (now - oldest_v[0]) >= ttl or len(self._history_mem_cache) > self._history_cache_cap:
+                self._history_mem_cache.pop(oldest_k, None)
+            else:
+                break
+
     def get_match_history(self, puuid: str, count: int = 60, enrich_details: int = 40) -> List[dict]:
         if not puuid:
             return []
@@ -774,13 +787,18 @@ class LcuConnector:
         now = time.time()
         mkey = (reg, puuid)
         with self._state_lock:
+            self._evict_expired_history_locked(now)
             cached_entry = self._history_mem_cache.get(mkey)
             if cached_entry is not None:
-                self._history_mem_cache.move_to_end(mkey)
+                if (now - cached_entry[0]) >= self._history_cache_ttl:
+                    self._history_mem_cache.pop(mkey, None)
+                    cached_entry = None
+                else:
+                    self._history_mem_cache.move_to_end(mkey)
 
         if cached_entry is not None:
             ts, prev_cnt, prev_games = cached_entry
-            if (now - ts) < 90.0:
+            if (now - ts) < self._history_cache_ttl:
                 if prev_cnt >= count or len(prev_games) < prev_cnt:
                     return prev_games[:count]
                 if prev_cnt == 20 and len(prev_games) >= 15:
@@ -791,8 +809,7 @@ class LcuConnector:
                         with self._state_lock:
                             self._history_mem_cache[mkey] = (now, count, ext)
                             self._history_mem_cache.move_to_end(mkey)
-                            while len(self._history_mem_cache) > self._history_cache_cap:
-                                self._history_mem_cache.popitem(last=False)
+                            self._evict_expired_history_locked(now)
                         return ext[:count]
 
         games = self._fetch_sgp_history_single_region(puuid, total_count=count)
@@ -803,8 +820,7 @@ class LcuConnector:
             with self._state_lock:
                 self._history_mem_cache[mkey] = (now, count, games)
                 self._history_mem_cache.move_to_end(mkey)
-                while len(self._history_mem_cache) > self._history_cache_cap:
-                    self._history_mem_cache.popitem(last=False)
+                self._evict_expired_history_locked(now)
         return games[:count]
 
     def clear_player_cache(self, puuid: Optional[str] = None) -> None:

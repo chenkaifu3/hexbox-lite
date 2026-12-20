@@ -2455,6 +2455,13 @@ class MainControlWindow(QMainWindow):
             names = [s.matched_name or "" for s in res.slots]
             sig = "|".join(names)
             if sig != self._last_ocr_sig:
+                # 区分单卡刷新 (Reroll) 与选牌：若与上一帧有 2 张卡相同、仅 1 张变动，说明玩家点了刷新而非选卡
+                prev_set = {x for x in self._active_offer_names if x and x != "未识别"}
+                new_set = {x for x in names if x}
+                overlap = len(prev_set & new_set)
+                if overlap >= 2:
+                    # 明确属于单卡刷新，清空待确认点击槽位防误记
+                    self._pending_clicked_slot = None
                 self._last_ocr_sig = sig
                 self._pending_clicked_slot = None
                 self._present_scan_result(res)

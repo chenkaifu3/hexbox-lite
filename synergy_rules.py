@@ -311,35 +311,36 @@ def evaluate_augment_hero_fit(aug_name: str, traits: Dict[str, float]) -> Tuple[
             return delta, f"不适配当前英雄流派（{desc.split('，')[0]}）"
         return delta, None
 
-    # 通用关键词兜底匹配（覆盖未单独列举的其余常规海克斯）
+    # 通用关键词兜底匹配（多标签独立累加，修复 elif 互斥导致复合机制卡漏判）
     delta = 0.0
-    reason = None
+    hit_reasons: List[str] = []
     if any(k in aug_name for k in ["瞄准镜", "射击", "攻速", "暴击", "无尽", "收集者"]):
         score = traits["crit"] * 10.0 + traits["on_hit"] * 8.0 - traits["ap_burst"] * 6.0 - traits["heal_shield"] * 8.0
         delta += score
         if score >= 7.0:
-            reason = "契合本英雄普攻/射手输出体系"
-    elif any(k in aug_name for k in ["巫师", "法力", "奥术", "咒语", "中娅", "风暴狂涌"]):
+            hit_reasons.append("契合本英雄普攻/射手输出体系")
+    if any(k in aug_name for k in ["巫师", "法力", "奥术", "咒语", "中娅", "风暴狂涌"]):
         score = max(traits["ap_burst"], traits["ap_dot"]) * 10.0 - traits["crit"] * 7.0
         delta += score
         if score >= 7.0:
-            reason = "契合本英雄法术技能体系"
-    elif any(k in aug_name for k in ["护盾", "治疗", "急救", "祝福", "黎明", "拯救"]):
+            hit_reasons.append("契合本英雄法术技能体系")
+    if any(k in aug_name for k in ["护盾", "治疗", "急救", "祝福", "黎明", "拯救"]):
         score = traits["heal_shield"] * 12.0 + traits["hp_tank"] * 4.0
         delta += score
         if score >= 7.0:
-            reason = "契合本英雄护盾/治疗增益机制"
-    elif any(k in aug_name for k in ["坦克", "装甲", "坚定", "山脉", "不破", "狂徒"]):
+            hit_reasons.append("契合本英雄护盾/治疗增益机制")
+    if any(k in aug_name for k in ["坦克", "装甲", "坚定", "山脉", "不破", "狂徒"]):
         score = traits["hp_tank"] * 11.0 + traits["cc_engage"] * 5.0 - traits["crit"] * 5.0
         delta += score
         if score >= 7.0:
-            reason = "契合本英雄前排承伤定位"
-    elif "终极" in aug_name:
+            hit_reasons.append("契合本英雄前排承伤定位")
+    if "终极" in aug_name:
         score = traits["ult_weight"] * 12.0
         delta += score
         if score <= -7.0:
-            reason = "本英雄大招收益低，终极系性价比差"
+            hit_reasons.append("本英雄大招收益低，终极系性价比差")
 
+    reason = "；".join(hit_reasons[:2]) if hit_reasons else None
     return max(-18.0, min(16.0, delta)), reason
 
 
