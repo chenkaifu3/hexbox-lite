@@ -10,11 +10,13 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -81,11 +83,15 @@ class LcuConnector:
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
         )
 
-        self._ranked_mem_cache: Dict[Tuple[str, str], dict] = {}
+        self._state_lock = threading.RLock()
+        # LRU 有界内存缓存，防止长期挂机采集/高频查分导致内存缓涨与并发竞态
         # (region, puuid) -> (fetched_ts, requested_count, games_list)
-        self._history_mem_cache: Dict[Tuple[str, str], Tuple[float, int, List[dict]]] = {}
-        self._summoner_cache: Dict[str, dict] = {}
-        self._known_players: Dict[str, Dict[str, str]] = {}
+        self._history_mem_cache: OrderedDict[Tuple[str, str], Tuple[float, int, List[dict]]] = OrderedDict()
+        self._history_cache_cap = 500
+        self._summoner_cache: OrderedDict[str, dict] = OrderedDict()
+        self._summoner_cache_cap = 2000
+        self._known_players: OrderedDict[str, Dict[str, str]] = OrderedDict()
+        self._known_players_cap = 10000
         self._cherry_augments_loaded = False
         self._cached_region: Optional[str] = None
         self._cached_sgp_token: Optional[str] = None
@@ -209,14 +215,18 @@ class LcuConnector:
         if not puuid or not display_name:
             return
         k_full = display_name.lower()
-        # 严格容量上限，防止长期挂机导致内存无界膨胀
-        if k_full not in self._known_players and len(self._known_players) >= 10000:
-            return
-        entry = {"puuid": puuid, "display_name": display_name}
-        self._known_players[k_full] = entry
         short = display_name.split("#")[0].strip().lower()
-        if short and short not in self._known_players and len(self._known_players) < 10000:
-            self._known_players[short] = entry
+        entry = {"puuid": puuid, "display_name": display_name}
+        with self._state_lock:
+            self._known_players[k_full] = entry
+            self._known_players.move_to_end(k_full)
+            if short:
+                if short not in self._known_players:
+                    self._known_players[short] = entry
+                else:
+                    self._known_players.move_to_end(short)
+            while len(self._known_players) > self._known_players_cap:
+                self._known_players.popitem(last=False)
 
     def lookup_player_by_name(self, query: str) -> Optional[Dict[str, str]]:
         q = (query or "").strip().replace("＃", "#")
@@ -233,20 +243,29 @@ class LcuConnector:
             self._register_known_player(pu, disp)
             return res
 
-        cached = self._known_players.get(q.lower())
-        if cached:
-            return {"puuid": cached["puuid"], "display_name": cached["display_name"], "level": ""}
+        qk = q.lower()
+        with self._state_lock:
+            cached = self._known_players.get(qk)
+            if cached:
+                self._known_players.move_to_end(qk)
+                return {"puuid": cached["puuid"], "display_name": cached["display_name"], "level": ""}
         return None
 
     def get_summoner_by_id(self, summoner_id: str | int) -> Optional[dict]:
         sid = str(summoner_id or "").strip()
         if not sid or sid == "0":
             return None
-        if sid in self._summoner_cache:
-            return self._summoner_cache[sid]
+        with self._state_lock:
+            if sid in self._summoner_cache:
+                self._summoner_cache.move_to_end(sid)
+                return self._summoner_cache[sid]
         data = self.get_json(f"/lol-summoner/v1/summoners/{sid}")
         if isinstance(data, dict) and data.get("puuid"):
-            self._summoner_cache[sid] = data
+            with self._state_lock:
+                self._summoner_cache[sid] = data
+                self._summoner_cache.move_to_end(sid)
+                while len(self._summoner_cache) > self._summoner_cache_cap:
+                    self._summoner_cache.popitem(last=False)
             return data
         return None
 
@@ -282,73 +301,6 @@ class LcuConnector:
                 return r_str
         return "HN1"
 
-    def get_ranked_stats(self, puuid: str) -> dict:
-        if not puuid:
-            return {}
-        return self.get_ranked_stats_batch([puuid]).get(puuid, {})
-
-    def get_cached_ranked_batch(self, puuids: List[str]) -> Dict[str, dict]:
-        """仅读内存 + SQLite 段位缓存，绝不发起任何网络请求"""
-        reg = self.get_active_region()
-        out: Dict[str, dict] = {}
-        missing: List[str] = []
-        for pu in dict.fromkeys(puuids):
-            if not pu:
-                continue
-            if (reg, pu) in self._ranked_mem_cache:
-                out[pu] = self._ranked_mem_cache[(reg, pu)]
-            else:
-                missing.append(pu)
-        if missing:
-            for pu, rd in self.cache_db.get_ranked_batch(reg, missing).items():
-                self._ranked_mem_cache[(reg, pu)] = rd
-                out[pu] = rd
-        return out
-
-    def get_ranked_stats_batch(self, puuids: List[str]) -> Dict[str, dict]:
-        """按当前大区隔离批量获取段位锚点（内存 + SQLite 6 小时双层缓存）"""
-        reg = self.get_active_region()
-        unique = [p for p in dict.fromkeys(puuids) if p]
-        result: Dict[str, dict] = {}
-        missing_mem: List[str] = []
-        for pu in unique:
-            mkey = (reg, pu)
-            if mkey in self._ranked_mem_cache:
-                result[pu] = self._ranked_mem_cache[mkey]
-            else:
-                missing_mem.append(pu)
-
-        if missing_mem:
-            db_hits = self.cache_db.get_ranked_batch(reg, missing_mem)
-            for pu, rdata in db_hits.items():
-                self._ranked_mem_cache[(reg, pu)] = rdata
-                result[pu] = rdata
-            still_missing = [pu for pu in missing_mem if pu not in db_hits]
-        else:
-            still_missing = []
-
-        if still_missing:
-            fresh_to_save: Dict[str, dict] = {}
-
-            def _fetch(pu: str) -> Tuple[str, Optional[dict]]:
-                d = self.get_json(f"/lol-ranked/v1/ranked-stats/{pu}")
-                return pu, (d if isinstance(d, dict) and d else None)
-
-            with ThreadPoolExecutor(max_workers=min(8, len(still_missing))) as pool:
-                for pu, d in pool.map(_fetch, still_missing):
-                    if d is not None:
-                        self._ranked_mem_cache[(reg, pu)] = d
-                        result[pu] = d
-                        fresh_to_save[pu] = d
-                    else:
-                        self._ranked_mem_cache[(reg, pu)] = {}
-                        result[pu] = {}
-
-            if fresh_to_save:
-                self.cache_db.put_ranked_batch(reg, fresh_to_save)
-
-        return result
-
     def get_game_detail(self, game_id: int) -> Optional[dict]:
         """获取单场对局完整 10 人详单（按大区读 SQLite 永久缓存）"""
         if not game_id:
@@ -377,39 +329,44 @@ class LcuConnector:
                 self._register_known_player(pu, disp)
 
     def _get_sgp_token_and_region(self, force_refresh: bool = False) -> Tuple[Optional[str], Optional[str]]:
-        now = time.time()
-        if (
-            not force_refresh
-            and self._cached_sgp_token
-            and (now - self._cached_sgp_ts) < 180.0
-        ):
-            return self._cached_sgp_token, self._cached_region
+        with self._state_lock:
+            now = time.time()
+            prev_ts = self._cached_sgp_ts
+            if (
+                not force_refresh
+                and self._cached_sgp_token
+                and (now - prev_ts) < 180.0
+            ):
+                return self._cached_sgp_token, self._cached_region
+            # 并发 401 时若 5 秒内已被其他线程刷新过，直接复用新 token 避免竞态轰炸
+            if force_refresh and self._cached_sgp_token and (now - prev_ts) < 5.0:
+                return self._cached_sgp_token, self._cached_region
 
-        tok = self.get_json("/lol-league-session/v1/league-session-token")
-        if not isinstance(tok, str) or "." not in tok:
-            return None, self._cached_region
+            tok = self.get_json("/lol-league-session/v1/league-session-token")
+            if not isinstance(tok, str) or "." not in tok:
+                return None, self._cached_region
 
-        region = self._cached_region if self._cached_region in TENCENT_SGP_SERVERS else None
-        try:
-            payload_b64 = tok.split(".")[1]
-            payload_b64 += "=" * (-len(payload_b64) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8", errors="ignore"))
-            for key in ("plt", "reg", "sub_region", "rgn", "platformId", "lol_platform_id"):
-                val = payload.get(key)
-                if isinstance(val, dict):
-                    val = val.get("id") or val.get("region") or ""
-                raw_reg = str(val or "").upper().replace("TENCENT_", "").replace("_NEW", "").strip()
-                if raw_reg in TENCENT_SGP_SERVERS:
-                    region = raw_reg
-                    break
-        except Exception:
-            pass
+            region = self._cached_region if self._cached_region in TENCENT_SGP_SERVERS else None
+            try:
+                payload_b64 = tok.split(".")[1]
+                payload_b64 += "=" * (-len(payload_b64) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8", errors="ignore"))
+                for key in ("plt", "reg", "sub_region", "rgn", "platformId", "lol_platform_id"):
+                    val = payload.get(key)
+                    if isinstance(val, dict):
+                        val = val.get("id") or val.get("region") or ""
+                    raw_reg = str(val or "").upper().replace("TENCENT_", "").replace("_NEW", "").strip()
+                    if raw_reg in TENCENT_SGP_SERVERS:
+                        region = raw_reg
+                        break
+            except Exception:
+                pass
 
-        self._cached_sgp_token = tok
-        self._cached_sgp_ts = now
-        if region:
-            self._cached_region = region
-        return tok, region
+            self._cached_sgp_token = tok
+            self._cached_sgp_ts = time.time()
+            if region:
+                self._cached_region = region
+            return tok, region
 
     def fetch_sgp_history_for_region(
         self, region: str, puuid: str, total_count: int = 40
@@ -458,8 +415,8 @@ class LcuConnector:
 
     def fetch_crawler_seed_puuids(self) -> List[str]:
         """
-        获取艾欧尼亚采集器启动种子 puuid（仅用于跳出单一圈子、跨分段多起点采样，
-        严禁读取或存储任何排位段位分！）。
+        获取艾欧尼亚采集器冷启动种子 puuid：
+        仅使用当前账号与好友列表自然起步，严禁抓取单双排王者/大师榜（消除高分段采样偏置，零排位接口调用）。
         """
         seeds: List[str] = []
         me = self.get_current_summoner()
@@ -471,22 +428,6 @@ class LcuConnector:
             for fr in friends:
                 if isinstance(fr, dict) and fr.get("puuid"):
                     seeds.append(str(fr["puuid"]))
-
-        # 可选：仅提取公开榜单活跃玩家 puuid 作为跨圈种子（不读 tier/lp/division）
-        for tier_ep in (
-            "/lol-ranked/v1/apex-leagues/RANKED_SOLO_5x5/CHALLENGER",
-            "/lol-ranked/v1/apex-leagues/RANKED_SOLO_5x5/MASTER",
-        ):
-            data = self.get_json(tier_ep)
-            if isinstance(data, dict):
-                for div_obj in (data.get("divisions") or []):
-                    if isinstance(div_obj, dict):
-                        for st in (div_obj.get("standings") or [])[:25]:
-                            if isinstance(st, dict) and st.get("puuid"):
-                                seeds.append(str(st["puuid"]))
-                for st in (data.get("standings") or [])[:25]:
-                    if isinstance(st, dict) and st.get("puuid"):
-                        seeds.append(str(st["puuid"]))
 
         return list(dict.fromkeys(p for p in seeds if p))
 
@@ -810,20 +751,26 @@ class LcuConnector:
         reg = self.get_active_region()
         now = time.time()
         mkey = (reg, puuid)
-        cached_entry = self._history_mem_cache.get(mkey)
+        with self._state_lock:
+            cached_entry = self._history_mem_cache.get(mkey)
+            if cached_entry is not None:
+                self._history_mem_cache.move_to_end(mkey)
 
         if cached_entry is not None:
             ts, prev_cnt, prev_games = cached_entry
             if (now - ts) < 90.0:
                 if prev_cnt >= count or len(prev_games) < prev_cnt:
                     return prev_games[:count]
-                # 刚才已拉过前 20 场，现在只需增量并发续拉剩余页
                 if prev_cnt == 20 and len(prev_games) >= 15:
                     ext = self._fetch_sgp_history_single_region(
                         puuid, total_count=count, reuse_prefix=prev_games, start_offset=20
                     )
                     if ext:
-                        self._history_mem_cache[mkey] = (now, count, ext)
+                        with self._state_lock:
+                            self._history_mem_cache[mkey] = (now, count, ext)
+                            self._history_mem_cache.move_to_end(mkey)
+                            while len(self._history_mem_cache) > self._history_cache_cap:
+                                self._history_mem_cache.popitem(last=False)
                         return ext[:count]
 
         games = self._fetch_sgp_history_single_region(puuid, total_count=count)
@@ -831,18 +778,22 @@ class LcuConnector:
             games = self._fetch_lcu_paginated_history(puuid, total_count=count, enrich_details=enrich_details)
 
         if games:
-            self._history_mem_cache[mkey] = (now, count, games)
+            with self._state_lock:
+                self._history_mem_cache[mkey] = (now, count, games)
+                self._history_mem_cache.move_to_end(mkey)
+                while len(self._history_mem_cache) > self._history_cache_cap:
+                    self._history_mem_cache.popitem(last=False)
         return games[:count]
 
     def clear_player_cache(self, puuid: Optional[str] = None) -> None:
         reg = self.get_active_region()
+        with self._state_lock:
+            if puuid:
+                self._history_mem_cache.pop((reg, puuid), None)
+            else:
+                self._history_mem_cache.clear()
         if puuid:
-            self._history_mem_cache.pop((reg, puuid), None)
-            self._ranked_mem_cache.pop((reg, puuid), None)
             self.cache_db.invalidate_player(reg, puuid)
-        else:
-            self._history_mem_cache.clear()
-            self._ranked_mem_cache.clear()
 
     def get_live_client_playerlist(self) -> Tuple[Optional[str], List[dict]]:
         try:

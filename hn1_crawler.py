@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from cache_store import HaidouCacheDB, extract_hex_edge_from_game
+from cache_store import HaidouCacheDB, MIN_VALID_TS_MS, extract_hex_edge_from_game
 from lcu_client import LcuConnector
 
 
@@ -169,16 +169,16 @@ class _TieredFrontier:
 
     def _pick_tier_by_stage(self, r: float) -> int:
         if self.total_edges < _BALANCE_STAGE_EDGES:
-            # 织密起步期 (< 20 万场)：35% 高交叉 + 35% 中度 + 30% 边缘广度
-            if r < 0.35:
+            # 织密起步期 (< 20 万场)：25% 高交叉 + 35% 中度 + 40% 边缘广度（降低高活跃过采偏置）
+            if r < 0.25:
                 return 2
-            if r < 0.70:
+            if r < 0.60:
                 return 1
             return 0
-        # 长跑均衡期 (>= 20 万场)：25% 高交叉 + 30% 中度 + 45% 边缘广度
-        if r < 0.25:
+        # 长跑均衡期 (>= 20 万场)：20% 高交叉 + 30% 中度 + 50% 边缘广度
+        if r < 0.20:
             return 2
-        if r < 0.55:
+        if r < 0.50:
             return 1
         return 0
 
@@ -398,7 +398,7 @@ class Hn1HexCrawler:
                     found_hex = 0
                     for g in gs:
                         gc = int(g.get("gameCreation") or 0)
-                        if gc > 1_000_000_000_000 and gc < now_cut:
+                        if gc < MIN_VALID_TS_MS or gc < now_cut:
                             continue
                         er = extract_hex_edge_from_game(g)
                         if er is not None:
@@ -412,8 +412,8 @@ class Hn1HexCrawler:
                 for _gid, _gc, members, _winners in inserted_rows:
                     frontier.add_edge(members)
             if crawled_marks:
-                self.cache_db.mark_crawled_players(self.region, crawled_marks)
-                frontier.crawled_players += len(crawled_marks)
+                new_crawled_cnt = self.cache_db.mark_crawled_players(self.region, crawled_marks)
+                frontier.crawled_players += new_crawled_cnt
 
             added = len(inserted_rows)
             with self._lock:

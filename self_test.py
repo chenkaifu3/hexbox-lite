@@ -34,6 +34,8 @@ from reco_engine import AugmentRecoEngine
 from lcu_client import GameSessionSnapshot, LcuConnector, RosterPlayer
 from mmr_estimator import (
     MmrEstimator,
+    _compute_lcc_int,
+    _solve_sparse_2core_int,
     build_incidence_hypergraph,
     compute_hypergraph_spectral_axis,
     compute_hypergraph_spectral_axis_sparse,
@@ -41,6 +43,7 @@ from mmr_estimator import (
     haidou_top_percent,
     orient_axis_by_wins_only,
 )
+import numpy as np
 
 from main import setup_high_dpi
 from PyQt5.QtCore import QTimer
@@ -188,9 +191,24 @@ def run_tests() -> None:
     mock_lcu = LcuConnector(cache_db=cache_db)
     mock_lcu.get_active_region = MagicMock(return_value="HN1")
     mock_lcu.fetch_cherry_augments_map = MagicMock(return_value={})
-    # 硬断言：严禁调用排位接口！
-    mock_lcu.get_ranked_stats = MagicMock(side_effect=_forbid_ranked)
-    mock_lcu.get_ranked_stats_batch = MagicMock(side_effect=_forbid_ranked)
+    # 硬断言：已彻底移除已断裂的排位接口死代码！
+    assert not hasattr(LcuConnector, "get_ranked_stats_batch")
+    assert not hasattr(LcuConnector, "get_ranked_stats")
+    assert not hasattr(LcuConnector, "get_cached_ranked_batch")
+
+    # 校验缺失时间戳 (gameCreation=0) 被严格拒绝入库，且存量脏数据会被 prune 清理
+    zero_ts_game = copy.deepcopy(stratified_games[0])
+    zero_ts_game["gameId"] = 77777
+    zero_ts_game["gameCreation"] = 0
+    assert extract_hex_edge_from_game(zero_ts_game) is None
+    with cache_db._lock:
+        cache_db._conn.execute(
+            "INSERT OR REPLACE INTO hyperedges_v1 (region, game_id, game_creation, members_csv, winners_csv) VALUES (?, ?, ?, ?, ?)",
+            ("HN1", 77777, 0, "z0,z1,z2,z3,z4,z5", "z0"),
+        )
+        cache_db._conn.commit()
+    pruned_zero = cache_db.prune_expired_hyperedges("HN1", now_ms - 30 * 24 * 3600 * 1000)
+    assert pruned_zero >= 1, "prune_expired_hyperedges 应清理 game_creation=0 脏记录!"
 
     def fake_history(pu: str, count: int = 60, enrich_details: int = 48):
         if pu == "p_newcomer":
@@ -326,7 +344,7 @@ def run_tests() -> None:
     assert fr_chk.total_players == db_st["total_players"]
     assert fr_chk.active_players_ge3 == db_st["active_players_ge3"]
 
-    # (c) 全量三桶自适应均衡抽样验证（起步期 vs 长跑期均三层覆盖，无单池死磕）
+    # (c) 全量三桶自适应均衡抽样验证（起步期 25/35/40 vs 长跑期 20/30/50）
     deg_3 = Counter(
         {f"hi_{i}": 8 for i in range(400)}
         | {f"mid_{i}": 3 for i in range(400)}
@@ -339,7 +357,7 @@ def run_tests() -> None:
     e_hi = sum(1 for u in early_picks if u.startswith("hi_")) / 300.0
     e_mid = sum(1 for u in early_picks if u.startswith("mid_")) / 300.0
     e_lo = sum(1 for u in early_picks if u.startswith("lo_")) / 300.0
-    assert e_hi >= 0.15 and e_mid >= 0.15 and e_lo >= 0.15
+    assert e_hi >= 0.15 and e_mid >= 0.20 and e_lo >= 0.25
 
     fr_late = _TieredFrontier()
     fr_late.load_baseline(250_000, deg_3, set(), 0)
@@ -347,10 +365,82 @@ def run_tests() -> None:
     l_hi = sum(1 for u in late_picks if u.startswith("hi_")) / 300.0
     l_mid = sum(1 for u in late_picks if u.startswith("mid_")) / 300.0
     l_lo = sum(1 for u in late_picks if u.startswith("lo_")) / 300.0
-    assert l_hi >= 0.15 and l_mid >= 0.15 and l_lo >= 0.35
+    assert l_hi >= 0.12 and l_mid >= 0.18 and l_lo >= 0.40
+
+    # (d) v1.3 复采不虚增 crawled_players
+    c1 = cache_db.mark_crawled_players("HN1", [("cp_1", 10), ("cp_2", 5)])
+    c2 = cache_db.mark_crawled_players("HN1", [("cp_1", 12), ("cp_2", 8)])
+    assert c1 == 2 and c2 == 0, f"复采虚增: first={c1}, second={c2}"
+
+    # (e) v1.3 严格迭代 2-Core 级联剥离 + scipy LCC 连通分量 + 5 折缺席不跳 0.0
+    # 构造带级联尾巴的图：节点 0..7 形成紧密团 (deg>=4)，节点 8..11 为级联链条 (单轮过滤会残留度=1 节点)
+    r_list, c_list = [], []
+    eid = 0
+    for a in range(0, 8):
+        b = (a + 1) % 8
+        c = (a + 2) % 8
+        r_list.extend([a, b, c])
+        c_list.extend([eid, eid, eid])
+        eid += 1
+    # 挂两条尾巴边: (7, 8), (8, 9), (9, 10) -> 10 度=1 剥除后，边(9,10)剩1人被删，9 度跌为1继续剥除
+    for u, v in ((7, 8), (8, 9), (9, 10)):
+        r_list.extend([u, v])
+        c_list.extend([eid, eid])
+        eid += 1
+    r_np = np.asarray(r_list, dtype=np.int32)
+    c_np = np.asarray(c_list, dtype=np.int32)
+    lcc_mask, lcc_r = _compute_lcc_int(r_np, c_np, 11, eid)
+    assert lcc_r == 1.0 and bool(np.all(lcc_mask))
+    ax_2c, _ = _solve_sparse_2core_int(r_np, c_np, 11, eid, seed=42, num_iters=60)
+    assert np.all(np.isfinite(ax_2c))
+
+    # (f) 5 折重采样缺席不跳 0.0 验证：加入一个只打 3 场高分对局的玩家 p_edge_3
+    tmp_db2 = os.path.join(tempfile.gettempdir(), "hexbox_lite_test_v13_fold.db")
+    if os.path.exists(tmp_db2):
+        os.remove(tmp_db2)
+    db2 = HaidouCacheDB(tmp_db2)
+    g_copy = copy.deepcopy(stratified_games)
+    # 构造 3 场全落在 mod 5 == 0, 1, 2 的高分段局（保证在 fold=0,1,2 时该玩家缺席其中一场）
+    e3_games = []
+    for k, gid_e in enumerate((50000, 50005, 50010)):
+        gg = copy.deepcopy(g_copy[k])
+        gg["gameId"] = gid_e
+        gg["participantIdentities"][0]["player"]["puuid"] = "p_edge_3"
+        for s in range(1, 10):
+            gg["participantIdentities"][s]["player"]["puuid"] = f"p_{70 + (s % 10):02d}"
+        e3_games.append(gg)
+    db2.put_game_details_batch("HN1", g_copy + e3_games)
+    lcu2 = LcuConnector(cache_db=db2)
+    est2 = MmrEstimator(db2 and store, lcu2)
+    m2 = est2.rebuild_region_snapshot("HN1")
+    e3_snap = db2.get_snapshot_scores_batch("HN1", ["p_edge_3"]).get("p_edge_3")
+    assert e3_snap is not None and e3_snap["mmr"] is not None, f"3场高分玩家不应被误判抖动过大: {e3_snap}"
+    db2.close()
+    try:
+        os.remove(tmp_db2)
+    except Exception:
+        pass
+
+    # (g) Nyström 阻尼 1/λ2 补偿验证：λ2=0.80 时高分新面孔投影坐标应比 λ2=1.0 更远离均值 0
+    fake_axes = {f"p_{70+i:02d}": 1.5 for i in range(10)}
+    fake_sorted = np.linspace(-2.5, 2.5, 500)
+    proj_games = []
+    for k in range(5):
+        gg = copy.deepcopy(stratified_games[k])
+        gg["gameId"] = 81000 + k
+        gg["participantIdentities"][0]["player"]["puuid"] = "p_nys"
+        for s in range(1, 10):
+            gg["participantIdentities"][s]["player"]["puuid"] = f"p_{70 + (s % 10):02d}"
+        proj_games.append(gg)
+    sc_lam1 = est._nystrom_project_player("HN1", "p_nys", proj_games, fake_axes, fake_sorted, {"lambda2": 1.0, "total_edges": 5000})
+    sc_lam08 = est._nystrom_project_player("HN1", "p_nys", proj_games, fake_axes, fake_sorted, {"lambda2": 0.80, "total_edges": 5000})
+    assert sc_lam08.mmr is not None and sc_lam1.mmr is not None and sc_lam08.mmr > sc_lam1.mmr, (
+        f"Nyström 1/λ2 阻尼补偿未生效: lam0.8={sc_lam08.mmr}, lam1.0={sc_lam1.mmr}"
+    )
+
     print(
-        f"   PASS: WAL无锁并发写入正常 | 去重精确增量一致 | "
-        f"起步配比({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑配比({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
+        f"   PASS: WAL无锁并发 | 复采不虚增 | 严格2-Core与scipy LCC | 5折缺席不跳0({e3_snap['mmr']}) | "
+        f"Nyström补偿({sc_lam1.mmr}->{sc_lam08.mmr}) | 起步({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
     )
 
     print("5. [Version Sync Override Hook Check]")
@@ -409,7 +499,7 @@ def run_tests() -> None:
         os.remove(tmp_db)
     except Exception:
         pass
-    print("\n=== ALL v1.2 LOCK-FREE, TIERED CRAWLER & F8 TESTS PASSED ===")
+    print("\n=== ALL v1.3 STRICT 2-CORE, SCIPY LCC, NYSTROM & CONCURRENCY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

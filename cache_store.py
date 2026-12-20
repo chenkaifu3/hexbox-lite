@@ -21,6 +21,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "haidou_cache.db")
+# 有效对局时间戳下界（2020-01-01 毫秒时间戳），彻底拒绝缺失时间戳 (0) 的异常对局
+MIN_VALID_TS_MS = 1_577_836_800_000
 
 
 def is_hex_aram_game(g: dict) -> bool:
@@ -37,7 +39,8 @@ def extract_hex_edge_from_game(g: dict) -> Optional[Tuple[int, int, Tuple[str, .
     if int(g.get("gameDuration") or 0) < 240:
         return None
     gid = int(g.get("gameId") or 0)
-    if not gid:
+    gc = int(g.get("gameCreation") or 0)
+    if not gid or gc < MIN_VALID_TS_MS:
         return None
     pid_to_pu: Dict[int, str] = {}
     for ident in g.get("participantIdentities") or []:
@@ -54,7 +57,7 @@ def extract_hex_edge_from_game(g: dict) -> Optional[Tuple[int, int, Tuple[str, .
             pu = pid_to_pu.get(int(part.get("participantId") or 0), "")
             if pu:
                 winners_set.add(pu)
-    return (gid, int(g.get("gameCreation") or 0), members, tuple(sorted(winners_set)))
+    return (gid, gc, members, tuple(sorted(winners_set)))
 
 
 @dataclass
@@ -297,8 +300,9 @@ class HaidouCacheDB:
         dedup: Dict[int, Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = {}
         for gid, gc, members, winners in edge_rows:
             igid = int(gid or 0)
-            if igid and len(members) >= 6 and igid not in dedup:
-                dedup[igid] = (igid, int(gc or 0), members, winners)
+            igc = int(gc or 0)
+            if igid and igc >= MIN_VALID_TS_MS and len(members) >= 6 and igid not in dedup:
+                dedup[igid] = (igid, igc, members, winners)
         if not dedup:
             return []
 
@@ -384,7 +388,7 @@ class HaidouCacheDB:
                 """
                 SELECT game_id, game_creation, members_csv, winners_csv
                 FROM hyperedges_v1
-                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                WHERE region = ? AND game_creation >= ?
                 ORDER BY game_id ASC
                 """,
                 (reg, int(cutoff_ms)),
@@ -410,7 +414,7 @@ class HaidouCacheDB:
             cur = conn.execute(
                 """
                 SELECT members_csv FROM hyperedges_v1
-                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                WHERE region = ? AND game_creation >= ?
                 """,
                 (reg, int(cutoff_ms)),
             )
@@ -437,7 +441,7 @@ class HaidouCacheDB:
         sql = (
             "SELECT game_id, game_creation, members_csv, winners_csv "
             "FROM hyperedges_v1 "
-            "WHERE region = ? AND (game_creation = 0 OR game_creation >= ?) "
+            "WHERE region = ? AND game_creation >= ? "
             "ORDER BY game_creation DESC, game_id DESC"
         )
         params: list = [reg, int(cutoff_ms)]
@@ -462,7 +466,7 @@ class HaidouCacheDB:
             self._conn.execute(
                 """
                 DELETE FROM hyperedges_v1
-                WHERE region = ? AND game_creation > 1000000000000 AND game_creation < ?
+                WHERE region = ? AND game_creation < ?
                 """,
                 (reg, int(cutoff_ms)),
             )
@@ -482,7 +486,7 @@ class HaidouCacheDB:
             cur = conn.execute(
                 """
                 SELECT members_csv FROM hyperedges_v1
-                WHERE region = ? AND (game_creation = 0 OR game_creation >= ?)
+                WHERE region = ? AND game_creation >= ?
                 """,
                 (reg, int(cutoff_ms)),
             )
@@ -507,24 +511,42 @@ class HaidouCacheDB:
         }
 
     # ---------------- 采集器断点与复采管理 ----------------
-    def mark_crawled_players(self, region: str, items: List[Tuple[str, int]]) -> None:
+    def mark_crawled_players(self, region: str, items: List[Tuple[str, int]]) -> int:
+        """写入或刷新已采玩家记录，精准返回本次真正新增入表的玩家数（避免复采虚增计数）"""
         if not items:
-            return
+            return 0
         reg = (region or "HN1").upper()
         now = int(time.time())
-        rows = [(reg, pu, now, int(cnt)) for pu, cnt in items if pu]
-        if not rows:
-            return
+        dedup: Dict[str, int] = {}
+        for pu, cnt in items:
+            if pu:
+                dedup[str(pu)] = int(cnt)
+        if not dedup:
+            return 0
+        pus = list(dedup.keys())
+        existing: Set[str] = set()
         with self._lock:
+            for i in range(0, len(pus), 200):
+                chunk = pus[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT puuid FROM crawled_players_v1 WHERE region = ? AND puuid IN ({placeholders})",
+                    [reg] + chunk,
+                ).fetchall()
+                for (epu,) in rows:
+                    existing.add(str(epu))
+            new_cnt = len(dedup) - len(existing)
+            payload = [(reg, pu, now, cnt) for pu, cnt in dedup.items()]
             self._conn.executemany(
                 """
                 INSERT OR REPLACE INTO crawled_players_v1
                 (region, puuid, last_crawled_at, games_found)
                 VALUES (?, ?, ?, ?)
                 """,
-                rows,
+                payload,
             )
             self._conn.commit()
+        return max(0, new_cnt)
 
     def get_recently_crawled(self, region: str, recrawl_sec: int = 259200) -> Set[str]:
         """默认 3 天内已采玩家暂不重复请求，3 天后自动进入复采池保持数据更新"""
