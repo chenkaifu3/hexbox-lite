@@ -18,7 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
+import json
 import math
+import os
 import statistics
 import threading
 import time
@@ -27,8 +29,10 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from cache_store import CachedHaidouScore, MIN_VALID_TS_MS, extract_hex_edge_from_game, is_hex_aram_game
-from data_loader import HexDataStore
+from data_loader import HexDataStore, LOCAL_UPDATES_DIR
 from lcu_client import GameSessionSnapshot, LcuConnector, RosterPlayer
+
+CALIBRATION_FILE = os.path.join(LOCAL_UPDATES_DIR, "hexdata_calibration.json")
 
 
 # ---------------- 固定分位刻度尺与 2800 斜率=100 平滑长尾双射 ----------------
@@ -87,6 +91,58 @@ def haidou_score_from_top_percent(top_pct: float) -> float:
             frac = 0.0 if k_hi == k_lo else (passed - k_lo) / (k_hi - k_lo)
             return _AV_SCORE[idx - 1] + frac * (_AV_SCORE[idx] - _AV_SCORE[idx - 1])
     return 0.0
+
+
+def _std_norm_cdf(z: float) -> float:
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _std_norm_ppf(prob: float) -> float:
+    """Acklam 高精度标准正态逆累积分布函数"""
+    min_p = 0.5 / _SERVER_POP_CAP
+    p = max(min_p, min(1.0 - min_p, float(prob)))
+    a = (-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+         1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00)
+    b = (-5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+         6.680131188771972e01, -1.328068155288572e01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+         -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00, 3.754408661907416e00)
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
+            (((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0
+        )
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q / (
+            ((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) / (
+        (((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0
+    )
+
+
+def score_to_latent_z(score: float) -> float:
+    return _std_norm_ppf(1.0 - haidou_top_percent(score) / 100.0)
+
+
+def latent_z_to_score(z: float) -> float:
+    return haidou_score_from_top_percent((1.0 - _std_norm_cdf(z)) * 100.0)
+
+
+@dataclass
+class ScaleCalibration:
+    """方案 A：官网真值标尺校准（未提供真值时 active=False，绝不硬编码主观偏移）"""
+    anchors: List[dict] = field(default_factory=list)
+    slope: float = 1.0
+    intercept: float = 0.0
+    matched_count: int = 0
+    active: bool = False
 
 
 def format_top_percent(score: Optional[int | float]) -> str:
@@ -782,6 +838,7 @@ class MmrEstimator:
         self._meta_cache: Dict[str, dict] = {}
         self._axes_cache: Dict[str, Dict[str, float]] = {}
         self._sorted_axes_np: Dict[str, np.ndarray] = {}
+        self._calib_cache: Dict[str, ScaleCalibration] = {}
 
     def _sync_lcu_augments_once(self) -> None:
         extra = self.lcu.fetch_cherry_augments_map()
@@ -793,6 +850,143 @@ class MmrEstimator:
             self._meta_cache.pop(reg, None)
             self._axes_cache.pop(reg, None)
             self._sorted_axes_np.pop(reg, None)
+            self._calib_cache.pop(reg, None)
+
+    # ---------------- 方案 A：官网真值标尺校准（零主观参数） ----------------
+    def _read_all_calibration_file(self) -> dict:
+        if not os.path.exists(CALIBRATION_FILE):
+            return {}
+        try:
+            with open(CALIBRATION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def load_calibration_anchors(self, region: str = "HN1") -> List[dict]:
+        reg = (region or "HN1").upper()
+        data = self._read_all_calibration_file()
+        raw = data.get(reg)
+        if not isinstance(raw, list):
+            return []
+        return [x for x in raw if isinstance(x, dict) and x.get("official_mmr")]
+
+    def save_calibration_anchors(self, region: str, anchors: List[dict]) -> ScaleCalibration:
+        reg = (region or "HN1").upper()
+        data = self._read_all_calibration_file()
+        cleaned = []
+        for x in anchors:
+            if not isinstance(x, dict):
+                continue
+            off = int(x.get("official_mmr") or 0)
+            pu = str(x.get("puuid") or "").strip()
+            nm = str(x.get("display_name") or "").strip()
+            if off > 0 and pu:
+                cleaned.append({"puuid": pu, "display_name": nm, "official_mmr": off})
+        data[reg] = cleaned
+        os.makedirs(LOCAL_UPDATES_DIR, exist_ok=True)
+        with open(CALIBRATION_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        with self._lock:
+            self._calib_cache.pop(reg, None)
+        # 切换标尺后清空临时投影缓存，避免新旧标尺混用
+        with self.lcu.cache_db._lock:
+            self.lcu.cache_db._conn.execute(
+                "DELETE FROM spectral_haidou_scores_v3 WHERE region = ?", (reg,)
+            )
+            self.lcu.cache_db._conn.commit()
+        return self._fit_scale_calibration(reg)
+
+    def get_scale_calibration(self, region: str = "HN1") -> ScaleCalibration:
+        reg = (region or "HN1").upper()
+        with self._lock:
+            cached = self._calib_cache.get(reg)
+            if cached is not None:
+                return cached
+        return self._fit_scale_calibration(reg)
+
+    def _fit_scale_calibration(self, reg: str) -> ScaleCalibration:
+        anchors = self.load_calibration_anchors(reg)
+        if not anchors:
+            cal = ScaleCalibration(anchors=[], slope=1.0, intercept=0.0, matched_count=0, active=False)
+            with self._lock:
+                self._calib_cache[reg] = cal
+            return cal
+
+        _meta, axes_map, sorted_axes = self._ensure_snapshot_loaded(reg)
+        pu_list = [str(a["puuid"]) for a in anchors if a.get("puuid")]
+        snap_hits = self.lcu.cache_db.get_snapshot_scores_batch(reg, pu_list)
+        z_local_list: List[float] = []
+        z_off_list: List[float] = []
+        for a in anchors:
+            pu = str(a["puuid"])
+            off_mmr = float(a["official_mmr"])
+            local_mmr: Optional[float] = None
+            sh = snap_hits.get(pu)
+            if sh and sh.get("mmr") is not None:
+                local_mmr = float(sh["mmr"])
+            elif pu in axes_map and sorted_axes.size > 0:
+                local_mmr = float(self._axis_val_to_mmr(sorted_axes, axes_map[pu]))
+            if local_mmr is not None:
+                z_local_list.append(score_to_latent_z(local_mmr))
+                z_off_list.append(score_to_latent_z(off_mmr))
+
+        m = len(z_local_list)
+        if m == 0:
+            cal = ScaleCalibration(anchors=anchors, slope=1.0, intercept=0.0, matched_count=0, active=False)
+        elif m == 1:
+            cal = ScaleCalibration(
+                anchors=anchors,
+                slope=1.0,
+                intercept=float(z_off_list[0] - z_local_list[0]),
+                matched_count=1,
+                active=True,
+            )
+        else:
+            zl = np.asarray(z_local_list, dtype=np.float64)
+            zo = np.asarray(z_off_list, dtype=np.float64)
+            mean_l = float(np.mean(zl))
+            mean_o = float(np.mean(zo))
+            var_l = float(np.mean((zl - mean_l) ** 2))
+            if var_l > 1e-4:
+                cov = float(np.mean((zl - mean_l) * (zo - mean_o)))
+                slope = cov / var_l
+                if slope <= 0.15:
+                    slope = 1.0
+            else:
+                slope = 1.0
+            intercept = mean_o - slope * mean_l
+            cal = ScaleCalibration(
+                anchors=anchors,
+                slope=float(slope),
+                intercept=float(intercept),
+                matched_count=m,
+                active=True,
+            )
+        with self._lock:
+            self._calib_cache[reg] = cal
+        return cal
+
+    def _apply_scale_calibration(self, reg: str, raw_mmr: Optional[int]) -> Optional[int]:
+        if raw_mmr is None:
+            return None
+        cal = self.get_scale_calibration(reg)
+        if not cal.active:
+            return int(raw_mmr)
+        z_cal = cal.slope * score_to_latent_z(float(raw_mmr)) + cal.intercept
+        return int(round(latent_z_to_score(z_cal)))
+
+    def _apply_interval_calibration(self, reg: str, lo: int, hi: int) -> Tuple[int, int]:
+        if hi <= 0:
+            return lo, hi
+        cal = self.get_scale_calibration(reg)
+        if not cal.active:
+            return lo, hi
+        c_lo = self._apply_scale_calibration(reg, max(1, lo))
+        c_hi = self._apply_scale_calibration(reg, max(1, hi))
+        n_lo = c_lo if c_lo is not None else lo
+        n_hi = c_hi if c_hi is not None else hi
+        return (min(n_lo, n_hi), max(n_lo, n_hi))
 
     def _ensure_snapshot_loaded(self, reg: str) -> Tuple[Optional[dict], Dict[str, float], np.ndarray]:
         with self._lock:
@@ -1032,7 +1226,11 @@ class MmrEstimator:
         total_e = int(meta.get("total_edges") or 0)
         lam2 = float(meta.get("lambda2") or 0.0)
         txt = f"{base} · 谱主轴 λ2={lam2:.3f}"
-        if total_e < _MIN_SNAPSHOT_EDGES_WARN:
+        reg_k = str(meta.get("region") or "HN1")
+        cal = self.get_scale_calibration(reg_k)
+        if cal.active:
+            txt += f" · 官网标尺已校准({cal.matched_count}点)"
+        elif total_e < _MIN_SNAPSHOT_EDGES_WARN:
             txt += f"（当前库仅{total_e}场，建议后台采集≥1.5万场覆盖全分段）"
         return txt
 
@@ -1158,9 +1356,21 @@ class MmrEstimator:
         sorted_axes: np.ndarray,
         force_refresh: bool = False,
     ) -> CachedHaidouScore:
-        """统一入口：冻结快照优先（0 分差恒定），新面孔走 Nyström 谱投影并版本锁定"""
+        """
+        统一入口：
+        - 若玩家在冻结快照内样本充足 (>=15 场) 或本次未拿到更多对局，直接复用冻结快照（0 分差恒定）；
+        - 若快照中仅有 <15 场抽样切片，而本次实时拿到更多近 30 天海斗对局 (>=5 场)，升级为本人完整对局 Nyström 投影降低同局方差；
+        - 所有输出分数统一经官网标尺校准（未配置校准点时原样输出无监督原始分）。
+        """
         snap_hit = self.lcu.cache_db.get_snapshot_scores_batch(reg, [puuid]).get(puuid)
-        if snap_hit and (snap_hit["games_count"] >= 3 or snap_hit["mmr"] is not None):
+        n_live = len(active_hex_games)
+        upgrade_to_live_proj = bool(
+            snap_hit
+            and snap_hit["games_count"] < 15
+            and n_live >= 5
+            and n_live > snap_hit["games_count"]
+        )
+        if snap_hit and not upgrade_to_live_proj and (snap_hit["games_count"] >= 3 or snap_hit["mmr"] is not None):
             total_e = int(meta.get("total_edges") or 0) if meta else 0
             if snap_hit["mmr"] is not None:
                 base_txt = f"冻结全服谱快照 ({total_e} 局 / 近30天 {snap_hit['games_count']} 局)"
@@ -1168,16 +1378,18 @@ class MmrEstimator:
                 base_txt = "整图 5 折重解抖动过大，暂不予给分"
             else:
                 base_txt = f"近30天活跃海斗仅 {snap_hit['games_count']} 场（需至少3场才予估算）"
+            c_mmr = self._apply_scale_calibration(reg, snap_hit["mmr"])
+            c_lo, c_hi = self._apply_interval_calibration(reg, snap_hit["ci_low"], snap_hit["ci_high"])
             return CachedHaidouScore(
                 region=reg,
                 puuid=puuid,
                 display_name=display_name,
-                mmr=snap_hit["mmr"],
-                ci_low=snap_hit["ci_low"],
-                ci_high=snap_hit["ci_high"],
+                mmr=c_mmr,
+                ci_low=c_lo,
+                ci_high=c_hi,
                 confidence_label=snap_hit["confidence_label"],
                 source_text=self._build_source_note(base_txt, meta),
-                games_count=max(snap_hit["games_count"], len(active_hex_games)),
+                games_count=max(snap_hit["games_count"], n_live),
                 latest_game_id=self._latest_gid(active_hex_games),
                 is_full_profile=True,
             )
@@ -1189,6 +1401,8 @@ class MmrEstimator:
                 return locked
 
         proj = self._nystrom_project_player(reg, puuid, active_hex_games, axes_map, sorted_axes, meta)
+        proj.mmr = self._apply_scale_calibration(reg, proj.mmr)
+        proj.ci_low, proj.ci_high = self._apply_interval_calibration(reg, proj.ci_low, proj.ci_high)
         proj.display_name = display_name
         self.lcu.cache_db.put_spectral_score(proj)
         return proj
@@ -1621,20 +1835,21 @@ class MmrEstimator:
         unified_mmr: Dict[str, Optional[int]] = {}
         official_set: Set[str] = set()
         for pu in pu_list:
+            p_ent = proj_batch.get(pu)
             s_ent = snap_batch.get(pu)
+            if p_ent is not None and p_ent.mmr is not None:
+                # 已做过本人完整对局 Nyström 投影锁定（含校准）的节点优先沿用，确保与主页 0 分差
+                unified_mmr[pu] = p_ent.mmr
+                official_set.add(pu)
+                continue
             if s_ent is not None:
                 if s_ent["mmr"] is not None:
-                    unified_mmr[pu] = s_ent["mmr"]
+                    unified_mmr[pu] = self._apply_scale_calibration(reg, s_ent["mmr"])
                     official_set.add(pu)
                 elif s_ent["games_count"] >= 3:
                     unified_mmr[pu] = None
                 continue
-            p_ent = proj_batch.get(pu)
-            if p_ent is not None and p_ent.mmr is not None:
-                unified_mmr[pu] = p_ent.mmr
-                official_set.add(pu)
-            elif pu in axes_map and sorted_axes.size > 0:
-                # 快照里有轴但不足 3 场的边缘玩家：标为无正式分，不强行编造
+            if pu in axes_map and sorted_axes.size > 0:
                 unified_mmr[pu] = None
 
         if puuid:

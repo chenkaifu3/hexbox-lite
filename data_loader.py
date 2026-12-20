@@ -192,12 +192,34 @@ HERO_NICKNAME_MAP: Dict[str, str] = {
 }
 
 
+# 统一三档样本门槛：不足 837 为低样本(仅观察)，837–3,346 为中样本(可推荐)，>= 3,347 为高置信
+SAMPLE_MIN_RECOMMEND = 837
+SAMPLE_HIGH_CONF = 3347
+
+
+def classify_sample_tier(games: int) -> Tuple[str, bool, bool]:
+    """返回 (样本档位文案, 是否可进入推荐, 是否高置信)"""
+    g = int(games or 0)
+    if g <= 0:
+        return "未标场次", True, False
+    if g < SAMPLE_MIN_RECOMMEND:
+        return "低样本(仅观察)", False, False
+    if g <= SAMPLE_HIGH_CONF - 1:
+        return "中样本", True, False
+    return "高置信", True, True
+
+
 @dataclass
 class AugmentInfo:
     id: str
     name: str
     rarity: str  # "白银" | "黄金" | "棱彩"
     tier: int    # 1 ~ 5 (1最强，5最弱)
+    games: int = 0
+    wins: int = 0
+    sample_tier: str = "未标场次"
+    can_recommend: bool = True
+    is_high_conf: bool = False
 
 
 @dataclass
@@ -211,6 +233,11 @@ class HeroInfo:
     dpm: float = 2000.0
     phys_ratio: float = 0.5
     magic_ratio: float = 0.5
+    games: int = 0
+    wins: int = 0
+    sample_tier: str = "未标场次"
+    can_recommend: bool = True
+    is_high_conf: bool = False
     starter_items: List[str] = field(default_factory=list)
     core_items: List[str] = field(default_factory=list)
     core_item_ids: List[str] = field(default_factory=list)
@@ -291,6 +318,9 @@ class HexDataStore:
             dmg = hero_damage.get(hid, {})
             wr = float(st.get("win_rate", 0.50))
             pr = float(st.get("pick_rate", 0.05))
+            g_cnt = int(st.get("games") or 0)
+            w_cnt = int(st.get("wins") or 0)
+            s_tier, can_rec, hi_conf = classify_sample_tier(g_cnt)
             t_grade, s_score = calc_hero_tier_and_score(wr, pr)
             info = HeroInfo(
                 id=hid,
@@ -302,6 +332,11 @@ class HexDataStore:
                 dpm=float(dmg.get("damagePerMinute", 2100.0)),
                 phys_ratio=float(dmg.get("physical", 0.45)),
                 magic_ratio=float(dmg.get("magic", 0.45)),
+                games=g_cnt,
+                wins=w_cnt,
+                sample_tier=s_tier,
+                can_recommend=can_rec,
+                is_high_conf=hi_conf,
             )
             self.heroes_by_id[hid] = info
             self.heroes_by_name[hname] = info
@@ -320,11 +355,19 @@ class HexDataStore:
         for idx, a in enumerate(augments):
             name = a["augment_name"]
             aid = aug_id_map.get(name, f"local_{idx}")
+            ag_cnt = int(a.get("games") or 0)
+            aw_cnt = int(a.get("wins") or 0)
+            as_tier, a_can_rec, a_hi_conf = classify_sample_tier(ag_cnt)
             info = AugmentInfo(
                 id=aid,
                 name=name,
                 rarity=a.get("rarity", "黄金"),
                 tier=int(a.get("tier", 3)),
+                games=ag_cnt,
+                wins=aw_cnt,
+                sample_tier=as_tier,
+                can_recommend=a_can_rec,
+                is_high_conf=a_hi_conf,
             )
             self.augments_by_name[name] = info
             self.augments_by_id[aid] = info
@@ -393,10 +436,17 @@ class HexDataStore:
                     hero.tier_grade, hero.strength_score = calc_hero_tier_and_score(
                         hero.win_rate, hero.pick_rate
                     )
+                if "games" in ch or "wins" in ch:
+                    hero.games = int(ch.get("games", hero.games) or 0)
+                    hero.wins = int(ch.get("wins", hero.wins) or 0)
+                    hero.sample_tier, hero.can_recommend, hero.is_high_conf = classify_sample_tier(hero.games)
             else:
                 disp_name = name or title or f"英雄#{hid}"
                 wr = float(ch.get("win_rate", 0.50))
                 pr = float(ch.get("pick_rate", 0.02))
+                g_cnt = int(ch.get("games") or 0)
+                w_cnt = int(ch.get("wins") or 0)
+                s_tier, can_rec, hi_conf = classify_sample_tier(g_cnt)
                 tg, sc = calc_hero_tier_and_score(wr, pr)
                 hero = HeroInfo(
                     id=hid,
@@ -405,6 +455,11 @@ class HexDataStore:
                     pick_rate=pr,
                     tier_grade=tg,
                     strength_score=sc,
+                    games=g_cnt,
+                    wins=w_cnt,
+                    sample_tier=s_tier,
+                    can_recommend=can_rec,
+                    is_high_conf=hi_conf,
                 )
                 self.heroes_by_id[hid] = hero
                 self.heroes_by_name[disp_name] = hero

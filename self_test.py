@@ -27,12 +27,13 @@ import time
 from unittest.mock import MagicMock
 
 from cache_store import HaidouCacheDB, extract_hex_edge_from_game
-from data_loader import HexDataStore, LOCAL_UPDATES_DIR
+from data_loader import HexDataStore, LOCAL_UPDATES_DIR, classify_sample_tier
 from hn1_crawler import Hn1HexCrawler, _TieredFrontier
 from ocr_watcher import LocalAugmentOcr
 from reco_engine import AugmentRecoEngine
 from lcu_client import GameSessionSnapshot, LcuConnector, RosterPlayer
 from mmr_estimator import (
+    CALIBRATION_FILE,
     MmrEstimator,
     _compute_lcc_int,
     _solve_sparse_2core_int,
@@ -443,7 +444,77 @@ def run_tests() -> None:
         f"Nyström补偿({sc_lam1.mmr}->{sc_lam08.mmr}) | 起步({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
     )
 
-    print("5. [Version Sync Override Hook Check]")
+    print("5. [v1.4 Sample Tier (837 / 3,347), Scheme A Official Calibration & Live-Proj Upgrade Check]")
+    assert classify_sample_tier(836) == ("低样本(仅观察)", False, False)
+    assert classify_sample_tier(837) == ("中样本", True, False)
+    assert classify_sample_tier(3346) == ("中样本", True, False)
+    assert classify_sample_tier(3347) == ("高置信", True, True)
+    ashe = store.resolve_hero("寒冰射手")
+    assert ashe is not None and ashe.games > 3347 and ashe.wins > 0 and ashe.is_high_conf
+
+    # 验证低样本 (<837) 海克斯在选牌引擎中不进入推荐且不抢占 is_best
+    reco_t = AugmentRecoEngine(store)
+    aug_names = list(store.augments_by_name.keys())[:2]
+    low_aug = store.augments_by_name[aug_names[0]]
+    mid_aug = store.augments_by_name[aug_names[1]]
+    saved_a = (low_aug.tier, low_aug.games, low_aug.sample_tier, low_aug.can_recommend, low_aug.is_high_conf)
+    saved_b = (mid_aug.tier, mid_aug.games, mid_aug.sample_tier, mid_aug.can_recommend, mid_aug.is_high_conf)
+    try:
+        low_aug.tier, low_aug.games = 1, 500
+        low_aug.sample_tier, low_aug.can_recommend, low_aug.is_high_conf = classify_sample_tier(500)
+        mid_aug.tier, mid_aug.games = 3, 1200
+        mid_aug.sample_tier, mid_aug.can_recommend, mid_aug.is_high_conf = classify_sample_tier(1200)
+        evs = reco_t.evaluate_cards([low_aug.name, mid_aug.name])
+        assert evs[0].is_low_sample and evs[0].grade == "低样本(仅观察)" and not evs[0].is_best
+        assert (not evs[1].is_low_sample) and evs[1].is_best
+    finally:
+        low_aug.tier, low_aug.games, low_aug.sample_tier, low_aug.can_recommend, low_aug.is_high_conf = saved_a
+        mid_aug.tier, mid_aug.games, mid_aug.sample_tier, mid_aug.can_recommend, mid_aug.is_high_conf = saved_b
+
+    # 验证方案 A 官网真值标尺校准（零主观参数：未配置时不偏移，配置后严格保序对齐）
+    had_cal = os.path.exists(CALIBRATION_FILE)
+    cal_backup = open(CALIBRATION_FILE, "rb").read() if had_cal else None
+    try:
+        if os.path.exists(CALIBRATION_FILE):
+            os.remove(CALIBRATION_FILE)
+        est._calib_cache.clear()
+        cal_empty = est.get_scale_calibration("HN1")
+        assert not cal_empty.active and cal_empty.slope == 1.0 and cal_empty.intercept == 0.0
+        raw_high = est.analyze_player_profile("p_70", "p_70#HN1").estimate.estimated_mmr
+        raw_low = est.analyze_player_profile("p_05", "p_05#HN1").estimate.estimated_mmr
+
+        cal_on = est.save_calibration_anchors("HN1", [
+            {"puuid": "p_05", "display_name": "p_05#HN1", "official_mmr": 1200},
+            {"puuid": "p_70", "display_name": "p_70#HN1", "official_mmr": 2700},
+        ])
+        assert cal_on.active and cal_on.matched_count == 2
+        ch = est.analyze_player_profile("p_70", "p_70#HN1").estimate.estimated_mmr
+        cl = est.analyze_player_profile("p_05", "p_05#HN1").estimate.estimated_mmr
+        assert ch is not None and cl is not None and abs(ch - 2700) <= 20 and abs(cl - 1200) <= 20 and ch > cl
+        est.save_calibration_anchors("HN1", [])
+        restored_high = est.analyze_player_profile("p_70", "p_70#HN1").estimate.estimated_mmr
+        assert restored_high == raw_high
+        print(f"   PASS: 三档门槛(837/3347)生效 | 低样本不进推荐 | 方案A校准({raw_low},{raw_high})->({cl},{ch})并可一键复原({restored_high})")
+    finally:
+        if had_cal and cal_backup is not None:
+            with open(CALIBRATION_FILE, "wb") as f:
+                f.write(cal_backup)
+        elif os.path.exists(CALIBRATION_FILE):
+            os.remove(CALIBRATION_FILE)
+        est._calib_cache.clear()
+
+    # 验证低样本快照 (<15场) 在实时拿到更多本人对局时自动升级为完整对局 Nyström 投影
+    with cache_db._lock:
+        cache_db._conn.execute(
+            "INSERT OR REPLACE INTO spectral_snapshot_v1 (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("HN1", "p_newcomer", 0.0, 1367, 1100, 1600, "较少", 3, int(time.time())),
+        )
+        cache_db._conn.commit()
+    cache_db.invalidate_player("HN1", "p_newcomer")
+    prof_up = est.analyze_player_profile("p_newcomer", "新面孔#HN1")
+    assert prof_up.estimate.estimated_mmr is not None and "Nyström" in prof_up.estimate.anchor_source
+
+    print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
     had_backup = os.path.exists(backup_path)
     backup_bytes = open(backup_path, "rb").read() if had_backup else None
@@ -469,7 +540,7 @@ def run_tests() -> None:
             os.remove(backup_path)
         store.reload_all()
 
-    print("6. [UI Smoke & F8 Manual Toggle Independence Check]")
+    print("7. [UI Smoke & F8 Manual Toggle Independence Check]")
     setup_high_dpi()
     ocr = LocalAugmentOcr(store)
     reco = AugmentRecoEngine(store)
@@ -499,7 +570,7 @@ def run_tests() -> None:
         os.remove(tmp_db)
     except Exception:
         pass
-    print("\n=== ALL v1.3 STRICT 2-CORE, SCIPY LCC, NYSTROM & CONCURRENCY TESTS PASSED ===")
+    print("\n=== ALL v1.4 SAMPLE TIER, SCHEME A CALIBRATION & CONCURRENCY TESTS PASSED ===")
 
 
 if __name__ == "__main__":

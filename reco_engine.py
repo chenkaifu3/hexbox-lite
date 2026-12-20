@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
-from data_loader import AugmentInfo, HeroInfo, HexDataStore
+from data_loader import AugmentInfo, HeroInfo, HexDataStore, SAMPLE_MIN_RECOMMEND
 from synergy_rules import (
     build_hero_traits,
     evaluate_augment_hero_fit,
@@ -43,6 +43,10 @@ class CardEvaluation:
     stage_delta: float = 0.0
     matchup_delta: float = 0.0
     synergy_delta: float = 0.0
+    games: int = 0
+    sample_tier: str = ""
+    is_low_sample: bool = False
+    is_high_conf: bool = False
     reasons: List[str] = field(default_factory=list)
 
 
@@ -190,7 +194,15 @@ class AugmentRecoEngine:
             raw_total = base_score + hero_delta + stage_delta + matchup_delta + synergy_delta
             final_score = round(max(5.0, min(99.5, raw_total)), 1)
 
-            if final_score >= 86.0:
+            a_games = aug_info.games if aug_info else 0
+            a_tier_lbl = aug_info.sample_tier if aug_info else "未标场次"
+            a_is_low = bool(aug_info and 0 < aug_info.games < SAMPLE_MIN_RECOMMEND)
+            a_is_high = bool(aug_info and aug_info.is_high_conf)
+
+            if a_is_low:
+                grade = "低样本(仅观察)"
+                reasons.insert(0, f"低样本({a_games}场<{SAMPLE_MIN_RECOMMEND})，仅作观察线索，不进入推荐")
+            elif final_score >= 86.0:
                 grade = "T0 必拿"
             elif final_score >= 76.0:
                 grade = "T1 强推"
@@ -214,12 +226,18 @@ class AugmentRecoEngine:
                     stage_delta=round(stage_delta, 1),
                     matchup_delta=round(matchup_delta, 1),
                     synergy_delta=round(synergy_delta, 1),
+                    games=a_games,
+                    sample_tier=a_tier_lbl,
+                    is_low_sample=a_is_low,
+                    is_high_conf=a_is_high,
                     reasons=reasons[:3],
                 )
             )
 
         if results:
-            best = max(results, key=lambda r: r.final_score)
-            best.is_best = True
+            eligible = [r for r in results if not r.is_low_sample]
+            if eligible:
+                best = max(eligible, key=lambda r: r.final_score)
+                best.is_best = True
 
         return results

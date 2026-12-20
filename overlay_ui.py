@@ -27,6 +27,7 @@ from PyQt5.QtGui import QBrush, QColor, QCursor, QFont
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -36,6 +37,7 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -76,6 +78,14 @@ VK_LBUTTON = 0x01
 
 # 清理底层引擎理由字符串中的花哨符号，保持极简纯文字阅读感
 _SYMBOL_STRIP_RE = re.compile(r"[⚡🎯⏳★]+\s*")
+
+
+def _fmt_sample_count(games: int) -> str:
+    if games >= 10000:
+        return f"{games / 10000:.1f}万场"
+    if games > 0:
+        return f"{games:,}场"
+    return ""
 
 
 def clean_reason_text(s: str) -> str:
@@ -212,11 +222,15 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
         mb_lay.setSpacing(3)
 
         if my_hero:
-            col = "#DFC184" if my_hero.tier_grade in ("T0", "T1") else "#F3F4F6"
+            is_low = not my_hero.can_recommend
+            col = "#9CA3AF" if is_low else ("#DFC184" if my_hero.tier_grade in ("T0", "T1") else "#F3F4F6")
+            g_str = _fmt_sample_count(my_hero.games)
+            tier_tag = f" · {my_hero.sample_tier}" if my_hero.games > 0 else ""
+            g_part = f" ({g_str}{tier_tag})" if g_str else ""
             mb_lay.addWidget(
                 make_shadow_label(
-                    f"当前英雄：{my_hero.name}   [{my_hero.tier_grade} · {my_hero.strength_score:.0f}分]   胜率 {my_hero.win_rate:.1%}",
-                    f"font-size: 10.5pt; font-weight: bold; color: {col};",
+                    f"当前英雄：{my_hero.name}   [{my_hero.tier_grade} · {my_hero.strength_score:.0f}分]   胜率 {my_hero.win_rate:.1%}{g_part}",
+                    f"font-size: 10.3pt; font-weight: bold; color: {col};",
                     word_wrap=True,
                 )
             )
@@ -244,7 +258,8 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
                 pool_ids.append(cid)
 
         pool_heroes = [h for cid in pool_ids if (h := self.store.resolve_hero(cid)) is not None]
-        pool_heroes.sort(key=lambda h: h.strength_score, reverse=True)
+        # 严格优先将可推荐英雄 (>=837场) 排在低样本 (<837场) 前面
+        pool_heroes.sort(key=lambda h: (1 if h.can_recommend else 0, h.strength_score), reverse=True)
 
         if pool_heroes:
             bench_box = QFrame()
@@ -255,18 +270,26 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
 
             bb_lay.addWidget(
                 make_shadow_label(
-                    f"可选池 / 替补席排行 ({len(pool_heroes)})",
-                    "font-size: 9.2pt; font-weight: bold; color: #9CA3AF;",
+                    f"可选池 / 替补席排行 ({len(pool_heroes)}) · 推荐≥837场 / 高置信≥3,347场",
+                    "font-size: 9pt; font-weight: bold; color: #9CA3AF;",
                 )
             )
             for bh in pool_heroes[:10]:
-                is_top = bh.tier_grade in ("T0", "T1")
-                bcol = "#DFC184" if is_top else ("#9CA3AF" if bh.tier_grade == "T5" else "#F3F4F6")
-                tip = "  [优先]" if is_top else ""
+                is_low = not bh.can_recommend
+                is_top = (not is_low) and (bh.tier_grade in ("T0", "T1"))
+                bcol = "#9CA3AF" if (is_low or bh.tier_grade == "T5") else ("#DFC184" if is_top else "#F3F4F6")
+                if is_low:
+                    tip = f"  [低样本·仅观察 {_fmt_sample_count(bh.games)}]"
+                elif is_top:
+                    tip = "  [高置信优先]" if bh.is_high_conf else "  [优先]"
+                elif bh.is_high_conf:
+                    tip = "  [高置信]"
+                else:
+                    tip = ""
                 bb_lay.addWidget(
                     make_shadow_label(
                         f"{bh.tier_grade} ({bh.strength_score:.0f}分)  {bh.name}   {bh.win_rate:.1%}{tip}",
-                        f"font-size: 9.3pt; font-weight: {'bold' if is_top else 'normal'}; color: {bcol};",
+                        f"font-size: 9.2pt; font-weight: {'bold' if is_top else 'normal'}; color: {bcol};",
                     )
                 )
             self.root_lay.addWidget(bench_box)
@@ -314,6 +337,13 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
                     )
                 )
             self.root_lay.addWidget(team_box)
+
+        self.root_lay.addWidget(
+            make_shadow_label(
+                "当前为艾欧尼亚抽样样本 · 进入推荐需 ≥837 场，高置信需 ≥3,347 场",
+                "font-size: 8.2pt; color: #9CA3AF;",
+            )
+        )
 
         self.adjustSize()
         self.sync_to_client_window()
@@ -387,12 +417,12 @@ class AugmentOverlayWindow(ClickThroughHudBase):
         hname = my_hero.name if my_hero else "当前英雄"
         picked_str = " / ".join(picked_augments) if picked_augments else "无"
         self.header_lbl.setText(
-            f"{hname} · 第{stage}轮选牌  (已选: {picked_str}  |  点卡自动记录 或 Alt+1/2/3)"
+            f"{hname} · 第{stage}轮选牌  (已选: {picked_str}  |  抽样样本·推荐≥837场  |  Alt+1/2/3)"
         )
 
         for ev in evals:
             col_box = QFrame()
-            top_bdr = "border-top: 2px solid #DFC184;" if ev.is_best else "border: none;"
+            top_bdr = "border-top: 2px solid #DFC184;" if (ev.is_best and not ev.is_low_sample) else "border: none;"
             col_box.setStyleSheet(
                 f"QFrame {{ background: rgba(10, 13, 18, 68); border-radius: 6px; {top_bdr} }}"
             )
@@ -400,8 +430,12 @@ class AugmentOverlayWindow(ClickThroughHudBase):
             cl.setContentsMargins(10, 7, 10, 7)
             cl.setSpacing(3)
 
-            sc_col = "#DFC184" if ev.is_best else ("#E07A7A" if ev.final_score < 50 else "#F3F4F6")
-            best_tag = "[推荐] " if ev.is_best else ""
+            if ev.is_low_sample:
+                sc_col = "#9CA3AF"
+                best_tag = ""
+            else:
+                sc_col = "#DFC184" if ev.is_best else ("#E07A7A" if ev.final_score < 50 else "#F3F4F6")
+                best_tag = "[推荐] " if ev.is_best else ""
             cl.addWidget(
                 make_shadow_label(
                     f"{best_tag}{ev.final_score:.1f}分  ({ev.grade})",
@@ -409,11 +443,12 @@ class AugmentOverlayWindow(ClickThroughHudBase):
                 )
             )
 
+            sample_note = f"  · {_fmt_sample_count(ev.games)}({ev.sample_tier})" if ev.games > 0 else ""
             slot_key = f"Alt+{ev.slot_index + 1}"
             cl.addWidget(
                 make_shadow_label(
-                    f"{ev.augment_name}  [{slot_key}]",
-                    "font-size: 10pt; font-weight: bold; color: #FFFFFF;",
+                    f"{ev.augment_name}  [{slot_key}]{sample_note}",
+                    "font-size: 9.8pt; font-weight: bold; color: #FFFFFF;",
                     word_wrap=True,
                 )
             )
@@ -1027,6 +1062,17 @@ class MainControlWindow(QMainWindow):
         )
         self.btn_sync_ver.clicked.connect(self._on_sync_version_clicked)
         pb_lay.addWidget(self.btn_sync_ver)
+
+        self.btn_calib = QPushButton("官网标尺校准")
+        self.btn_calib.setObjectName("SecondaryBtn")
+        self.btn_calib.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_calib.setStyleSheet(
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
+            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        self.btn_calib.clicked.connect(self._on_open_calibration_dialog)
+        pb_lay.addWidget(self.btn_calib)
         root.addWidget(pool_bar)
 
         # 3. 隐藏分查询与总览面板
@@ -1343,6 +1389,106 @@ class MainControlWindow(QMainWindow):
         self.btn_sync_ver.setEnabled(True)
         self.btn_sync_ver.setText("同步游戏版本")
         self._refresh_pool_status_label(msg)
+
+    def _on_open_calibration_dialog(self) -> None:
+        """方案 A：极简官网真值标尺校准弹窗（零排位分、零主观硬编码参数）"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("官网标尺校准（方案 A · 零排位分）")
+        dlg.setMinimumWidth(520)
+        dlg.setStyleSheet(
+            "QDialog { background-color: #121418; color: #D1D5DB; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #D1D5DB; font-size: 9.4pt; }"
+            "QPlainTextEdit { background-color: #181B21; color: #E5E7EB; border: 1px solid #2E3440; border-radius: 6px; padding: 8px; font-size: 9.6pt; }"
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; border-radius: 5px; padding: 6px 14px; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        cal = self.estimator.get_scale_calibration("HN1")
+        st_txt = (
+            f"当前状态：已生效（命中 {cal.matched_count} 个官网锚点 · 斜率 {cal.slope:.3f}）"
+            if cal.active
+            else "当前状态：未校准（严格输出原始纯无监督谱分解分）"
+        )
+        lay.addWidget(QLabel(
+            "输入 2~5 个在 hexdata.com.cn 官网查到的艾欧尼亚(HN1)玩家名与海斗分，每行一条。\n"
+            "格式：游戏名#编号 2350（或 玩家名 2350，绝不使用任何排位段位分）。\n" + st_txt
+        ))
+
+        editor = QPlainTextEdit()
+        existing = self.estimator.load_calibration_anchors("HN1")
+        if existing:
+            editor.setPlainText("\n".join(f"{a.get('display_name', '')} {a.get('official_mmr', '')}" for a in existing))
+        editor.setPlaceholderText("示例：\n玩家甲#12345 2420\n玩家乙#67890 1760")
+        lay.addWidget(editor, 1)
+
+        msg_lbl = QLabel("")
+        msg_lbl.setStyleSheet("color: #9CA3AF; font-size: 8.8pt;")
+        lay.addWidget(msg_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_clear = QPushButton("清空校准")
+        btn_save = QPushButton("保存并应用")
+        btn_save.setStyleSheet("background-color: #2D5A8E; color: #F0F4F8; border: none; border-radius: 5px; padding: 6px 16px; font-weight: bold;")
+        btn_cancel = QPushButton("关闭")
+        btn_row.addWidget(btn_clear)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        lay.addLayout(btn_row)
+
+        def _do_clear():
+            self.estimator.save_calibration_anchors("HN1", [])
+            self._refresh_pool_status_label("已清空官网标尺校准，恢复原始无监督谱分解分")
+            dlg.accept()
+            if self.current_analysis:
+                self.trigger_profile_query(
+                    self.current_analysis.display_name, puuid=self.current_analysis.puuid, force_refresh=False
+                )
+
+        def _do_save():
+            lines = [ln.strip() for ln in editor.toPlainText().splitlines() if ln.strip()]
+            parsed = []
+            errors = []
+            for ln in lines:
+                parts = ln.replace(",", " ").replace("，", " ").replace("\t", " ").split()
+                if len(parts) < 2:
+                    errors.append(f"格式无效：{ln}")
+                    continue
+                score_str = parts[-1]
+                name_str = " ".join(parts[:-1]).strip()
+                if not score_str.isdigit():
+                    errors.append(f"分数不是整数：{ln}")
+                    continue
+                info = self.lcu.lookup_player_by_name(name_str)
+                if not info or not info.get("puuid"):
+                    errors.append(f"未找到玩家 ID（请先连客户端或先查过一次该玩家）：{name_str}")
+                    continue
+                parsed.append({
+                    "puuid": info["puuid"],
+                    "display_name": info["display_name"],
+                    "official_mmr": int(score_str),
+                })
+            if errors:
+                msg_lbl.setText("；".join(errors[:2]))
+                return
+            new_cal = self.estimator.save_calibration_anchors("HN1", parsed)
+            if new_cal.active:
+                self._refresh_pool_status_label(f"官网标尺已校准（命中 {new_cal.matched_count} 点）")
+                dlg.accept()
+                if self.current_analysis:
+                    self.trigger_profile_query(
+                        self.current_analysis.display_name, puuid=self.current_analysis.puuid, force_refresh=False
+                    )
+            else:
+                msg_lbl.setText("已保存，但这些玩家暂未出现在当前本地快照中，请先采集或重建快照后再查。")
+
+        btn_clear.clicked.connect(_do_clear)
+        btn_save.clicked.connect(_do_save)
+        btn_cancel.clicked.connect(dlg.reject)
+        dlg.exec_()
 
     # ---------------- 隐藏分查询与极简战绩渲染 ----------------
     def on_search_clicked(self) -> None:
