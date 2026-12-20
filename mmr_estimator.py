@@ -45,6 +45,8 @@ _TAIL_P = 7.0 / 3.0
 _SERVER_POP_CAP = 1_000_000.0
 _ACTIVE_WINDOW_MS = 30 * 24 * 3600 * 1000
 _MIN_SNAPSHOT_EDGES_WARN = 3000
+_PARTY_DECOUPLE_ALPHA = 0.45
+_PARTY_SMOOTH_PRIOR = 3.0
 
 
 def haidou_top_percent(score: float) -> float:
@@ -839,7 +841,7 @@ def _solve_party_corrected_axis(
     seed: int = 42,
     num_iters: int = 80,
     tol: float = 1e-4,
-    decouple_alpha: float = 0.45,
+    decouple_alpha: float = _PARTY_DECOUPLE_ALPHA,
 ) -> Tuple[np.ndarray, float]:
     """
     全图组队修正谱主轴（经 100 万场 + 7,434 人单排自洽性与 8 点官网 LOOCV 双重实证）：
@@ -948,7 +950,9 @@ def _solve_party_corrected_axis(
             np.add.at(acc2, tw[:, c], w_iw[:, c] * wt[:, c])
             np.add.at(acc2, tl[:, c], l_iw[:, c] * lt[:, c])
         x_dec = np.zeros(n_players, dtype=np.float64)
-        x_dec[has_5v5] = (acc2[has_5v5] + 3.0 * x[has_5v5]) / (deg_iw[has_5v5] + 3.0)
+        x_dec[has_5v5] = (acc2[has_5v5] + _PARTY_SMOOTH_PRIOR * x[has_5v5]) / (
+            deg_iw[has_5v5] + _PARTY_SMOOTH_PRIOR
+        )
 
         mu2 = float(np.mean(x_dec[norm_mask]))
         sd2 = float(np.std(x_dec[norm_mask]))
@@ -1741,26 +1745,96 @@ class MmrEstimator:
                         peer_puuids.append(spu)
             anchor_map = self.lcu.cache_db.get_snapshot_anchors_batch(reg, peer_puuids, min_games=3)
 
-        # 识别频繁开黑好友（共玩 >=3 场），同局降权至 0.3，防止低分抱大腿被直接拉成高分
-        premade_friends, _, _ = self._find_frequent_allies(puuid, active_hex_games, min_coplay=3)
+        # 识别固定开黑好友（对齐全图主模型口径：同队共玩 >=3 场且同队占比 >=85%）
+        premade_friends, _, _ = self._find_frequent_allies(
+            puuid, active_hex_games, min_coplay=3, min_same_ratio=0.85
+        )
 
-        game_projs: List[float] = []
+        alpha = _PARTY_DECOUPLE_ALPHA
+        game_s1: List[float] = []
+        game_s2: List[float] = []
+        game_ws: List[float] = []
+
         for g in active_hex_games:
             pmap = self._extract_game_puuid_map(g)
-            w_sum = 0.0
-            wx_sum = 0.0
-            for spu, _ in pmap.values():
-                if not spu or spu == puuid or spu not in anchor_map:
-                    continue
-                ax_u, _g_u, _ci_w = anchor_map[spu]
-                # 经 4,000 人盲测实证：锚点等权 + 开黑好友 × 0.30 误差最低且零高分偏置（已移除 min(g,20)/ci^2）
-                w_u = 0.30 if spu in premade_friends else 1.0
-                w_sum += w_u
-                wx_sum += w_u * ax_u
-            if w_sum > 1e-9:
-                game_projs.append(wx_sum / w_sum)
+            parts = g.get("participants", []) or []
 
-        if not game_projs:
+            # 解析红蓝分队，定位目标玩家所在阵营
+            pid_to_tid: Dict[int, int] = {}
+            my_tid: Optional[int] = None
+            for part in parts:
+                pid = int(part.get("participantId") or 0)
+                tid = part.get("teamId")
+                if pid and tid is not None:
+                    tid_i = int(tid)
+                    pid_to_tid[pid] = tid_i
+                    spu, _ = pmap.get(pid, ("", ""))
+                    if spu == puuid:
+                        my_tid = tid_i
+
+            if my_tid is not None:
+                ally_pm_cnt = 0
+                ally_pub_ax: List[float] = []
+                ally_all_ax: List[float] = []
+                opp_ax: List[float] = []
+                for pid, (spu, _) in pmap.items():
+                    if not spu or spu == puuid:
+                        continue
+                    tid_i = pid_to_tid.get(pid)
+                    is_ally = tid_i == my_tid
+                    if is_ally:
+                        is_pm = spu in premade_friends
+                        if is_pm:
+                            ally_pm_cnt += 1
+                        if spu in anchor_map:
+                            ax_u = anchor_map[spu][0]
+                            ally_all_ax.append(ax_u)
+                            if not is_pm:
+                                ally_pub_ax.append(ax_u)
+                    else:
+                        if spu in anchor_map:
+                            opp_ax.append(anchor_map[spu][0])
+
+                # 阶段 1：彻底剔除同车队成员（权重=0），仅用同局非同车队锚点均值
+                non_party_ax = opp_ax + ally_pub_ax
+                if not non_party_ax:
+                    continue
+                k_party = min(5, 1 + ally_pm_cnt)
+                y_s1 = float(sum(non_party_ax)) / float(len(non_party_ax))
+
+                # 阶段 2：5v5 队均残差解耦（与 _solve_party_corrected_axis 严格同构；缺失路人按 0 残差自然补齐）
+                if opp_ax:
+                    opp_mean = float(sum(opp_ax)) / float(len(opp_ax))
+                    if k_party >= 2 and ally_all_ax:
+                        y_s2 = opp_mean + alpha * sum(opp_mean - x_u for x_u in ally_all_ax)
+                    else:
+                        y_s2 = opp_mean
+                else:
+                    y_s2 = y_s1
+            else:
+                # 极端残缺对局（无 teamId）兜底：同样彻底剔除同车队成员（权重=0）
+                pm_cnt = 0
+                non_party_ax = []
+                for spu, _ in pmap.values():
+                    if not spu or spu == puuid:
+                        continue
+                    if spu in premade_friends:
+                        pm_cnt += 1
+                        continue
+                    if spu in anchor_map:
+                        non_party_ax.append(anchor_map[spu][0])
+                if not non_party_ax:
+                    continue
+                k_party = min(5, 1 + pm_cnt)
+                y_s1 = float(sum(non_party_ax)) / float(len(non_party_ax))
+                y_s2 = y_s1
+
+            # 单局独立信息量权重 1/k（单排 1.0、双排 0.5、五黑 0.2）
+            game_s1.append(y_s1)
+            game_s2.append(y_s2)
+            game_ws.append(1.0 / float(k_party))
+
+        if not game_s1:
             return CachedHaidouScore(
                 region=reg,
                 puuid=puuid,
@@ -1780,7 +1854,7 @@ class MmrEstimator:
             )
 
         # 带阻尼的 Nyström 1/λ2 补偿缩放：消除新面孔向中位数 0 系统性收缩，同时防止极小样本方差爆炸
-        m_proj = len(game_projs)
+        m_proj = len(game_s1)
         lam2 = float((meta or {}).get("lambda2") or 1.0)
         raw_scale = 1.0 / max(lam2, 0.70)
         if m_proj >= 5:
@@ -1790,13 +1864,25 @@ class MmrEstimator:
         else:
             nystrom_scale = 1.0
 
-        gp_arr = np.asarray(game_projs, dtype=np.float64) * nystrom_scale
-        x_new = float(np.mean(gp_arr))
+        # 与主模型阶段 2 保持同构的贝叶斯平滑：beta = deg_iw / (deg_iw + 3.0)
+        w_arr = np.asarray(game_ws, dtype=np.float64)
+        w_tot = float(np.sum(w_arr))
+        s1_arr = np.asarray(game_s1, dtype=np.float64)
+        s2_arr = np.asarray(game_s2, dtype=np.float64)
+        beta = w_tot / (w_tot + _PARTY_SMOOTH_PRIOR)
+        gp_arr = ((1.0 - beta) * s1_arr + beta * s2_arr) * nystrom_scale
+        x_new = float(np.sum(w_arr * gp_arr) / w_tot)
         pt_mmr = self._axis_val_to_mmr(sorted_axes, x_new)
 
-        # 基于单局投影集合标准误 (std / sqrt(m)) 直接映射到分位差，避免留一法均值标准差被 sqrt(m) 二次压缩
+        # 基于单局加权投影集合标准误直接映射到分位差，兼容 1/k 不等权（全单排时等价于 std/sqrt(m)）
         if m_proj >= 3:
-            se_x = float(np.std(gp_arr, ddof=1)) / math.sqrt(float(m_proj))
+            w_sq_sum = float(np.sum(w_arr * w_arr))
+            n_eff = (w_tot * w_tot) / max(w_sq_sum, 1e-12)
+            if n_eff > 1.0 + 1e-9:
+                w_var = float(np.sum(w_arr * ((gp_arr - x_new) ** 2)) / w_tot) * (n_eff / (n_eff - 1.0))
+                se_x = math.sqrt(max(0.0, w_var) / n_eff)
+            else:
+                se_x = float(np.std(gp_arr, ddof=1)) / math.sqrt(float(m_proj))
             mmr_lo_se = self._axis_val_to_mmr(sorted_axes, x_new - 1.96 * se_x)
             mmr_hi_se = self._axis_val_to_mmr(sorted_axes, x_new + 1.96 * se_x)
             spread_se = abs(mmr_hi_se - mmr_lo_se)
@@ -1814,10 +1900,10 @@ class MmrEstimator:
                     latest_game_id=latest,
                     is_full_profile=not is_historical,
                 )
-            sample_floor = max(45.0, 210.0 / math.sqrt(max(3.0, float(m_proj))))
+            sample_floor = max(45.0, 210.0 / math.sqrt(max(1.0, min(float(m_proj), w_tot))))
             half_w = int(round(max(sample_floor, spread_se * 0.5)))
         else:
-            half_w = int(round(240.0 / math.sqrt(max(1.0, float(m_proj)))))
+            half_w = int(round(240.0 / math.sqrt(max(1.0, w_tot))))
         half_w = min(400, max(40, half_w))
 
         if is_historical:
@@ -1828,8 +1914,8 @@ class MmrEstimator:
                 f"近30天不活跃 · 30天前历史参考 ({n_active}场 / {m_proj}局交集)", meta
             )
         else:
-            conf = "一般" if (len(game_projs) >= 8 and half_w <= 170) else "较少"
-            src = self._build_source_note(f"Nyström 谱投影 ({len(game_projs)} 局匹配交集)", meta)
+            conf = "一般" if (m_proj >= 8 and half_w <= 170) else "较少"
+            src = self._build_source_note(f"Nyström 谱投影 ({m_proj} 局匹配交集)", meta)
 
         return CachedHaidouScore(
             region=reg,
@@ -2021,9 +2107,14 @@ class MmrEstimator:
         return int(best.get("gameId") or 0) if best else 0
 
     def _find_frequent_allies(
-        self, my_puuid: str, games: List[dict], min_coplay: int = 3
+        self,
+        my_puuid: str,
+        games: List[dict],
+        min_coplay: int = 3,
+        min_same_ratio: float = 0.0,
     ) -> Tuple[Set[str], List[str], List[Tuple[str, str, int]]]:
         counts: Dict[str, int] = {}
+        opp_counts: Dict[str, int] = {}
         names: Dict[str, str] = {}
         for g in games:
             pid_map = self._extract_game_puuid_map(g)
@@ -2035,12 +2126,21 @@ class MmrEstimator:
                     break
             for part in g.get("participants", []) or []:
                 other_pu, disp = pid_map.get(int(part.get("participantId") or 0), ("", ""))
-                if other_pu and other_pu != my_puuid and (my_tid is None or part.get("teamId") == my_tid):
+                if not other_pu or other_pu == my_puuid:
+                    continue
+                if my_tid is None or part.get("teamId") == my_tid:
                     counts[other_pu] = counts.get(other_pu, 0) + 1
                     if disp and not disp.startswith("玩家"):
                         names[other_pu] = disp
+                else:
+                    opp_counts[other_pu] = opp_counts.get(other_pu, 0) + 1
         sorted_mates = sorted(
-            [(pu, names.get(pu, "队友"), c) for pu, c in counts.items() if c >= min_coplay],
+            [
+                (pu, names.get(pu, "队友"), c)
+                for pu, c in counts.items()
+                if c >= min_coplay
+                and (min_same_ratio <= 0.0 or (c / float(c + opp_counts.get(pu, 0))) >= min_same_ratio)
+            ],
             key=lambda x: (-x[2], x[0]),
         )
         friend_puuids = {pu for pu, _, _ in sorted_mates}

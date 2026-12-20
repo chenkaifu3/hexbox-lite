@@ -725,6 +725,106 @@ def run_tests() -> None:
         f"真实相关性={pm_corr_true:.4f} | 大神vs低分友拆解=({ax_p1[88]:+.2f} vs {ax_p1[12]:+.2f}) | λ2={lam_p1:.3f}"
     )
 
+    # 同步校验 _nystrom_project_player 已对齐主模型：同车队权重=0 + 5v5 队均残差解耦 + 1/k 加权 + 同队占比>=85%
+    def _mk_5v5_game(gid: int, t100_pus: list, t200_pus: list) -> dict:
+        all_pus = t100_pus + t200_pus
+        return {
+            "gameId": gid,
+            "queueId": 2400,
+            "gameDuration": 900,
+            "gameCreation": int(time.time() * 1000) - 3600_000,
+            "participantIdentities": [
+                {"participantId": i + 1, "player": {"puuid": pu, "gameName": pu, "tagLine": "001"}}
+                for i, pu in enumerate(all_pus)
+            ],
+            "participants": [
+                {"participantId": i + 1, "teamId": 100 if i < 5 else 200, "championId": 22, "stats": {"win": i < 5}}
+                for i in range(10)
+            ],
+        }
+
+    nys_sorted = np.linspace(-2.5, 2.5, 1000)
+    nys_axes = {
+        "god_mate": 2.0,
+        "low_mate": -2.0,
+        "lo_pm_0": -1.5, "lo_pm_1": -1.5, "lo_pm_2": -1.5, "lo_pm_3": -1.5,
+    }
+    for i in range(6):
+        for j in range(3):
+            nys_axes[f"pub_{i}_{j}"] = 0.0
+        for j in range(5):
+            nys_axes[f"opp_hi_{i}_{j}"] = 0.1
+            nys_axes[f"opp_lo_{i}_{j}"] = -0.1
+            nys_axes[f"lo_op_{i}_{j}"] = -1.5
+        for j in range(9):
+            nys_axes[f"hi_{i}_{j}"] = 1.5
+
+    mid_mmr_ref = est._axis_val_to_mmr(nys_sorted, 0.0)
+    boosted_games = [
+        _mk_5v5_game(
+            91000 + i,
+            ["p_low_new", "god_mate", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2"],
+            [f"opp_hi_{i}_{j}" for j in range(5)],
+        )
+        for i in range(6)
+    ]
+    booster_games = [
+        _mk_5v5_game(
+            92000 + i,
+            ["p_hi_new", "low_mate", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2"],
+            [f"opp_lo_{i}_{j}" for j in range(5)],
+        )
+        for i in range(6)
+    ]
+    sc_boosted = est._nystrom_project_player("HN1", "p_low_new", boosted_games, nys_axes, nys_sorted, {"lambda2": 1.0})
+    sc_booster = est._nystrom_project_player("HN1", "p_hi_new", booster_games, nys_axes, nys_sorted, {"lambda2": 1.0})
+    assert sc_boosted.mmr is not None and sc_booster.mmr is not None
+    assert sc_boosted.mmr < mid_mmr_ref - 80, f"低分抱大神新面孔未被队均解耦拉低: {sc_boosted.mmr} vs mid={mid_mmr_ref}"
+    assert sc_booster.mmr > mid_mmr_ref + 80, f"高分带低分友新面孔未被队均解耦拉高: {sc_booster.mmr} vs mid={mid_mmr_ref}"
+    assert sc_booster.mmr - sc_boosted.mmr > 180, f"带妹与抱大腿双向拆解幅度不足: {sc_booster.mmr} vs {sc_boosted.mmr}"
+
+    # 校验 1/k 单局加权：3场高分单排(w=1.0) + 3场低分五黑(w=0.2) 应显著偏向单排高分
+    mix_games = [
+        _mk_5v5_game(
+            93000 + i,
+            ["p_mix", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"],
+            [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"],
+        )
+        for i in range(3)
+    ] + [
+        _mk_5v5_game(
+            93100 + i,
+            ["p_mix", "lo_pm_0", "lo_pm_1", "lo_pm_2", "lo_pm_3"],
+            [f"lo_op_{i}_{j}" for j in range(5)],
+        )
+        for i in range(3)
+    ]
+    sc_mix = est._nystrom_project_player("HN1", "p_mix", mix_games, nys_axes, nys_sorted, {"lambda2": 1.0})
+    assert sc_mix.mmr is not None and sc_mix.mmr > mid_mmr_ref + 300, f"1/k 车队信息量加权未生效: {sc_mix.mmr}"
+
+    # 校验高分偶遇撞车（同队3场 + 对面3场，占比50%<85%）不被误判为固定开黑好友
+    clash_games = [
+        _mk_5v5_game(
+            94000 + i,
+            ["p_clash", "stranger_x", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2"],
+            [f"opp_hi_{i}_{j}" for j in range(5)],
+        )
+        for i in range(3)
+    ] + [
+        _mk_5v5_game(
+            94100 + i,
+            ["p_clash", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2", f"opp_hi_{i}_0"],
+            ["stranger_x", f"opp_hi_{i}_1", f"opp_hi_{i}_2", f"opp_hi_{i}_3", f"opp_hi_{i}_4"],
+        )
+        for i in range(3)
+    ]
+    pm_clash, _, _ = est._find_frequent_allies("p_clash", clash_games, min_coplay=3, min_same_ratio=0.85)
+    assert "stranger_x" not in pm_clash, f"同队3/对面3偶遇路人被误判为开黑: {pm_clash}"
+    print(
+        f"   PASS: Nyström 组队对齐 | 抱大腿拆解={sc_boosted.mmr} (<{mid_mmr_ref}) | "
+        f"带妹拆解={sc_booster.mmr} (>{mid_mmr_ref}) | 1/k混合加权={sc_mix.mmr} | 撞车防误判OK"
+    )
+
     print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
     had_backup = os.path.exists(backup_path)

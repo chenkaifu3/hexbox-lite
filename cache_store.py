@@ -464,8 +464,13 @@ class HaidouCacheDB:
         if edge_rows:
             self.put_hyperedges_batch(reg, edge_rows)
 
-    def prune_and_reclaim(self, region: str = "HN1", keep_days: int = 30) -> Dict[str, int]:
-        """清理过期详单/已采玩家/过期超边，并执行增量空间回收与 WAL 截断"""
+    def prune_and_reclaim(
+        self,
+        region: str = "HN1",
+        keep_days: int = 30,
+        max_detail_rows: int = 10000,
+    ) -> Dict[str, int]:
+        """清理过期详单/超额详单/已采玩家/过期超边，并执行增量空间回收与 WAL 截断"""
         reg = (region or "HN1").upper()
         now_s = int(time.time())
         cut_s = now_s - keep_days * 86400
@@ -481,6 +486,21 @@ class HaidouCacheDB:
             stats["edges"] = max(0, self._conn.total_changes - b)
             b = self._conn.total_changes
             cur.execute("DELETE FROM game_details_v2 WHERE region = ? AND updated_at < ?", (reg, cut_s))
+            if max_detail_rows > 0:
+                cnt = int(
+                    cur.execute("SELECT COUNT(*) FROM game_details_v2 WHERE region = ?", (reg,)).fetchone()[0]
+                )
+                if cnt > max_detail_rows:
+                    cur.execute(
+                        """
+                        DELETE FROM game_details_v2
+                        WHERE region = ? AND game_id NOT IN (
+                            SELECT game_id FROM game_details_v2
+                            WHERE region = ? ORDER BY updated_at DESC LIMIT ?
+                        )
+                        """,
+                        (reg, reg, int(max_detail_rows)),
+                    )
             stats["details"] = max(0, self._conn.total_changes - b)
             b = self._conn.total_changes
             cur.execute("DELETE FROM crawled_players_v1 WHERE region = ? AND last_crawled_at < ?", (reg, cut_s))
@@ -492,6 +512,114 @@ class HaidouCacheDB:
             except Exception:
                 pass
         return stats
+
+    def _total_db_files_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = self.db_path + suffix
+            try:
+                if os.path.exists(p):
+                    total += os.path.getsize(p)
+            except OSError:
+                pass
+        return total
+
+    def compact_database(
+        self,
+        region: str = "HN1",
+        keep_days: int = 30,
+        max_detail_rows: int = 10000,
+        force_vacuum: bool = False,
+        batch_size: int = 300,
+    ) -> Dict[str, int]:
+        """
+        一次性安全瘦身并迁移旧库：
+        1. 先流式回填 hero_item_agg_v1，确保裁剪历史详单不丢失任何海斗成装统计；
+        2. 清理 game_details_v2 中残留的非海斗对局，并将历史未压缩 TEXT JSON 转为 zlib BLOB；
+        3. 执行 prune_and_reclaim 裁剪过期与超上限详单；
+        4. 若旧库仍处于 auto_vacuum=NONE (0)，执行一次完整 VACUUM 将页头切换为 INCREMENTAL (2)
+           并真正释放空闲页与 WAL 体积，之后日常 incremental_vacuum 才会生效。
+        注意：全程严格保留 hyperedges_v1 / spectral_snapshot_v1 / crawled_players_v1 有效数据。
+        """
+        reg = (region or "HN1").upper()
+        size_before = self._total_db_files_bytes()
+        backfilled = self.backfill_hero_item_agg_streaming(reg, batch_size=batch_size)
+
+        non_kiwi_deleted = 0
+        recompressed = 0
+        conn_ro = self._open_readonly_conn()
+        try:
+            cur_ro = conn_ro.execute(
+                "SELECT game_id, json_text, typeof(json_text) FROM game_details_v2 WHERE region = ?",
+                (reg,),
+            )
+            while True:
+                rows = cur_ro.fetchmany(batch_size)
+                if not rows:
+                    break
+                del_ids: List[Tuple[str, int]] = []
+                upd_rows: List[Tuple[bytes, str, int]] = []
+                for gid, payload, col_type in rows:
+                    obj = self._decode_game_payload(payload)
+                    if obj is None or not is_hex_aram_game(obj):
+                        del_ids.append((reg, int(gid)))
+                        continue
+                    is_compressed_blob = (
+                        col_type == "blob"
+                        and isinstance(payload, (bytes, bytearray, memoryview))
+                        and bytes(payload[:2]) in (b"x\x9c", b"x\x01", b"x\xda", b"x^")
+                    )
+                    if not is_compressed_blob:
+                        upd_rows.append((self._encode_game_payload(obj), reg, int(gid)))
+                if del_ids or upd_rows:
+                    with self._lock:
+                        cur_w = self._conn.cursor()
+                        if del_ids:
+                            cur_w.executemany(
+                                "DELETE FROM game_details_v2 WHERE region = ? AND game_id = ?",
+                                del_ids,
+                            )
+                            non_kiwi_deleted += len(del_ids)
+                        if upd_rows:
+                            cur_w.executemany(
+                                "UPDATE game_details_v2 SET json_text = ? WHERE region = ? AND game_id = ?",
+                                upd_rows,
+                            )
+                            recompressed += len(upd_rows)
+                        self._conn.commit()
+        finally:
+            conn_ro.close()
+
+        pruned = self.prune_and_reclaim(reg, keep_days=keep_days, max_detail_rows=max_detail_rows)
+
+        auto_vacuum_migrated = 0
+        vacuum_ran = 0
+        with self._lock:
+            cur = self._conn.cursor()
+            av_mode = int(cur.execute("PRAGMA auto_vacuum;").fetchone()[0])
+            if av_mode != 2 or force_vacuum:
+                cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                if av_mode != 2:
+                    cur.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+                    auto_vacuum_migrated = 1
+                self._conn.commit()
+                cur.execute("VACUUM;")
+                cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                vacuum_ran = 1
+
+        size_after = self._total_db_files_bytes()
+        return {
+            "backfilled": int(backfilled),
+            "non_kiwi_deleted": int(non_kiwi_deleted),
+            "recompressed": int(recompressed),
+            "edges_pruned": int(pruned.get("edges", 0)),
+            "details_pruned": int(pruned.get("details", 0)),
+            "crawled_pruned": int(pruned.get("crawled", 0)),
+            "auto_vacuum_migrated": int(auto_vacuum_migrated),
+            "vacuum_ran": int(vacuum_ran),
+            "size_before_bytes": int(size_before),
+            "size_after_bytes": int(size_after),
+        }
 
     # ---------------- 独立只读 WAL 并发连接 ----------------
     def _open_readonly_conn(self) -> sqlite3.Connection:
@@ -1084,3 +1212,40 @@ class HaidouCacheDB:
                 "DELETE FROM spectral_haidou_scores_v3 WHERE region = ? AND puuid = ?", (reg, puuid)
             )
             self._conn.commit()
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="HexBox-Lite 本地缓存库维护工具")
+    parser.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite 数据库路径")
+    parser.add_argument("--region", default="HN1", help="大区代码，默认 HN1")
+    parser.add_argument("--keep-days", type=int, default=30, help="保留天数，默认 30")
+    parser.add_argument("--max-details", type=int, default=10000, help="最多保留详单场次，默认 10000")
+    parser.add_argument("--compact", action="store_true", help="执行一次性旧库压缩、迁移 auto_vacuum=INCREMENTAL 与 VACUUM 瘦身")
+    parser.add_argument("--force-vacuum", action="store_true", help="即使已启用 INCREMENTAL 也强制执行完整 VACUUM")
+    args = parser.parse_args()
+
+    if args.compact or args.force_vacuum:
+        db = HaidouCacheDB(args.db)
+        try:
+            res = db.compact_database(
+                region=args.region,
+                keep_days=args.keep_days,
+                max_detail_rows=args.max_details,
+                force_vacuum=args.force_vacuum,
+            )
+            mb_before = res["size_before_bytes"] / (1024 * 1024)
+            mb_after = res["size_after_bytes"] / (1024 * 1024)
+            print(
+                f"数据库瘦身完成 ({args.db}): "
+                f"{mb_before:.1f} MB -> {mb_after:.1f} MB (释放 {max(0.0, mb_before - mb_after):.1f} MB) | "
+                f"回填成装={res['backfilled']}, 清理非海斗={res['non_kiwi_deleted']}, "
+                f"重压缩={res['recompressed']}, 淘汰详单={res['details_pruned']}, "
+                f"淘汰超边={res['edges_pruned']}, 迁移INCREMENTAL={bool(res['auto_vacuum_migrated'])}, "
+                f"VACUUM={bool(res['vacuum_ran'])}"
+            )
+        finally:
+            db.close()
+    else:
+        parser.print_help()
