@@ -1043,10 +1043,9 @@ class MainControlWindow(QMainWindow):
         self.assets = GameAssetManager(self.lcu)
         self.assets.icon_ready.connect(self._on_asset_icon_ready)
         self.assets.ensure_manifest_async()
-        # 后台预聚合本地详单库中的 65/35 装备 HexScore（含女神泪三系合并）
+        # 后台异步执行旧数据迁移与本地 65/35 装备 HexScore 聚合，彻底不阻塞窗口秒开
         threading.Thread(
-            target=self.store.aggregate_local_item_rankings,
-            args=(self.lcu.cache_db, "HN1"),
+            target=self._background_startup_warmup,
             daemon=True,
         ).start()
 
@@ -1517,11 +1516,20 @@ class MainControlWindow(QMainWindow):
             self.roster_overlay.show_topmost()
 
     # ---------------- 艾欧尼亚海斗数据池、快照重建与版本同步 ----------------
+    def _background_startup_warmup(self) -> None:
+        try:
+            self.lcu.cache_db.migrate_legacy_games_to_hyperedges("HN1")
+        except Exception:
+            pass
+        try:
+            self.store.aggregate_local_item_rankings(self.lcu.cache_db, "HN1")
+        except Exception:
+            pass
+
     def _refresh_pool_status_label(self, extra_msg: str = "") -> None:
         cutoff_ms = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
         try:
-            self.lcu.cache_db.migrate_legacy_games_to_hyperedges("HN1")
-            st = self.lcu.cache_db.get_hyperedge_stats("HN1", cutoff_ms)
+            st = self.lcu.cache_db.get_hyperedge_stats_fast("HN1", cutoff_ms)
             meta = self.lcu.cache_db.get_snapshot_meta("HN1")
         except Exception:
             st = {"total_edges": 0, "active_players_ge3": 0}

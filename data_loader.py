@@ -23,8 +23,13 @@ from hex_score import (
 )
 
 
-DEFAULT_HEXBOX_ROOT = r"D:\HexBox"
-LOCAL_UPDATES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_updates")
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_HEXBOX_ROOT = (
+    _APP_DIR
+    if os.path.exists(os.path.join(_APP_DIR, "data", "hexdata_insights.json"))
+    else r"D:\HexBox"
+)
+LOCAL_UPDATES_DIR = os.path.join(_APP_DIR, "data_updates")
 
 # 常见英雄外号/简称 -> 官方称号补充映射，方便离线模拟搜索及跨接口对齐
 HERO_NICKNAME_MAP: Dict[str, str] = {

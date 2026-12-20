@@ -918,7 +918,7 @@ class MmrEstimator:
                 self._calib_cache[reg] = cal
             return cal
 
-        _meta, axes_map, sorted_axes = self._ensure_snapshot_loaded(reg)
+        _meta, _axes_map, sorted_axes = self._ensure_snapshot_loaded(reg)
         pu_list = [str(a["puuid"]) for a in anchors if a.get("puuid")]
         snap_hits = self.lcu.cache_db.get_snapshot_scores_batch(reg, pu_list)
         z_local_list: List[float] = []
@@ -930,8 +930,8 @@ class MmrEstimator:
             sh = snap_hits.get(pu)
             if sh and sh.get("mmr") is not None:
                 local_mmr = float(sh["mmr"])
-            elif pu in axes_map and sorted_axes.size > 0:
-                local_mmr = float(self._axis_val_to_mmr(sorted_axes, axes_map[pu]))
+            elif sh and sh.get("axis_val") is not None and sorted_axes.size > 0:
+                local_mmr = float(self._axis_val_to_mmr(sorted_axes, float(sh["axis_val"])))
             if local_mmr is not None:
                 z_local_list.append(score_to_latent_z(local_mmr))
                 z_off_list.append(score_to_latent_z(off_mmr))
@@ -994,23 +994,24 @@ class MmrEstimator:
         return (min(n_lo, n_hi), max(n_lo, n_hi))
 
     def _ensure_snapshot_loaded(self, reg: str) -> Tuple[Optional[dict], Dict[str, float], np.ndarray]:
+        """
+        极速只加载快照元信息与 20,000 点有序谱轴（~160 KB，耗时 ~2ms）；
+        彻底取消将数百万玩家一次性全表读入内存字典的瓶颈，Nyström 投影改为 SQLite 主键索引按需批量点查。
+        """
         with self._lock:
             meta = self._meta_cache.get(reg)
-            if meta is not None and reg in self._axes_cache and reg in self._sorted_axes_np:
-                return meta, self._axes_cache[reg], self._sorted_axes_np[reg]
+            if meta is not None and reg in self._sorted_axes_np:
+                return meta, self._axes_cache.get(reg, {}), self._sorted_axes_np[reg]
 
         meta = self.lcu.cache_db.get_snapshot_meta(reg)
         if meta is None:
             return None, {}, np.empty(0, dtype=np.float64)
-        axes_map = self.lcu.cache_db.load_all_snapshot_axes(reg)
         sorted_arr = np.asarray(meta.get("sorted_axes") or [], dtype=np.float64)
-        if sorted_arr.size == 0 and axes_map:
-            sorted_arr = np.sort(np.asarray(list(axes_map.values()), dtype=np.float64))
         with self._lock:
             self._meta_cache[reg] = meta
-            self._axes_cache[reg] = axes_map
+            self._axes_cache[reg] = {}
             self._sorted_axes_np[reg] = sorted_arr
-        return meta, axes_map, sorted_arr
+        return meta, {}, sorted_arr
 
     # ---------------- 全服无监督谱快照重建（流式 int32，无 20 万硬上限） ----------------
     def rebuild_region_snapshot(self, region: str = "HN1") -> dict:
@@ -1252,7 +1253,7 @@ class MmrEstimator:
         """尚未进入全服冻结快照的新面孔（或近30天不活跃的历史兜底）：用同局已知快照玩家的冻结谱坐标做 Nyström 投影定位"""
         n_active = len(active_hex_games)
         latest = self._latest_gid(active_hex_games)
-        if n_active < 3 or sorted_axes.size == 0 or not axes_map:
+        if n_active < 3 or sorted_axes.size == 0:
             return CachedHaidouScore(
                 region=reg,
                 puuid=puuid,
@@ -1271,12 +1272,23 @@ class MmrEstimator:
                 is_full_profile=not is_historical,
             )
 
+        # 按需走 SQLite 主键索引批量查询同局已知快照玩家的谱坐标（毫秒级，零百万级内存占用）
+        if axes_map:
+            lookup_axes = axes_map
+        else:
+            peer_puuids: List[str] = []
+            for g in active_hex_games:
+                for spu, _ in self._extract_game_puuid_map(g).values():
+                    if spu and spu != puuid:
+                        peer_puuids.append(spu)
+            lookup_axes = self.lcu.cache_db.get_snapshot_axes_batch(reg, peer_puuids)
+
         game_projs: List[float] = []
         for g in active_hex_games:
             pmap = self._extract_game_puuid_map(g)
             peer_axes = [
-                axes_map[spu] for spu, _ in pmap.values()
-                if spu and spu != puuid and spu in axes_map
+                lookup_axes[spu] for spu, _ in pmap.values()
+                if spu and spu != puuid and spu in lookup_axes
             ]
             if peer_axes:
                 game_projs.append(float(sum(peer_axes)) / len(peer_axes))

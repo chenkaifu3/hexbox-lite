@@ -473,6 +473,37 @@ class HaidouCacheDB:
             self._conn.commit()
             return max(0, self._conn.total_changes - before)
 
+    def get_hyperedge_stats_fast(self, region: str, cutoff_ms: int) -> dict:
+        """毫秒级池状态统计（走索引 COUNT + 快照 meta，绝不扫 members_csv，防止启动卡顿）"""
+        reg = (region or "HN1").upper()
+        conn = self._open_readonly_conn()
+        try:
+            total_edges = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM hyperedges_v1 WHERE region = ? AND game_creation >= ?",
+                    (reg, int(cutoff_ms)),
+                ).fetchone()[0]
+            )
+            crawled_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM crawled_players_v1 WHERE region = ?", (reg,)
+                ).fetchone()[0]
+            )
+            mrow = conn.execute(
+                "SELECT total_players, scored_players FROM spectral_snapshot_meta WHERE region = ?",
+                (reg,),
+            ).fetchone()
+            tot_p = int(mrow[0]) if mrow else 0
+            act_p = int(mrow[1]) if mrow else 0
+        finally:
+            conn.close()
+        return {
+            "total_edges": total_edges,
+            "total_players": tot_p,
+            "active_players_ge3": act_p,
+            "crawled_players": crawled_cnt,
+        }
+
     def get_hyperedge_stats(self, region: str, cutoff_ms: int, batch_size: int = 5000) -> dict:
         """独立只读连接流式统计超边池概况（不持主锁、不一次性 fetchall）"""
         reg = (region or "HN1").upper()
@@ -673,6 +704,30 @@ class HaidouCacheDB:
                         "confidence_label": str(conf),
                         "games_count": int(gcnt),
                     }
+        return out
+
+    def get_snapshot_axes_batch(self, region: str, puuids: List[str]) -> Dict[str, float]:
+        """按需走主键索引批量点查冻结谱坐标（避免启动/首查时全表加载数百万行进 Python 字典）"""
+        if not puuids:
+            return {}
+        reg = (region or "HN1").upper()
+        uniq = list(dict.fromkeys(str(p) for p in puuids if p))
+        if not uniq:
+            return {}
+        out: Dict[str, float] = {}
+        conn = self._open_readonly_conn()
+        try:
+            for i in range(0, len(uniq), 400):
+                chunk = uniq[i : i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT puuid, axis_val FROM spectral_snapshot_v1 WHERE region = ? AND puuid IN ({placeholders})",
+                    [reg] + chunk,
+                ).fetchall()
+                for pu, ax in rows:
+                    out[str(pu)] = float(ax)
+        finally:
+            conn.close()
         return out
 
     def load_all_snapshot_axes(self, region: str) -> Dict[str, float]:
