@@ -11,6 +11,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
+from hex_score import (
+    ItemHexScoreResult,
+    TEAR_MERGED_DISPLAY_NAMES,
+    calc_hex_score,
+    calc_item_hex_score,
+    dedup_game_items_with_tear_merge,
+    get_merged_item_display_name,
+    normalize_tear_item_id,
+    wilson_lower_bound,
+)
+
 
 DEFAULT_HEXBOX_ROOT = r"D:\HexBox"
 LOCAL_UPDATES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_updates")
@@ -217,6 +228,8 @@ class AugmentInfo:
     tier: int    # 1 ~ 5 (1最强，5最弱)
     games: int = 0
     wins: int = 0
+    wilson_wr_low: float = 0.0
+    hex_score: float = 55.0
     sample_tier: str = "未标场次"
     can_recommend: bool = True
     is_high_conf: bool = False
@@ -229,7 +242,8 @@ class HeroInfo:
     win_rate: float
     pick_rate: float
     tier_grade: str = "T3"       # "T0" ~ "T5"
-    strength_score: float = 65.0 # 0 ~ 100 综合强度评分
+    strength_score: float = 65.0 # 0 ~ 100 综合强度评分（Wilson 95% 下界 HexScore）
+    wilson_wr_low: float = 0.50
     dpm: float = 2000.0
     phys_ratio: float = 0.5
     magic_ratio: float = 0.5
@@ -243,24 +257,43 @@ class HeroInfo:
     core_item_ids: List[str] = field(default_factory=list)
 
 
-def calc_hero_tier_and_score(win_rate: float, pick_rate: float) -> Tuple[str, float]:
-    """根据海斗胜率与登场率计算英雄 0~100 综合评分与 T0~T5 强度等级"""
-    # 基准 50% 胜率对应 72 分，每 1% 胜率约 4.2 分，高选取率微幅加权
-    raw_score = 72.0 + (win_rate - 0.50) * 420.0 + min(3.5, pick_rate * 18.0)
-    score = round(max(35.0, min(99.0, raw_score)), 1)
-    if win_rate >= 0.538 or score >= 89.0:
+def calc_hero_tier_and_score(
+    win_rate: float,
+    pick_rate: float,
+    games: int = 0,
+    wins: int = 0,
+) -> Tuple[str, float, float]:
+    """
+    依据 03/排序 HexScore 规则计算英雄评分与 T0~T5 等级：
+    - 有真实场次时严格采用 Wilson 95% 置信下界 (z=1.96) 相对 50% 基准计算，
+      小样本自动向下方收缩，避免小样本高胜率虚排前列；
+    - 返回 (tier_grade, hex_score, wilson_wr_low)。
+    """
+    if games > 0:
+        w_cnt = wins if wins > 0 else int(round(win_rate * games))
+        w_low = wilson_lower_bound(w_cnt, games)
+        # 基准 50% 对应 72 分，按 Wilson 95% 保守胜率下界映射（每 1% 约 4.4 分）
+        raw_score = 72.0 + (w_low - 0.50) * 440.0 + min(2.5, pick_rate * 12.0)
+        eff_wr = w_low
+    else:
+        w_low = win_rate
+        raw_score = 72.0 + (win_rate - 0.50) * 420.0 + min(3.5, pick_rate * 18.0)
+        eff_wr = win_rate
+
+    score = round(max(20.0, min(99.0, raw_score)), 1)
+    if eff_wr >= 0.535 or score >= 88.5:
         grade = "T0"
-    elif win_rate >= 0.516 or score >= 80.0:
+    elif eff_wr >= 0.515 or score >= 79.5:
         grade = "T1"
-    elif win_rate >= 0.498 or score >= 71.0:
+    elif eff_wr >= 0.497 or score >= 70.5:
         grade = "T2"
-    elif win_rate >= 0.480 or score >= 62.0:
+    elif eff_wr >= 0.478 or score >= 61.5:
         grade = "T3"
-    elif win_rate >= 0.460 or score >= 52.0:
+    elif eff_wr >= 0.458 or score >= 51.5:
         grade = "T4"
     else:
         grade = "T5"
-    return grade, score
+    return grade, score, round(w_low, 4)
 
 
 class HexDataStore:
@@ -276,10 +309,15 @@ class HexDataStore:
         self.augments_by_name: Dict[str, AugmentInfo] = {}
         self.augments_by_id: Dict[str, AugmentInfo] = {}
         self.augment_aliases: Dict[str, str] = {}
-        # (augment_name, stage) -> shift (-0.25 ~ +0.35)
+        # (augment_name, stage) -> shift (-0.25 ~ +0.35) & shiftVar
         self.stage_shifts: Dict[Tuple[str, int], float] = {}
+        self.stage_shift_vars: Dict[Tuple[str, int], float] = {}
         # hero_id -> {aug_name: {'physical': delta, 'magic': delta}}
         self.hero_matchup_deltas: Dict[str, Dict[str, Dict[str, float]]] = {}
+        # hero_id -> {aug_name: paired_games}（源自 augment_matchup_v1 真实搭配场次）
+        self.hero_aug_matchup_games: Dict[str, Dict[str, int]] = {}
+        # 本地对局聚合出的英雄装备 HexScore 排行（女神泪三系合并 + 65/35）
+        self.local_hero_item_stats: Dict[str, List[ItemHexScoreResult]] = {}
         # hero_id -> {'damage': [19 quantiles], 'taken': [...], 'heal': [...]}
         self.benchmarks: Dict[str, Dict[str, List[float]]] = {}
         self.item_names: Dict[str, str] = {}
@@ -321,7 +359,7 @@ class HexDataStore:
             g_cnt = int(st.get("games") or 0)
             w_cnt = int(st.get("wins") or 0)
             s_tier, can_rec, hi_conf = classify_sample_tier(g_cnt)
-            t_grade, s_score = calc_hero_tier_and_score(wr, pr)
+            t_grade, s_score, w_low = calc_hero_tier_and_score(wr, pr, games=g_cnt, wins=w_cnt)
             info = HeroInfo(
                 id=hid,
                 name=hname,
@@ -329,6 +367,7 @@ class HexDataStore:
                 pick_rate=pr,
                 tier_grade=t_grade,
                 strength_score=s_score,
+                wilson_wr_low=w_low,
                 dpm=float(dmg.get("damagePerMinute", 2100.0)),
                 phys_ratio=float(dmg.get("physical", 0.45)),
                 magic_ratio=float(dmg.get("magic", 0.45)),
@@ -341,14 +380,24 @@ class HexDataStore:
             self.heroes_by_id[hid] = info
             self.heroes_by_name[hname] = info
 
-        # 填充公式出装
+        # 填充公式出装（自动对女神泪三系做同一合成路线合并去重）
         for item_entry in formula_items.get("items", []):
             hid = str(item_entry.get("heroId", ""))
             if hid in self.heroes_by_id:
                 hero = self.heroes_by_id[hid]
                 hero.starter_items = [x["name"] for x in item_entry.get("starterItems", [])]
-                hero.core_items = [x["name"] for x in item_entry.get("coreItems", [])]
-                hero.core_item_ids = [str(x["id"]) for x in item_entry.get("coreItems", [])]
+                merged_ids: List[str] = []
+                merged_names: List[str] = []
+                seen_ids = set()
+                for x in item_entry.get("coreItems", []):
+                    nid = normalize_tear_item_id(x.get("id", ""))
+                    if not nid or nid in seen_ids:
+                        continue
+                    seen_ids.add(nid)
+                    merged_ids.append(nid)
+                    merged_names.append(get_merged_item_display_name(nid, str(x.get("name", ""))))
+                hero.core_items = merged_names
+                hero.core_item_ids = merged_ids
 
         # 2. 构建海克斯表
         aug_id_map = {a["name"]: str(a["id"]) for a in insights.get("augments", [])}
@@ -358,6 +407,7 @@ class HexDataStore:
             ag_cnt = int(a.get("games") or 0)
             aw_cnt = int(a.get("wins") or 0)
             as_tier, a_can_rec, a_hi_conf = classify_sample_tier(ag_cnt)
+            a_hs, a_wlow, _ = calc_hex_score(aw_cnt, ag_cnt, 0.50) if ag_cnt > 0 else (55.0, 0.0, 0.0)
             info = AugmentInfo(
                 id=aid,
                 name=name,
@@ -365,6 +415,8 @@ class HexDataStore:
                 tier=int(a.get("tier", 3)),
                 games=ag_cnt,
                 wins=aw_cnt,
+                wilson_wr_low=a_wlow,
+                hex_score=a_hs,
                 sample_tier=as_tier,
                 can_recommend=a_can_rec,
                 is_high_conf=a_hi_conf,
@@ -381,23 +433,35 @@ class HexDataStore:
         for name in self.augments_by_name:
             self.augment_aliases[name.lower()] = name
 
-        # 4. 阶段胜率偏移
+        # 4. 阶段胜率偏移与方差（用于分轮次保守收缩）
         for row in stage_val.get("rows", []):
-            self.stage_shifts[(row["name"], int(row["stage"]))] = float(row["shift"])
+            key = (row["name"], int(row["stage"]))
+            self.stage_shifts[key] = float(row["shift"])
+            if "shiftVar" in row and row["shiftVar"] is not None:
+                self.stage_shift_vars[key] = float(row["shiftVar"])
 
-        # 5. 英雄针对敌方物法阵容的海克斯胜率差
+        # 5. 英雄针对敌方物法阵容的海克斯胜率差与实际搭配场次
         for hid, hdata in matchup.get("heroes", {}).items():
             aug_dict: Dict[str, Dict[str, float]] = {}
+            games_dict: Dict[str, int] = {}
             for _aid, adata in hdata.get("augments", {}).items():
                 aname = adata.get("name", "").replace("任务：", "")
                 entry: Dict[str, float] = {}
+                paired_g = 0
                 if "physical" in adata and isinstance(adata["physical"], list):
                     entry["physical"] = float(adata["physical"][0])
+                    if len(adata["physical"]) >= 2:
+                        paired_g += int(adata["physical"][1] or 0)
                 if "magic" in adata and isinstance(adata["magic"], list):
                     entry["magic"] = float(adata["magic"][0])
+                    if len(adata["magic"]) >= 2:
+                        paired_g += int(adata["magic"][1] or 0)
                 if aname and entry:
                     aug_dict[aname] = entry
+                    if paired_g > 0:
+                        games_dict[aname] = paired_g
             self.hero_matchup_deltas[str(hid)] = aug_dict
+            self.hero_aug_matchup_games[str(hid)] = games_dict
 
         # 6. 英雄局后表现分位基准
         for hid, bdata in benchmarks.get("heroes", {}).items():
@@ -430,16 +494,16 @@ class HexDataStore:
                 continue
             if hid in self.heroes_by_id:
                 hero = self.heroes_by_id[hid]
-                if "win_rate" in ch or "pick_rate" in ch:
-                    hero.win_rate = float(ch.get("win_rate", hero.win_rate))
-                    hero.pick_rate = float(ch.get("pick_rate", hero.pick_rate))
-                    hero.tier_grade, hero.strength_score = calc_hero_tier_and_score(
-                        hero.win_rate, hero.pick_rate
-                    )
                 if "games" in ch or "wins" in ch:
                     hero.games = int(ch.get("games", hero.games) or 0)
                     hero.wins = int(ch.get("wins", hero.wins) or 0)
                     hero.sample_tier, hero.can_recommend, hero.is_high_conf = classify_sample_tier(hero.games)
+                if "win_rate" in ch or "pick_rate" in ch or "games" in ch or "wins" in ch:
+                    hero.win_rate = float(ch.get("win_rate", hero.win_rate))
+                    hero.pick_rate = float(ch.get("pick_rate", hero.pick_rate))
+                    hero.tier_grade, hero.strength_score, hero.wilson_wr_low = calc_hero_tier_and_score(
+                        hero.win_rate, hero.pick_rate, games=hero.games, wins=hero.wins
+                    )
             else:
                 disp_name = name or title or f"英雄#{hid}"
                 wr = float(ch.get("win_rate", 0.50))
@@ -447,7 +511,7 @@ class HexDataStore:
                 g_cnt = int(ch.get("games") or 0)
                 w_cnt = int(ch.get("wins") or 0)
                 s_tier, can_rec, hi_conf = classify_sample_tier(g_cnt)
-                tg, sc = calc_hero_tier_and_score(wr, pr)
+                tg, sc, wl = calc_hero_tier_and_score(wr, pr, games=g_cnt, wins=w_cnt)
                 hero = HeroInfo(
                     id=hid,
                     name=disp_name,
@@ -455,6 +519,7 @@ class HexDataStore:
                     pick_rate=pr,
                     tier_grade=tg,
                     strength_score=sc,
+                    wilson_wr_low=wl,
                     games=g_cnt,
                     wins=w_cnt,
                     sample_tier=s_tier,
@@ -506,12 +571,122 @@ class HexDataStore:
         self.augments_by_id.clear()
         self.augment_aliases.clear()
         self.stage_shifts.clear()
+        self.stage_shift_vars.clear()
         self.hero_matchup_deltas.clear()
+        self.hero_aug_matchup_games.clear()
         self.benchmarks.clear()
         self.item_names.clear()
         self.extra_augment_id_names.clear()
         self.presets.clear()
         self._load_all()
+
+    def aggregate_local_item_rankings(self, cache_db, region: str = "HN1") -> int:
+        """
+        从本地对局详单表 game_details_v2 聚合正常结束且时长 > 4 分钟的海克斯大乱斗，
+        执行女神泪三系合并后计算各英雄的 65/35 装备 HexScore 排行。
+        """
+        if not cache_db:
+            return 0
+        try:
+            conn = cache_db._open_readonly_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT json_text FROM game_details_v2 WHERE region = ?",
+                    ((region or "HN1").upper(),),
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            return 0
+
+        hero_tot: Dict[str, List[int]] = {}  # hero_id -> [wins, games]
+        hero_items: Dict[str, Dict[str, List[int]]] = {}  # hero_id -> {norm_item_id: [wins, games]}
+        valid_games = 0
+
+        for (jtxt,) in rows:
+            try:
+                g = json.loads(jtxt)
+            except Exception:
+                continue
+            gm = str(g.get("gameMode") or "").upper()
+            qid = int(g.get("queueId") or 0)
+            if not (gm == "KIWI" or qid == 2400):
+                continue
+            if int(g.get("gameDuration") or 0) < 240:
+                continue
+            valid_games += 1
+            for part in g.get("participants") or []:
+                hid = str(part.get("championId") or "0")
+                if not hid or hid == "0":
+                    continue
+                st = part.get("stats") or {}
+                win = 1 if st.get("win") else 0
+                ht = hero_tot.setdefault(hid, [0, 0])
+                ht[0] += win
+                ht[1] += 1
+                raw_iids = [st.get(f"item{i}") or 0 for i in range(6)]
+                merged_iids = dedup_game_items_with_tear_merge(raw_iids)
+                imap = hero_items.setdefault(hid, {})
+                for iid in merged_iids:
+                    it_stat = imap.setdefault(iid, [0, 0])
+                    it_stat[0] += win
+                    it_stat[1] += 1
+
+        out: Dict[str, List[ItemHexScoreResult]] = {}
+        for hid, imap in hero_items.items():
+            h_wins, h_games = hero_tot.get(hid, [0, 0])
+            if h_games <= 0:
+                continue
+            peer_wlows = [
+                wilson_lower_bound(w, n)
+                for _iid, (w, n) in imap.items()
+                if n >= 5
+            ]
+            ranked: List[ItemHexScoreResult] = []
+            for iid, (w, n) in imap.items():
+                if n < 3:
+                    continue
+                disp = get_merged_item_display_name(iid, self.get_item_name(iid))
+                res = calc_item_hex_score(
+                    item_id=iid,
+                    display_name=disp,
+                    item_wins=w,
+                    item_games=n,
+                    hero_total_wins=h_wins,
+                    hero_total_games=h_games,
+                    hero_all_item_wilson_lows=peer_wlows,
+                )
+                ranked.append(res)
+            ranked.sort(key=lambda r: (1 if r.can_recommend else 0, r.hex_score, r.games), reverse=True)
+            if ranked:
+                out[hid] = ranked
+
+        self.local_hero_item_stats = out
+        return valid_games
+
+    def get_hero_recommended_items(self, hero_id: str, limit: int = 4) -> List[Tuple[str, str, str]]:
+        """
+        返回英雄推荐出装列表: [(item_id, display_name, badge_note), ...]
+        - 优先使用满足样本门槛 (>=837场) 的本地 65/35 装备 HexScore 排行；
+        - 否则回退到女神泪合并去重后的公式核心出装。
+        """
+        hid = str(hero_id or "").strip()
+        local_list = self.local_hero_item_stats.get(hid) or []
+        qualified = [r for r in local_list if r.can_recommend]
+        if len(qualified) >= 2:
+            return [
+                (r.item_id, r.display_name, f"HexScore {r.hex_score:.0f}")
+                for r in qualified[:limit]
+            ]
+        hero = self.heroes_by_id.get(hid)
+        if not hero:
+            return []
+        res: List[Tuple[str, str, str]] = []
+        for idx, iid in enumerate(hero.core_item_ids[:limit]):
+            nm = hero.core_items[idx] if idx < len(hero.core_items) else self.get_item_name(iid)
+            note = "女神泪合并" if iid in TEAR_MERGED_DISPLAY_NAMES else "核心"
+            res.append((iid, nm, note))
+        return res
 
     def sync_from_lcu(self, lcu) -> Tuple[bool, str]:
         """

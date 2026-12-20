@@ -750,6 +750,8 @@ class PlayerEstimate:
     tag: str = ""
     premade_label: str = ""
     anchor_source: str = ""
+    is_historical: bool = False
+    hero_id: str = ""
 
 
 @dataclass
@@ -785,6 +787,9 @@ class MatchParticipantRow:
     augments: List[str] = field(default_factory=list)
     items: List[str] = field(default_factory=list)
     is_target: bool = False
+    hero_id: str = ""
+    augment_ids: List[int] = field(default_factory=list)
+    item_ids: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -1242,8 +1247,9 @@ class MmrEstimator:
         axes_map: Dict[str, float],
         sorted_axes: np.ndarray,
         meta: Optional[dict],
+        is_historical: bool = False,
     ) -> CachedHaidouScore:
-        """尚未进入全服冻结快照的新面孔：用同局已知快照玩家的冻结谱坐标做 Nyström 投影定位"""
+        """尚未进入全服冻结快照的新面孔（或近30天不活跃的历史兜底）：用同局已知快照玩家的冻结谱坐标做 Nyström 投影定位"""
         n_active = len(active_hex_games)
         latest = self._latest_gid(active_hex_games)
         if n_active < 3 or sorted_axes.size == 0 or not axes_map:
@@ -1255,10 +1261,14 @@ class MmrEstimator:
                 ci_low=0,
                 ci_high=0,
                 confidence_label="较少",
-                source_text=f"近30天活跃海斗仅 {n_active} 场（需至少3场才予估算）",
+                source_text=(
+                    f"历史有效海斗仅 {n_active} 场（需至少3场才予参考估算）"
+                    if is_historical
+                    else f"近30天活跃海斗仅 {n_active} 场（需至少3场才予估算）"
+                ),
                 games_count=n_active,
                 latest_game_id=latest,
-                is_full_profile=True,
+                is_full_profile=not is_historical,
             )
 
         game_projs: List[float] = []
@@ -1280,10 +1290,14 @@ class MmrEstimator:
                 ci_low=0,
                 ci_high=0,
                 confidence_label="较少",
-                source_text="未与当前谱快照产生同局交集，建议采集后重建快照",
+                source_text=(
+                    f"近30天不活跃，且历史 {n_active} 场海斗未命中当前快照交集"
+                    if is_historical
+                    else "未与当前谱快照产生同局交集，建议采集后重建快照"
+                ),
                 games_count=n_active,
                 latest_game_id=latest,
-                is_full_profile=True,
+                is_full_profile=not is_historical,
             )
 
         # 带阻尼的 Nyström 1/λ2 补偿缩放：消除新面孔向中位数 0 系统性收缩，同时防止极小样本方差爆炸
@@ -1321,7 +1335,7 @@ class MmrEstimator:
                     source_text=f"投影位置抖动过大(跨度{int(spread)}分)，暂不予给分",
                     games_count=n_active,
                     latest_game_id=latest,
-                    is_full_profile=True,
+                    is_full_profile=not is_historical,
                 )
             sample_floor = max(45.0, 210.0 / math.sqrt(max(3.0, float(n_active))))
             half_w = int(round(max(sample_floor, float(np.std(fold_mmrs)) * 1.85)))
@@ -1329,8 +1343,17 @@ class MmrEstimator:
             half_w = int(round(220.0 / math.sqrt(max(3.0, float(n_active)))))
         half_w = min(380, max(35, half_w))
 
-        conf = "一般" if (len(game_projs) >= 8 and half_w <= 170) else "较少"
-        src = self._build_source_note(f"Nyström 谱投影 ({len(game_projs)} 局匹配交集)", meta)
+        if is_historical:
+            # 30天前历史兜底：适度加宽置信区间，明确标为“历史参考”，不污染近30天正式活跃分
+            half_w = min(420, max(85, int(round(half_w * 1.25))))
+            conf = "历史参考"
+            src = self._build_source_note(
+                f"近30天不活跃 · 30天前历史参考 ({n_active}场 / {m_proj}局交集)", meta
+            )
+        else:
+            conf = "一般" if (len(game_projs) >= 8 and half_w <= 170) else "较少"
+            src = self._build_source_note(f"Nyström 谱投影 ({len(game_projs)} 局匹配交集)", meta)
+
         return CachedHaidouScore(
             region=reg,
             puuid=puuid,
@@ -1342,7 +1365,7 @@ class MmrEstimator:
             source_text=src,
             games_count=n_active,
             latest_game_id=latest,
-            is_full_profile=True,
+            is_full_profile=not is_historical,
         )
 
     def _resolve_player_score(
@@ -1355,11 +1378,13 @@ class MmrEstimator:
         axes_map: Dict[str, float],
         sorted_axes: np.ndarray,
         force_refresh: bool = False,
+        all_hex_games: Optional[List[dict]] = None,
     ) -> CachedHaidouScore:
         """
         统一入口：
-        - 若玩家在冻结快照内样本充足 (>=15 场) 或本次未拿到更多对局，直接复用冻结快照（0 分差恒定）；
-        - 若快照中仅有 <15 场抽样切片，而本次实时拿到更多近 30 天海斗对局 (>=5 场)，升级为本人完整对局 Nyström 投影降低同局方差；
+        - 优先基于近 30 天活跃海斗对局（冻结快照直出 / 低样本快照升级实时 Nyström 投影）；
+        - 若近 30 天不活跃（<3 场或无交集），自动兜底读取 30 天前的历史有效海斗对局做“历史参考”投影
+          （绝不将 30 天前老局写入近 30 天全服超图，也不覆盖正式活跃分锁定表）；
         - 所有输出分数统一经官网标尺校准（未配置校准点时原样输出无监督原始分）。
         """
         snap_hit = self.lcu.cache_db.get_snapshot_scores_batch(reg, [puuid]).get(puuid)
@@ -1395,16 +1420,31 @@ class MmrEstimator:
             )
 
         latest = self._latest_gid(active_hex_games)
-        if not force_refresh:
+        if not force_refresh and n_live >= 3:
             locked = self.lcu.cache_db.get_spectral_scores_batch(reg, [puuid]).get(puuid)
-            if locked is not None and (not latest or locked.latest_game_id == latest):
+            if locked is not None and locked.mmr is not None and (not latest or locked.latest_game_id == latest):
                 return locked
 
         proj = self._nystrom_project_player(reg, puuid, active_hex_games, axes_map, sorted_axes, meta)
-        proj.mmr = self._apply_scale_calibration(reg, proj.mmr)
-        proj.ci_low, proj.ci_high = self._apply_interval_calibration(reg, proj.ci_low, proj.ci_high)
+        if proj.mmr is not None:
+            proj.mmr = self._apply_scale_calibration(reg, proj.mmr)
+            proj.ci_low, proj.ci_high = self._apply_interval_calibration(reg, proj.ci_low, proj.ci_high)
+            proj.display_name = display_name
+            self.lcu.cache_db.put_spectral_score(proj)
+            return proj
+
+        # 近 30 天不活跃（<3 场或无近期交集）：尝试用 30 天前历史海斗对局做只读参考投影
+        hist_games = list(all_hex_games or [])
+        if len(hist_games) >= 3 and len(hist_games) > n_live:
+            h_proj = self._nystrom_project_player(
+                reg, puuid, hist_games, axes_map, sorted_axes, meta, is_historical=True
+            )
+            h_proj.mmr = self._apply_scale_calibration(reg, h_proj.mmr)
+            h_proj.ci_low, h_proj.ci_high = self._apply_interval_calibration(reg, h_proj.ci_low, h_proj.ci_high)
+            h_proj.display_name = display_name
+            return h_proj
+
         proj.display_name = display_name
-        self.lcu.cache_db.put_spectral_score(proj)
         return proj
 
     def _ingest_games_to_hyperedges(self, reg: str, games: List[dict]) -> None:
@@ -1459,6 +1499,16 @@ class MmrEstimator:
             and int(g.get("gameDuration") or 0) >= 240
             and int(g.get("gameCreation") or 0) >= MIN_VALID_TS_MS
             and int(g.get("gameCreation") or 0) >= cutoff
+        ]
+
+    @staticmethod
+    def _filter_all_hex_aram(games: List[dict]) -> List[dict]:
+        """提取所有有效海克斯大乱斗对局（含 30 天前历史，仅用于不活跃玩家的只读参考兜底，绝不入全服超图）"""
+        return [
+            g for g in games
+            if is_hex_aram_game(g)
+            and int(g.get("gameDuration") or 0) >= 240
+            and int(g.get("gameCreation") or 0) >= MIN_VALID_TS_MS
         ]
 
     @staticmethod
@@ -1577,15 +1627,18 @@ class MmrEstimator:
         reg = self.lcu.get_active_region()
         valid_roster = [p for p in snap.allies + snap.enemies if p.puuid]
 
-        def _load_hist(rp: RosterPlayer) -> Tuple[str, List[dict]]:
+        def _load_hist(rp: RosterPlayer) -> Tuple[str, List[dict], List[dict]]:
             gs = self.lcu.get_match_history(rp.puuid, count=40, enrich_details=16)
-            return rp.puuid, self._filter_recent_30d_hex_aram(gs)
+            return rp.puuid, self._filter_recent_30d_hex_aram(gs), self._filter_all_hex_aram(gs)
 
         histories: Dict[str, List[dict]] = {}
+        all_hex_histories: Dict[str, List[dict]] = {}
         if valid_roster:
             with ThreadPoolExecutor(max_workers=min(10, len(valid_roster))) as pool:
-                for pu, h_list in pool.map(_load_hist, valid_roster):
+                for pu, h_list, all_list in pool.map(_load_hist, valid_roster):
                     histories[pu] = h_list
+                    all_hex_histories[pu] = all_list
+                    # 严格仅把近 30 天活跃海斗写入超边表，绝不污染 30 天图窗口
                     self._ingest_games_to_hyperedges(reg, h_list)
 
         meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
@@ -1599,17 +1652,27 @@ class MmrEstimator:
                 else None
             ) or self.store.resolve_hero(p.champion_name)
             hname = hero.name if hero else (p.champion_name or "未知英雄")
+            hid = hero.id if hero else (str(p.champion_id or "") if str(p.champion_id or "") != "0" else "")
             p_games = histories.get(p.puuid, [])
-            n_g, wr, kda, hs = self._calc_player_kda_wr_hs(p.puuid, p_games)
+            p_all_hex = all_hex_histories.get(p.puuid, [])
+            perf_src = p_games if p_games else p_all_hex
+            n_g, wr, kda, hs = self._calc_player_kda_wr_hs(p.puuid, perf_src)
+            is_hist = False
 
             if p.puuid:
                 sc = self._resolve_player_score(
-                    reg, p.puuid, p.display_name, p_games, meta, axes_map, sorted_axes, force_refresh=False
+                    reg, p.puuid, p.display_name, p_games, meta, axes_map, sorted_axes,
+                    force_refresh=False, all_hex_games=p_all_hex,
                 )
                 mmr_val, lo, hi, conf_l, src = sc.mmr, sc.ci_low, sc.ci_high, sc.confidence_label, sc.source_text
+                is_hist = (conf_l == "历史参考")
                 n_g = max(n_g, sc.games_count)
             else:
                 mmr_val, lo, hi, conf_l, src = None, 0, 0, "较少", "无玩家ID"
+
+            tag_lbl = self._classify_haidou_tag(mmr_val)
+            if is_hist and mmr_val is not None:
+                tag_lbl = f"历史参考·{tag_lbl}"
 
             return PlayerEstimate(
                 display_name=p.display_name,
@@ -1626,9 +1689,11 @@ class MmrEstimator:
                 win_rate=wr,
                 avg_kda=kda,
                 hex_perf_score=hs,
-                tag=self._classify_haidou_tag(mmr_val),
+                tag=tag_lbl,
                 premade_label=pm_lbl,
                 anchor_source=src,
+                is_historical=is_hist,
+                hero_id=hid,
             )
 
         ally_ests = [_build_est(p, ally_premades.get(p.puuid, "")) for p in snap.allies]
@@ -1721,20 +1786,24 @@ class MmrEstimator:
             p_mmr = unified_mmr.get(key_pu) if key_pu else None
 
             augs: List[str] = []
+            aug_ids: List[int] = []
             for ai in range(1, 7):
                 aid = st.get(f"playerAugment{ai}") or st.get(f"playerAugment{ai}Id") or 0
                 if aid and int(aid) != 0:
                     aname = self.store.get_augment_name_by_id(aid)
                     if aname:
                         augs.append(aname)
+                        aug_ids.append(int(aid))
 
             items: List[str] = []
+            item_ids: List[int] = []
             for ii in range(6):
                 iid = st.get(f"item{ii}") or 0
                 if iid and int(iid) != 0:
                     iname = self.store.get_item_name(iid)
                     if iname:
                         items.append(iname)
+                        item_ids.append(int(iid))
 
             row = MatchParticipantRow(
                 puuid=pu,
@@ -1758,6 +1827,9 @@ class MmrEstimator:
                 augments=augs,
                 items=items,
                 is_target=is_target,
+                hero_id=cid,
+                augment_ids=aug_ids,
+                item_ids=item_ids,
             )
             (t200 if tid == 200 else t100).append(row)
             if is_target:
@@ -1812,14 +1884,27 @@ class MmrEstimator:
 
         all_games = self.lcu.get_match_history(puuid, count=60, enrich_details=48)
         active_hex = self._filter_recent_30d_hex_aram(all_games)
-        _friends, mate_labels, _sorted_mates = self._find_frequent_allies(puuid, active_hex, min_coplay=3)
+        all_hex = self._filter_all_hex_aram(all_games)
+        # 若近 30 天不活跃且前 60 场海斗很少，扩大至近 100 场尽力挖掘 30 天前历史海斗参考
+        if len(active_hex) < 3 and len(all_hex) < 6 and len(all_games) >= 55:
+            more_games = self.lcu.get_match_history(puuid, count=100, enrich_details=48)
+            if len(more_games) > len(all_games):
+                all_games = more_games
+                active_hex = self._filter_recent_30d_hex_aram(all_games)
+                all_hex = self._filter_all_hex_aram(all_games)
+
+        mates_src = active_hex if active_hex else all_hex
+        _friends, mate_labels, _sorted_mates = self._find_frequent_allies(puuid, mates_src, min_coplay=3)
+        # 严守 30 天硬窗口：仅把近 30 天活跃海斗写入超边池，历史对局绝不污染超图
         self._ingest_games_to_hyperedges(reg, active_hex)
 
         meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
         me_sc = self._resolve_player_score(
-            reg, puuid, display_name, active_hex, meta, axes_map, sorted_axes, force_refresh=force_refresh
+            reg, puuid, display_name, active_hex, meta, axes_map, sorted_axes,
+            force_refresh=force_refresh, all_hex_games=all_hex,
         )
         mmr_val = me_sc.mmr
+        is_hist_est = (me_sc.confidence_label == "历史参考")
 
         # 汇总同局所有玩家的冻结快照分 / 已锁定 Nyström 分（无排位参与）
         all_puuids: Set[str] = {puuid} if puuid else set()
@@ -1878,6 +1963,10 @@ class MmrEstimator:
         avg_ds = round(statistics.mean([r.my_row.damage_share for r in full_recs]), 3) if full_recs else 0.0
         avg_hs = round(statistics.mean([r.my_row.hex_score for r in records]), 1) if records else 50.0
 
+        tag_lbl = self._classify_haidou_tag(mmr_val)
+        if is_hist_est and mmr_val is not None:
+            tag_lbl = f"历史参考·{tag_lbl}"
+
         est = PlayerEstimate(
             display_name=display_name,
             hero_name="近期综合",
@@ -1889,12 +1978,13 @@ class MmrEstimator:
             confidence_label=me_sc.confidence_label,
             top_percent_text=format_top_percent(mmr_val),
             rank_text="",
-            recent_games=len(active_hex),
+            recent_games=len(active_hex) if active_hex else len(all_hex),
             win_rate=round(wr, 3),
             avg_kda=avg_kda,
             hex_perf_score=avg_hs,
-            tag=self._classify_haidou_tag(mmr_val),
+            tag=tag_lbl,
             anchor_source=me_sc.source_text,
+            is_historical=is_hist_est,
         )
 
         lobby_rank_txt = ""

@@ -81,14 +81,28 @@ class LocalAugmentOcr:
 
         # 预构建清洗后的海克斯检索表: clean_alias -> canonical_name
         self._clean_exact: dict[str, str] = {}
+        self._candidates: List[Tuple[str, str]] = []
+        self.refresh_vocab()
+
+    def refresh_vocab(self) -> None:
+        """热刷新 OCR 封闭海克斯词表（同步游戏版本更新新海克斯后即时生效）"""
+        exact: dict[str, str] = {}
         for alias, canonical in self.store.augment_aliases.items():
             ck = _clean_text(alias)
             if ck:
-                self._clean_exact[ck] = canonical
+                exact[ck] = canonical
         for canonical in self.store.augments_by_name:
-            self._clean_exact[_clean_text(canonical)] = canonical
-
-        self._candidates: List[Tuple[str, str]] = [
+            ck = _clean_text(canonical)
+            if ck:
+                exact[ck] = canonical
+            # 兼容去除常见前缀（任务：/升级：/质变：）后的快速识别
+            for prefix in ("任务：", "升级：", "质变："):
+                if canonical.startswith(prefix):
+                    stripped = _clean_text(canonical[len(prefix):])
+                    if len(stripped) >= 2 and stripped not in exact:
+                        exact[stripped] = canonical
+        self._clean_exact = exact
+        self._candidates = [
             (_clean_text(name), name) for name in self.store.augments_by_name
         ]
 

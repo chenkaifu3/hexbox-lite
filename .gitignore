@@ -5,6 +5,7 @@ __pycache__/
 *.db-shm
 haidou_cache.db*
 data_updates/
+asset_cache/
 *.log
 .venv/
 .idea/

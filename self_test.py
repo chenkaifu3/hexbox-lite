@@ -514,6 +514,83 @@ def run_tests() -> None:
     prof_up = est.analyze_player_profile("p_newcomer", "新面孔#HN1")
     assert prof_up.estimate.estimated_mmr is not None and "Nyström" in prof_up.estimate.anchor_source
 
+    from hex_score import (
+        calc_hex_score,
+        calc_item_hex_score,
+        calc_stage_hex_score,
+        calc_weighted_augment_hex_score,
+        dedup_game_items_with_tear_merge,
+        wilson_lower_bound,
+    )
+    print("5.5 [v1.5 HexScore Wilson95, Weighted Augment, 65/35 Item, Tear Merge & Inactive Historical Fallback]")
+    # (1) Wilson 95% 置信下界防小样本虚高：30场60%胜率 绝不能排在 20,000场55%胜率 前面
+    hs_small, wl_small, lift_small = calc_hex_score(18, 30, 0.50)
+    hs_large, wl_large, lift_large = calc_hex_score(11000, 20000, 0.50)
+    assert wl_small < wl_large and hs_small < hs_large, (
+        f"小样本60%(30场)不应高于大样本55%(2万场): small=({hs_small},{wl_small}), large=({hs_large},{wl_large})"
+    )
+
+    # (2) 全强化符文按实际搭配场次加权，绝不按各英雄等权平均
+    w_hs, w_low, _w_lift, w_tot = calc_weighted_augment_hex_score([
+        (9, 10, 0.50),        # 冷门英雄偶发 90% 胜率
+        (5000, 10000, 0.50),  # 热门英雄 50% 胜率
+    ])
+    assert w_tot == 10010 and w_low < 0.515, f"冷门英雄偶发高胜率不应虚抬加权总评: w_low={w_low}, w_hs={w_hs}"
+
+    # (3) 分轮次 HexScore 采用同一公式（轮次基准替换）
+    st_hs, st_wl, st_lift = calc_stage_hex_score(1200, 2000, 0.52)
+    assert st_wl > 0.52 and st_lift > 0 and st_hs > 55.0
+
+    # (4) 女神泪三系合并统计：大天使(3003)/炽天使(3040)、魔宗(3004)/魔切(3042)、凛冬(3119)/末日寒冬(3121)
+    merged_items = dedup_game_items_with_tear_merge([3003, 3040, 3004, 3042, 3119, 3121, 3089])
+    assert merged_items == ["3003", "3004", "3119", "3089"], f"女神泪三系合并失败: {merged_items}"
+
+    # (5) 装备 HexScore 65/35 构成 + 小样本向中间收缩
+    it_small = calc_item_hex_score("3040", "炽天使之拥", 21, 30, 5000, 10000, [0.50, 0.52, 0.49])
+    it_large = calc_item_hex_score("3040", "炽天使之拥", 2800, 4000, 5000, 10000, [0.50, 0.52, 0.49])
+    assert it_small.item_id == "3003" and it_small.is_tear_merged and not it_small.can_recommend
+    assert it_large.is_high_conf and it_large.shrunk_win_diff > it_small.shrunk_win_diff * 2.5
+    assert it_large.hex_score > it_small.hex_score
+
+    # (6) 近 30 天不活跃玩家：用 30 天前历史有效海斗做只读参考估算（不污染近 30 天超图，不写活跃锁定表）
+    old_ts_ms = now_ms - 45 * 24 * 3600 * 1000
+    hist_games_p = []
+    for k in range(5):
+        gg = copy.deepcopy(stratified_games[k])
+        gg["gameId"] = 99000 + k
+        gg["gameCreation"] = old_ts_ms - k * 3600 * 1000
+        gg["participantIdentities"][0]["player"]["puuid"] = "p_inactive_hist"
+        for s in range(1, 10):
+            gg["participantIdentities"][s]["player"]["puuid"] = f"p_{70 + (s % 10):02d}"
+        hist_games_p.append(gg)
+    edge_before = cache_db.get_hyperedge_stats("HN1", now_ms - 30 * 24 * 3600 * 1000)["total_edges"]
+    # 模拟该玩家只有 45 天前的历史海斗
+    orig_gh = mock_lcu.get_match_history
+    def _hist_mock_gh(puuid, count=60, enrich_details=0):
+        if puuid == "p_inactive_hist":
+            return hist_games_p
+        return orig_gh(puuid, count=count, enrich_details=enrich_details)
+    mock_lcu.get_match_history = _hist_mock_gh
+    try:
+        prof_hist = est.analyze_player_profile("p_inactive_hist", "老兵回归#HN1")
+        assert prof_hist.estimate.estimated_mmr is not None and prof_hist.estimate.is_historical
+        assert prof_hist.estimate.confidence_label == "历史参考"
+        assert "历史参考" in prof_hist.estimate.anchor_source
+        # 确认 45 天前的历史对局绝对没有写进近 30 天超边表，且未写进活跃锁定表
+        edge_after = cache_db.get_hyperedge_stats("HN1", now_ms - 30 * 24 * 3600 * 1000)["total_edges"]
+        assert edge_after == edge_before, "30天前历史对局不应被写入近30天超边池!"
+        assert "p_inactive_hist" not in cache_db.get_spectral_scores_batch("HN1", ["p_inactive_hist"])
+        # 确认详细战绩行携带 hero_id / item_ids / augment_ids 与参团率
+        assert prof_hist.matches and prof_hist.matches[0].my_row.hero_id != ""
+    finally:
+        mock_lcu.get_match_history = orig_gh
+
+    print(
+        f"   PASS: Wilson95压分(30场60%={hs_small} < 2万场55%={hs_large}) | 场次加权({w_low:.3f}) | "
+        f"女神泪三系合并 | 装备65/35收缩({it_small.hex_score}<{it_large.hex_score}) | "
+        f"30天不活跃历史参考(~{prof_hist.estimate.estimated_mmr})"
+    )
+
     print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
     had_backup = os.path.exists(backup_path)
@@ -562,6 +639,13 @@ def run_tests() -> None:
     assert not win.roster_overlay.isVisible(), "再次按 F8 未能隐藏浮窗!"
     print("   PASS: 关闭主界面开关后 F8 仍可随时手动置顶唤出/隐藏！")
 
+    # 顺手触发选牌浮窗渲染与 OCR 词表热刷新冒烟
+    ocr.refresh_vocab()
+    sample_cards = reco.evaluate_cards(list(store.augments_by_name.keys())[:3], my_hero=ashe, stage=2)
+    win.augment_overlay.update_evaluations(sample_cards, my_hero=ashe, picked_augments=[], stage=2)
+    assert win.augment_overlay.isVisible()
+    win.augment_overlay.hide()
+
     QTimer.singleShot(250, win.close)
     QTimer.singleShot(400, app.quit)
     rc = app.exec_()
@@ -570,7 +654,7 @@ def run_tests() -> None:
         os.remove(tmp_db)
     except Exception:
         pass
-    print("\n=== ALL v1.4 SAMPLE TIER, SCHEME A CALIBRATION & CONCURRENCY TESTS PASSED ===")
+    print("\n=== ALL v1.5 HEXSCORE, INACTIVE HISTORICAL, ASSET ICONS & UI TESTS PASSED ===")
 
 
 if __name__ == "__main__":

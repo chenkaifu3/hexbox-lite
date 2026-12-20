@@ -11,7 +11,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
-from data_loader import AugmentInfo, HeroInfo, HexDataStore, SAMPLE_MIN_RECOMMEND
+from data_loader import (
+    AugmentInfo,
+    HeroInfo,
+    HexDataStore,
+    SAMPLE_HIGH_CONF,
+    SAMPLE_MIN_RECOMMEND,
+    classify_sample_tier,
+)
+from hex_score import calc_hex_score, calc_stage_shift_conservative
 from synergy_rules import (
     build_hero_traits,
     evaluate_augment_hero_fit,
@@ -36,9 +44,13 @@ class CardEvaluation:
     rarity: str                  # 白银 / 黄金 / 棱彩
     base_tier: int               # 原始全局梯度 1~5
     final_score: float           # 0 ~ 100 综合得分
-    grade: str                   # "T0 必拿" | "T1 强推" | "T2 可选" | "T3 凑合" | "陷阱慎选"
+    grade: str                   # "T0 必拿" | "T1 强推" | "T2 可选" | "T3 凑合" | "陷阱慎选" | "低样本(仅观察)"
     is_best: bool = False
+    augment_id: str = ""
     base_score: float = 65.0
+    hex_score: float = 55.0
+    wilson_wr_low: Optional[float] = None
+    vs_base_lift: Optional[float] = None
     hero_delta: float = 0.0
     stage_delta: float = 0.0
     matchup_delta: float = 0.0
@@ -154,9 +166,29 @@ class AugmentRecoEngine:
                 aug_info = self.store.augments_by_name.get(canonical)
 
             name = aug_info.name if aug_info else raw_name
+            aug_id = aug_info.id if aug_info else ""
             rarity = aug_info.rarity if aug_info else "未知"
             base_tier = aug_info.tier if aug_info else 3
-            base_score = TIER_BASE_SCORES.get(base_tier, 65.0)
+            hero_base_wr = my_hero.win_rate if my_hero else 0.50
+
+            # 统计样本与 Wilson 95% 下界 HexScore 基准
+            a_games = aug_info.games if aug_info else 0
+            a_wins = aug_info.wins if aug_info else 0
+            if a_games <= 0 and my_hero:
+                # 尝试复用单英雄 × 海克斯搭配真实样本场次（用于样本门槛判定）
+                a_games = int(self.store.hero_aug_matchup_games.get(my_hero.id, {}).get(name, 0) or 0)
+
+            wilson_low: Optional[float] = None
+            vs_lift: Optional[float] = None
+            if aug_info and aug_info.games > 0 and aug_info.wins >= 0:
+                # 有真实胜负统计：严格采用 Wilson 95% 置信下界相对英雄基准胜率计算 HexScore
+                hs_val, w_low, lift_pct = calc_hex_score(a_wins, aug_info.games, hero_base_wr)
+                base_score = hs_val
+                wilson_low = w_low
+                vs_lift = lift_pct
+            else:
+                base_score = TIER_BASE_SCORES.get(base_tier, 65.0)
+                hs_val = base_score
 
             reasons: List[str] = []
 
@@ -166,45 +198,53 @@ class AugmentRecoEngine:
                 hero_delta, h_reason = evaluate_augment_hero_fit(name, hero_traits)
                 if h_reason:
                     sign = "+" if hero_delta >= 0 else ""
-                    reasons.append(f"★ {h_reason} ({sign}{hero_delta:.0f})")
+                    reasons.append(f"{h_reason} ({sign}{hero_delta:.0f})")
 
-            # 维度2: 轮次阶段偏移 (shift 范围通常 -0.15 ~ +0.30，换算 * 85 分，截断 [-12, +14])
+            # 维度2: 轮次阶段偏移（使用方差保守下界收缩，防小样本轮次虚高）
             raw_shift = self.store.stage_shifts.get((name, cur_stage), 0.0)
-            stage_delta = max(-12.0, min(14.0, raw_shift * 85.0))
-            if stage_delta >= 3.5:
-                reasons.append(f"⏳ 第{cur_stage}轮拿处于强势期 (+{stage_delta:.0f})")
-            elif stage_delta <= -3.5:
-                reasons.append(f"⏳ 第{cur_stage}轮拿发力偏慢/时机偏晚 ({stage_delta:.0f})")
+            raw_var = self.store.stage_shift_vars.get((name, cur_stage), 0.0)
+            eff_shift, stage_neff = calc_stage_shift_conservative(raw_shift, raw_var)
+            if a_games <= 0 and stage_neff > 0:
+                a_games = stage_neff
+            stage_delta = max(-12.0, min(14.0, eff_shift * 85.0))
+            if stage_delta >= 3.0:
+                reasons.append(f"第{cur_stage}轮处于强势窗口 (+{stage_delta:.0f})")
+            elif stage_delta <= -3.0:
+                reasons.append(f"第{cur_stage}轮发力偏慢/时机偏晚 ({stage_delta:.0f})")
 
             # 维度3: 敌方阵容针对修正
             matchup_delta, m_reason = self._calc_matchup_delta(
                 name, my_hero, enemy_comp, has_enemies=bool(enemies)
             )
             if m_reason:
-                reasons.append(f"🎯 {m_reason}")
+                reasons.append(m_reason)
 
             # 维度4: 与已选海克斯流派联动 / 互斥
             synergy_delta, s_notes = evaluate_pair_synergy(name, picked)
             # 联动与冲突说明置于最醒目位置
             reasons = s_notes + reasons
 
+            if wilson_low is not None and vs_lift is not None:
+                reasons.insert(
+                    0,
+                    f"Wilson95保守胜率 {wilson_low:.1%}（相对基准 {vs_lift:+.1f}%）",
+                )
+
             if not reasons:
-                reasons.append(f"通用强度 T{base_tier}（{rarity}阶稳健选项）")
+                reasons.append(f"通用梯度 T{base_tier}（{rarity}阶稳健选项）")
 
             raw_total = base_score + hero_delta + stage_delta + matchup_delta + synergy_delta
             final_score = round(max(5.0, min(99.5, raw_total)), 1)
 
-            a_games = aug_info.games if aug_info else 0
-            a_tier_lbl = aug_info.sample_tier if aug_info else "未标场次"
-            a_is_low = bool(aug_info and 0 < aug_info.games < SAMPLE_MIN_RECOMMEND)
-            a_is_high = bool(aug_info and aug_info.is_high_conf)
+            a_tier_lbl, a_can_rec, a_is_high = classify_sample_tier(a_games)
+            a_is_low = bool(a_games > 0 and not a_can_rec)
 
             if a_is_low:
                 grade = "低样本(仅观察)"
                 reasons.insert(0, f"低样本({a_games}场<{SAMPLE_MIN_RECOMMEND})，仅作观察线索，不进入推荐")
-            elif final_score >= 86.0:
+            elif final_score >= 85.0:
                 grade = "T0 必拿"
-            elif final_score >= 76.0:
+            elif final_score >= 75.5:
                 grade = "T1 强推"
             elif final_score >= 65.0:
                 grade = "T2 可选"
@@ -221,7 +261,11 @@ class AugmentRecoEngine:
                     base_tier=base_tier,
                     final_score=final_score,
                     grade=grade,
+                    augment_id=aug_id,
                     base_score=base_score,
+                    hex_score=round(hs_val, 1),
+                    wilson_wr_low=wilson_low,
+                    vs_base_lift=vs_lift,
                     hero_delta=round(hero_delta, 1),
                     stage_delta=round(stage_delta, 1),
                     matchup_delta=round(matchup_delta, 1),

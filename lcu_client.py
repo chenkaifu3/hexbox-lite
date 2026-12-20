@@ -182,6 +182,28 @@ class LcuConnector:
             pass
         return None
 
+    def get_bytes(self, path: str) -> Optional[bytes]:
+        """从运行中的 LOL 客户端本地回环接口拉取英雄/装备/海克斯原生 PNG 图标"""
+        if not path:
+            return None
+        if not self._http and not self.discover():
+            return None
+        try:
+            http = self._http
+            if http is None:
+                return None
+            p = path if path.startswith("/") else f"/{path}"
+            resp = http.get(p)
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+            if resp.status_code == 401:
+                self._close_lcu()
+        except httpx.ConnectError:
+            self._close_lcu()
+        except Exception:
+            pass
+        return None
+
     def fetch_cherry_augments_map(self) -> Dict[str, str]:
         if self._cherry_augments_loaded:
             return {}
