@@ -37,6 +37,7 @@ from mmr_estimator import (
     MmrEstimator,
     _compute_lcc_int,
     _extract_5v5_and_parties,
+    _scores_from_axis_subset,
     _solve_party_corrected_axis,
     _solve_sparse_2core_int,
     build_incidence_hypergraph,
@@ -771,6 +772,13 @@ def run_tests() -> None:
         f"   PASS: CG联立方程 0单排被带方反解 | 大神(92)={ax_cg[92]:+.2f} vs "
         f"0单排搭档(100)={ax_cg[100]:+.2f} (原单步={ax_no_cg[100]:+.2f})"
     )
+    # 校验高场次参照 CDF 映射：参照池为 [-2..+2] 均匀分布，哪怕混入大量 0.0 低场次堆叠点也不改变中位与端点映射
+    ax_ref_test = np.concatenate([np.linspace(-2.0, 2.0, 1001), np.zeros(3000)])
+    sc_ref_clean = _scores_from_axis_subset(ax_ref_test, np.array([0, 500, 1000]), ref_idx=np.arange(1001))
+    assert abs(sc_ref_clean[1] - 1367.0) <= 5.0 and sc_ref_clean[2] > 2800.0 and sc_ref_clean[0] < 300.0, (
+        f"高场次参照CDF映射异常: {sc_ref_clean}"
+    )
+    print(f"   PASS: 高场次参照CDF抗堆叠 | 低={sc_ref_clean[0]:.0f}, 中位={sc_ref_clean[1]:.0f}, 顶={sc_ref_clean[2]:.0f}")
 
     # 同步校验 _nystrom_project_player 已对齐主模型：同车队权重=0 + 5v5 队均残差解耦 + 1/k 加权 + 同队占比>=85%
     def _mk_5v5_game(gid: int, t100_pus: list, t200_pus: list) -> dict:

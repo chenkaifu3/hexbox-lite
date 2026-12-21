@@ -48,6 +48,9 @@ _MIN_SNAPSHOT_EDGES_WARN = 3000
 _PARTY_DECOUPLE_ALPHA = 0.45
 _PARTY_SMOOTH_PRIOR = 3.0
 _PARTY_CG_LAMBDA = 0.65
+_PARTY_CG_DEG_RATIO = 0.05
+_REF_CDF_MIN_GAMES = 15
+_REF_CDF_MIN_PLAYERS = 500
 
 
 def haidou_top_percent(score: float) -> float:
@@ -679,13 +682,32 @@ def _vectorized_orient_by_wins(
     return axis, 1, float(t_stat)
 
 
-def _scores_from_axis_subset(axis: np.ndarray, active_idx: np.ndarray) -> np.ndarray:
-    """按活跃节点等权经验百分位 + 半格修正查固定尺子映射海斗分（向量化）"""
+def _scores_from_axis_subset(
+    axis: np.ndarray,
+    active_idx: np.ndarray,
+    ref_idx: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    按参照池等权经验百分位 + 半格修正查固定尺子映射海斗分（向量化）：
+    - 当 ref_idx 有效时（如高置信 games>=15 核心人群），用 ref_idx 建干净全服参照尺子，
+      避免大量 3~14 场稀疏收缩节点把人口密集腰部 CDF 挤弯成弓形；
+    - 小样本未传 ref_idx 时，直接按 active_idx 自身等权排百分位。
+    """
     n = int(active_idx.size)
     out = np.zeros(n, dtype=np.float64)
     if n == 0:
         return out
     vals = axis[active_idx]
+    if ref_idx is not None and int(ref_idx.size) >= 3:
+        ref_sorted = np.sort(axis[ref_idx])
+        n_ref = float(ref_sorted.size)
+        pos_asc = np.searchsorted(ref_sorted, vals, side="left")
+        ranks_from_top = n_ref - pos_asc.astype(np.float64)
+        top_pcts = np.clip(((ranks_from_top - 0.5) / n_ref) * 100.0, 1e-4, 100.0 - 1e-4)
+        for i in range(n):
+            out[i] = haidou_score_from_top_percent(float(top_pcts[i]))
+        return out
+
     order_desc = np.argsort(-vals, kind="mergesort")
     ranks = np.empty(n, dtype=np.float64)
     ranks[order_desc] = np.arange(n, dtype=np.float64)
@@ -891,15 +913,19 @@ def _solve_party_joint_cg(
 
     unit_game = np.repeat(np.arange(n_games, dtype=np.int32), 10)[head_flat]
     game_cnt = np.maximum(np.bincount(unit_game, minlength=n_games).astype(np.float64), 1.0)
-    lam = max(0.05, float(lam_prior))
+    lam_cap = max(0.05, float(lam_prior))
+    deg_5v5 = np.bincount(tw.ravel(), minlength=n_players) + np.bincount(tl.ravel(), minlength=n_players)
+    # 按度数温和自适应先验正则：3~12场温和降正则防向重心收缩；1~2场边缘节点维持0.40稳健先验防奇异尖峰
+    lam_active = np.minimum(lam_cap, np.maximum(0.15, _PARTY_CG_DEG_RATIO * deg_5v5.astype(np.float64)))
+    lam_vec = np.where(deg_5v5 >= 3, lam_active, min(lam_cap, 0.40))
 
     def _matvec(v: np.ndarray) -> np.ndarray:
         u = mat_m @ v
         mu = np.bincount(unit_game, weights=u, minlength=n_games) / game_cnt
-        return (mat_mt @ (u - mu[unit_game])) + lam * v
+        return (mat_mt @ (u - mu[unit_game])) + lam_vec * v
 
     op = LinearOperator((n_players, n_players), matvec=_matvec, dtype=np.float64)
-    rhs = lam * x_prior
+    rhs = lam_vec * x_prior
     try:
         sol, _info = cg(op, rhs, x0=x_prior, rtol=cg_tol, maxiter=cg_maxiter)
     except TypeError:
@@ -908,11 +934,14 @@ def _solve_party_joint_cg(
     if not np.all(np.isfinite(sol)):
         return None
     sol[~has_5v5] = 0.0
-    mu2 = float(np.mean(sol[norm_mask]))
-    sd2 = float(np.std(sol[norm_mask]))
+    # 优先以稳健核心 (deg>=15 若足够) 估计全图零均值单位方差，并对极端近奇异尖峰做 ±6σ 护栏截断
+    core_norm = (deg_5v5 >= _REF_CDF_MIN_GAMES) & has_5v5
+    stat_mask = core_norm if int(np.sum(core_norm)) >= _REF_CDF_MIN_PLAYERS else norm_mask
+    mu2 = float(np.mean(sol[stat_mask]))
+    sd2 = float(np.std(sol[stat_mask]))
     if sd2 < 1e-12:
         return None
-    sol[has_5v5] = (sol[has_5v5] - mu2) / sd2
+    sol[has_5v5] = np.clip((sol[has_5v5] - mu2) / sd2, -6.0, 6.0)
     return sol
 
 
@@ -1012,7 +1041,7 @@ def _solve_party_corrected_axis(
         if sd_n < 1e-12:
             break
         x_next = np.zeros(n_players, dtype=np.float64)
-        x_next[has_5v5] = (x_raw[has_5v5] - mu_n) / sd_n
+        x_next[has_5v5] = np.clip((x_raw[has_5v5] - mu_n) / sd_n, -8.0, 8.0)
 
         # 步间增量收敛判据（用均方根差，与样本量无关）
         step_rms = float(np.sqrt(np.mean((x_next[norm_mask] - xn_m) ** 2)))
@@ -1620,7 +1649,10 @@ class MmrEstimator:
                 axis_agreement = abs(float(np.corrcoef(va, vb)[0, 1])) if (sa > 1e-12 and sb > 1e-12) else 0.0
                 del chk_ax
 
-        pt_scores_arr = _scores_from_axis_subset(full_axis, active_idx)
+        # 大样本下优先用高置信核心人群 (games >= 15) 构建经验百分位参照尺子，避免稀疏收缩节点挤弯中段 CDF
+        hi_ref_idx = np.flatnonzero(dv_all >= _REF_CDF_MIN_GAMES)
+        ref_idx = hi_ref_idx if int(hi_ref_idx.size) >= _REF_CDF_MIN_PLAYERS else active_idx
+        pt_scores_arr = _scores_from_axis_subset(full_axis, active_idx, ref_idx=ref_idx)
 
         # 真实整图 5 折超边重采样（每折删 20% 边后先做轻量化 LCC 保连通，杜绝断桥假性抖动）
         fmat: Optional[np.ndarray] = None
@@ -1688,7 +1720,11 @@ class MmrEstimator:
                 if fold_active_idx.size < 3:
                     continue
                 sub_aligned = _align_axis_vec(sub_raw, full_axis, fold_active_idx)
-                fmat[fold, present_mask] = _scores_from_axis_subset(sub_aligned, fold_active_idx)
+                fold_hi_ref = np.flatnonzero(dv_sub >= max(3, int(round(_REF_CDF_MIN_GAMES * 0.8))))
+                fold_ref_idx = fold_hi_ref if int(fold_hi_ref.size) >= _REF_CDF_MIN_PLAYERS else fold_active_idx
+                fmat[fold, present_mask] = _scores_from_axis_subset(
+                    sub_aligned, fold_active_idx, ref_idx=fold_ref_idx
+                )
                 any_fold_ok = True
             if not any_fold_ok:
                 fmat = None
@@ -1749,13 +1785,13 @@ class MmrEstimator:
                     conf = "较少"
                 yield (pu, ax_val, pt_mmr, lo, hi, conf, gcnt)
 
-        # 保存全服有序谱轴（最多等距抽样 20,000 点，用于新面孔 Nyström 二分分位查找）
-        active_axes_sorted = np.sort(full_axis[active_idx]) if active_idx.size > 0 else np.empty(0, dtype=np.float64)
-        if active_axes_sorted.size > 20000:
-            pick_idx = np.linspace(0, active_axes_sorted.size - 1, 20000).astype(np.int64)
-            stored_axes = [round(float(x), 6) for x in active_axes_sorted[pick_idx]]
+        # 保存与快照严格同口径的全服有序参照谱轴（最多等距抽样 20,000 点，用于新面孔 Nyström 二分分位查找）
+        ref_axes_sorted = np.sort(full_axis[ref_idx]) if ref_idx.size > 0 else np.empty(0, dtype=np.float64)
+        if ref_axes_sorted.size > 20000:
+            pick_idx = np.linspace(0, ref_axes_sorted.size - 1, 20000).astype(np.int64)
+            stored_axes = [round(float(x), 6) for x in ref_axes_sorted[pick_idx]]
         else:
-            stored_axes = [round(float(x), 6) for x in active_axes_sorted]
+            stored_axes = [round(float(x), 6) for x in ref_axes_sorted]
 
         meta = {
             "region": reg,
