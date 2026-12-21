@@ -1954,13 +1954,29 @@ class MmrEstimator:
         """
         snap_hit = self.lcu.cache_db.get_snapshot_scores_batch(reg, [puuid]).get(puuid)
         n_live = len(active_hex_games)
-        upgrade_to_live_proj = bool(
+        built_at_ms = int((meta or {}).get("built_at") or 0) * 1000
+        new_since_snap = (
+            sum(1 for g in active_hex_games if int(g.get("gameCreation") or 0) > built_at_ms)
+            if built_at_ms > 0
+            else 0
+        )
+        snap_stale = bool(built_at_ms > 0 and (int(time.time() * 1000) - built_at_ms) >= 7 * 86400 * 1000)
+
+        low_sample_upgrade = bool(
             snap_hit
             and snap_hit["games_count"] < 15
             and n_live >= 5
             and n_live > snap_hit["games_count"]
         )
-        if snap_hit and not upgrade_to_live_proj and (snap_hit["games_count"] >= 3 or snap_hit["mmr"] is not None):
+        new_games_upgrade = bool(
+            snap_hit
+            and n_live >= 5
+            and (new_since_snap >= 5 or (snap_stale and new_since_snap >= 1))
+        )
+        upgrade_to_live_proj = low_sample_upgrade or new_games_upgrade
+
+        def _make_snap_result() -> CachedHaidouScore:
+            assert snap_hit is not None
             total_e = int(meta.get("total_edges") or 0) if meta else 0
             if snap_hit["mmr"] is not None:
                 base_txt = f"冻结全服谱快照 ({total_e} 局 / 近30天 {snap_hit['games_count']} 局)"
@@ -1984,6 +2000,9 @@ class MmrEstimator:
                 is_full_profile=True,
             )
 
+        if snap_hit and not upgrade_to_live_proj and (snap_hit["games_count"] >= 3 or snap_hit["mmr"] is not None):
+            return _make_snap_result()
+
         latest = self._latest_gid(active_hex_games)
         if not force_refresh and n_live >= 3:
             locked = self.lcu.cache_db.get_spectral_scores_batch(reg, [puuid]).get(puuid)
@@ -1995,8 +2014,16 @@ class MmrEstimator:
             proj.mmr = self._apply_scale_calibration(reg, proj.mmr)
             proj.ci_low, proj.ci_high = self._apply_interval_calibration(reg, proj.ci_low, proj.ci_high)
             proj.display_name = display_name
+            if new_games_upgrade and new_since_snap > 0:
+                proj.source_text = self._build_source_note(
+                    f"新局实时刷新 (快照后 +{new_since_snap} 场 / 近30天 {n_live} 场)", meta
+                )
             self.lcu.cache_db.put_spectral_score(proj)
             return proj
+
+        # 实时增量刷新未能命中足够锚点时，若原本有有效冻结快照分则安全回退，绝不丢分
+        if snap_hit and snap_hit["mmr"] is not None:
+            return _make_snap_result()
 
         # 近 30 天不活跃（<3 场或无近期交集）：尝试用 30 天前历史海斗对局做只读参考投影
         hist_games = list(all_hex_games or [])

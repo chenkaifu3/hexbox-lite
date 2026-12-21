@@ -825,6 +825,41 @@ def run_tests() -> None:
         f"带妹拆解={sc_booster.mmr} (>{mid_mmr_ref}) | 1/k混合加权={sc_mix.mmr} | 撞车防误判OK"
     )
 
+    # 校验 v1.8.1 快照老玩家 (games_count>=15) 新打 >=5 场海斗自动增量实时刷新 + <5 场保持冻结不变
+    snap_built_s = int(time.time()) - 3600
+    fake_meta_inc = {"region": "HN1", "built_at": snap_built_s, "total_edges": 10000, "lambda2": 0.94}
+    with cache_db._lock:
+        cache_db._conn.execute(
+            """
+            INSERT OR REPLACE INTO spectral_snapshot_v1
+            (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("HN1", "p_vet_inc", 0.0, 1367, 1300, 1430, "较充足", 25, snap_built_s),
+        )
+        cache_db._conn.commit()
+    old_ts_ms = (snap_built_s - 7200) * 1000
+    new_ts_ms = (snap_built_s + 1800) * 1000
+    vet_games_few_new = []
+    for i in range(4):
+        gg = _mk_5v5_game(95000 + i, ["p_vet_inc", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"], [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"])
+        gg["gameCreation"] = new_ts_ms + i * 1000
+        vet_games_few_new.append(gg)
+    for i in range(2):
+        gg = _mk_5v5_game(95100 + i, ["p_vet_inc", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"], [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"])
+        gg["gameCreation"] = old_ts_ms + i * 1000
+        vet_games_few_new.append(gg)
+    sc_vet_stay = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_few_new, fake_meta_inc, nys_axes, nys_sorted)
+    assert sc_vet_stay.mmr == 1367, f"仅新打4场时老玩家不应跳过冻结快照: {sc_vet_stay}"
+
+    gg5 = _mk_5v5_game(95005, ["p_vet_inc", "hi_4_0", "hi_4_1", "hi_4_2", "hi_4_3"], ["hi_4_4", "hi_4_5", "hi_4_6", "hi_4_7", "hi_4_8"])
+    gg5["gameCreation"] = new_ts_ms + 5000
+    vet_games_5new = vet_games_few_new + [gg5]
+    sc_vet_upd = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_inc, nys_axes, nys_sorted)
+    assert sc_vet_upd.mmr is not None and sc_vet_upd.mmr > 1800, f"新打>=5场未触发实时增量刷新: {sc_vet_upd}"
+    assert "新局实时刷新" in sc_vet_upd.source_text, f"来源说明未标注增量刷新: {sc_vet_upd.source_text}"
+    print(f"   PASS: 快照老玩家增量刷新 | +4场保持冻结({sc_vet_stay.mmr}) -> +5场自动实时刷新({sc_vet_upd.mmr})")
+
     print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
     had_backup = os.path.exists(backup_path)
