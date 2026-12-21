@@ -1128,6 +1128,75 @@ def run_tests() -> None:
         assert "anchor_gold_1" in pulled_order[:3] and "anchor_gold_2" in pulled_order[:3], f"黄金锚点未优先保鲜: {pulled_order}"
         assert added_tally[0] >= 2, f"增量回调计数异常: {added_tally}"
         print(f"   PASS: 漏日补额(3d->{t3}, 5d->{t5}) | 局内拦截重建 | 锚点优先保鲜 | 定额自动停采(+{added_tally[0]}场)")
+
+        # 7) 紧凑只读二进制离线快照 (mmap 28B/rec) 导出、空壳 SQLite 零内存秒查 & 本地新快照优先切换
+        from binary_snapshot import export_binary_snapshot
+
+        bin_dir = tempfile.mkdtemp(prefix="hexbox_bin_test_")
+        try:
+            src_bin_db = os.path.join(bin_dir, "src.db")
+            dst_bin = os.path.join(bin_dir, "snapshot_hn1.bin")
+            shell_db_path = os.path.join(bin_dir, "haidou_cache.db")
+            sdb = HaidouCacheDB(src_bin_db)
+            sdb.save_spectral_snapshot(
+                "HN1",
+                {
+                    "region": "HN1",
+                    "built_at": 1797873700,
+                    "total_edges": 100000,
+                    "total_players": 5000,
+                    "scored_players": 2,
+                    "lambda2": 0.942,
+                    "win_t_stat": 88.5,
+                    "lcc_ratio": 1.0,
+                    "axis_agreement": 0.996,
+                    "sorted_axes": [-1.5, 0.0, 1.5],
+                },
+                [
+                    ("0a87eabd-0453-587d-9b9d-0dddd00b7348", 1.25, 2450, 2360, 2540, "较充足", 28),
+                    ("572e37f8-2e57-5ac0-b290-43b023ca75cb", -0.85, 1120, 1020, 1220, "一般", 9),
+                    ("ba81d62a-238b-5bf8-a546-eabfbb2293f1", 0.12, None, 0, 0, "抖动过大", 4),
+                    ("9a80d8f2-143b-5c6b-a73f-7e243c4a401b", 0.01, None, 0, 0, "较少", 1),
+                ],
+            )
+            sdb.close()
+            rc_bin, sc_bin, ed_bin = export_binary_snapshot(src_bin_db, dst_bin, region="HN1", min_games=3)
+            assert rc_bin == 3 and sc_bin == 2 and ed_bin == 100000, f"二进制导出计数异常: {rc_bin},{sc_bin},{ed_bin}"
+
+            shell_db = HaidouCacheDB(shell_db_path)
+            bmeta = shell_db.get_snapshot_meta("HN1")
+            assert bmeta and bmeta["total_edges"] == 100000 and abs(bmeta["win_t_stat"] - 88.5) < 1e-6
+            bscores = shell_db.get_snapshot_scores_batch(
+                "HN1",
+                [
+                    "0a87eabd-0453-587d-9b9d-0dddd00b7348",
+                    "ba81d62a-238b-5bf8-a546-eabfbb2293f1",
+                    "9a80d8f2-143b-5c6b-a73f-7e243c4a401b",
+                ],
+            )
+            assert bscores["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["mmr"] == 2450
+            assert bscores["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["confidence_label"] == "较充足"
+            assert bscores["ba81d62a-238b-5bf8-a546-eabfbb2293f1"]["mmr"] is None
+            assert bscores["ba81d62a-238b-5bf8-a546-eabfbb2293f1"]["confidence_label"] == "抖动过大"
+            assert "9a80d8f2-143b-5c6b-a73f-7e243c4a401b" not in bscores
+            banch = shell_db.get_snapshot_anchors_batch(
+                "HN1",
+                ["0a87eabd-0453-587d-9b9d-0dddd00b7348", "ba81d62a-238b-5bf8-a546-eabfbb2293f1"],
+            )
+            assert "0a87eabd-0453-587d-9b9d-0dddd00b7348" in banch and "ba81d62a-238b-5bf8-a546-eabfbb2293f1" not in banch
+            bst = shell_db.get_hyperedge_stats_fast("HN1", 0)
+            assert bst["total_edges"] == 100000 and bst["active_players_ge3"] == 2
+            # 本地新建更新时间戳的 SQLite 快照后自动切回本地 SQLite
+            shell_db.save_spectral_snapshot(
+                "HN1",
+                {"region": "HN1", "built_at": 1797999999, "total_edges": 120000, "total_players": 6000, "scored_players": 1, "lambda2": 0.95, "win_t_stat": 90.0, "sorted_axes": [0.0]},
+                [("0a87eabd-0453-587d-9b9d-0dddd00b7348", 1.5, 2600, 2500, 2700, "较充足", 30)],
+            )
+            assert shell_db.get_snapshot_scores_batch("HN1", ["0a87eabd-0453-587d-9b9d-0dddd00b7348"])["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["mmr"] == 2600
+            shell_db.close()
+            print(f"   PASS: 只读二进制离线快照(28B/rec mmap)导出、空壳秒查、抖动过滤与新本地快照自动接管全绿!")
+        finally:
+            shutil.rmtree(bin_dir, ignore_errors=True)
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

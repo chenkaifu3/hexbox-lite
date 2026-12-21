@@ -21,6 +21,7 @@ import time
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 import zlib
 
+from binary_snapshot import BinarySnapshotReader
 from hex_score import dedup_game_items_with_tear_merge
 
 
@@ -83,7 +84,9 @@ class CachedHaidouScore:
 class HaidouCacheDB:
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self.db_path = db_path
+        self._db_dir = os.path.dirname(os.path.abspath(self.db_path))
         self._lock = threading.Lock()
+        self._bin_readers: Dict[str, Tuple[float, BinarySnapshotReader]] = {}
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._init_schema()
 
@@ -242,10 +245,56 @@ class HaidouCacheDB:
 
     def close(self) -> None:
         with self._lock:
+            for _mt, rd in list(self._bin_readers.values()):
+                try:
+                    rd.close()
+                except Exception:
+                    pass
+            self._bin_readers.clear()
             try:
                 self._conn.close()
             except Exception:
                 pass
+
+    def _get_bin_reader_if_preferred(self, region: str) -> Optional[BinarySnapshotReader]:
+        """
+        优先使用同目录紧凑只读二进制快照 (snapshot_<region>.bin, mmap 零内存二分秒查)：
+        - 若本地 SQLite 尚无快照，或二进制快照比本地 SQLite 更新，则透明走只读二进制；
+        - 若本机已自行重建更新的本地 SQLite 快照，则自动优先使用本地最新 SQLite。
+        """
+        reg = (region or "HN1").upper()
+        bin_path = os.path.join(self._db_dir, f"snapshot_{reg.lower()}.bin")
+        if not os.path.exists(bin_path):
+            return None
+        try:
+            mtime = os.path.getmtime(bin_path)
+        except OSError:
+            return None
+
+        with self._lock:
+            cached = self._bin_readers.get(reg)
+            if cached is None or abs(cached[0] - mtime) > 1e-6:
+                if cached is not None:
+                    try:
+                        cached[1].close()
+                    except Exception:
+                        pass
+                try:
+                    rd = BinarySnapshotReader(bin_path)
+                except Exception:
+                    self._bin_readers.pop(reg, None)
+                    return None
+                self._bin_readers[reg] = (mtime, rd)
+            else:
+                rd = cached[1]
+            row = self._conn.execute(
+                "SELECT built_at FROM spectral_snapshot_meta WHERE region = ?", (reg,)
+            ).fetchone()
+            sql_built_at = int(row[0]) if row and row[0] is not None else 0
+
+        if sql_built_at >= rd.built_at and sql_built_at > 0:
+            return None
+        return rd
 
     @staticmethod
     def _decode_game_payload(raw) -> Optional[dict]:
@@ -843,6 +892,15 @@ class HaidouCacheDB:
             act_p = int(mrow[1]) if mrow else 0
         finally:
             conn.close()
+        if total_edges == 0 or act_p == 0:
+            br = self._get_bin_reader_if_preferred(reg)
+            if br is not None:
+                if total_edges == 0:
+                    total_edges = int(br.meta.get("total_edges") or 0)
+                if tot_p == 0:
+                    tot_p = int(br.meta.get("total_players") or 0)
+                if act_p == 0:
+                    act_p = int(br.meta.get("scored_players") or 0)
         return {
             "total_edges": total_edges,
             "total_players": tot_p,
@@ -1029,6 +1087,9 @@ class HaidouCacheDB:
 
     def get_snapshot_meta(self, region: str) -> Optional[dict]:
         reg = (region or "HN1").upper()
+        br = self._get_bin_reader_if_preferred(reg)
+        if br is not None:
+            return dict(br.meta)
         with self._lock:
             row = self._conn.execute(
                 """
@@ -1061,6 +1122,9 @@ class HaidouCacheDB:
         if not puuids:
             return {}
         reg = (region or "HN1").upper()
+        br = self._get_bin_reader_if_preferred(reg)
+        if br is not None:
+            return br.lookup_scores_batch(puuids)
         out: Dict[str, dict] = {}
         with self._lock:
             for i in range(0, len(puuids), 200):
@@ -1095,6 +1159,9 @@ class HaidouCacheDB:
         if not puuids:
             return {}
         reg = (region or "HN1").upper()
+        br = self._get_bin_reader_if_preferred(reg)
+        if br is not None:
+            return br.lookup_anchors_batch(puuids, min_games=min_games)
         uniq = list(dict.fromkeys(str(p) for p in puuids if p))
         if not uniq:
             return {}
@@ -1124,6 +1191,9 @@ class HaidouCacheDB:
         if not puuids:
             return {}
         reg = (region or "HN1").upper()
+        br = self._get_bin_reader_if_preferred(reg)
+        if br is not None:
+            return br.lookup_axes_batch(puuids)
         uniq = list(dict.fromkeys(str(p) for p in puuids if p))
         if not uniq:
             return {}

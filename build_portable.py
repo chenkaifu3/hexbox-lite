@@ -1,26 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-HexBox-Lite 单机全能绿色免安装版一键打包脚本 (build_portable.py)
+HexBox-Lite 最精简绿色免安装版一键打包脚本 v1.9.2 (build_portable.py)
 产物：
-  release/HexBox-Lite_v1.5_HN1_Portable.zip
-特性：
+  release/HexBox-Lite_v1.9.2_HN1_Portable.zip
+核心精简特性：
   1. 双击 HexBox-Lite.exe 即用，无需目标电脑安装 Python 或 D:\\HexBox；
-  2. 仅打包必需中文 OCR 模型 (PP-OCRv5_mobile_rec.onnx) 与 ~800KB 静态游戏数据；
-  3. 自动从本机 haidou_cache.db 只读导出纯净精简离线快照库（仅含 254 万+ 玩家
-     spectral_snapshot_v1 与 spectral_snapshot_meta，剥离 ~800MB 原始对局与个人记录）；
-  4. 自动附带已校准好的 data_updates/hexdata_calibration.json（8 点全分段官网标尺）。
+  2. 采用紧凑只读二进制离线快照 snapshot_hn1.bin（16 字节定长 UUID 排序 + 28B/人 + mmap 零内存二分秒查），
+     111 万+ 有效快照玩家仅 ~31 MB（较 SQLite 版直降 ~87% 体积，零锁表、零 WAL 损坏风险）；
+  3. 仅打包必需中文 OCR 模型 (PP-OCRv5_mobile_rec.onnx) 与 ~800 KB 静态游戏数据；
+  4. 自动裁剪未用到的 opencv_videoio_ffmpeg 与无用 Qt 插件/翻译/QML，并将便携版自动爬虫默认设为关闭；
+  5. 打包前自动清除旧版产物，打包后自动清理临时 build/ 与 .spec 文件，支持 --snapshot-only 单独导出最新 .bin。
 """
 from __future__ import annotations
 
+import argparse
+import glob
+import json
 import os
 import shutil
-import sqlite3
-import subprocess
 import sys
 import time
 import zipfile
 
 
+APP_VERSION = "v1.9.2"
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 HEXBOX_SRC = r"D:\HexBox"
 DIST_DIR = os.path.join(ROOT_DIR, "dist", "HexBox-Lite")
@@ -57,6 +60,25 @@ EXCLUDES = [
     "PyQt6",
     "PySide6",
     "PySide2",
+    "PyQt5.QtWebEngine",
+    "PyQt5.QtWebEngineCore",
+    "PyQt5.QtWebEngineWidgets",
+    "PyQt5.QtQml",
+    "PyQt5.QtQuick",
+    "PyQt5.QtMultimedia",
+    "PyQt5.QtSql",
+    "PyQt5.QtTest",
+    "PyQt5.QtNetwork",
+    "PyQt5.QtBluetooth",
+    "PyQt5.QtPositioning",
+    "PyQt5.QtLocation",
+    "PyQt5.QtSensors",
+    "PyQt5.QtSerialPort",
+    "PyQt5.QtPrintSupport",
+    "PyQt5.QtOpenGL",
+    "PyQt5.QtDBus",
+    "PyQt5.QtXml",
+    "PyQt5.QtDesigner",
     "torch",
     "tensorflow",
     "sklearn",
@@ -64,95 +86,69 @@ EXCLUDES = [
     "lxml",
 ]
 
+UNUSED_QT_DLL_PREFIXES = (
+    "Qt5WebEngine",
+    "Qt5Quick",
+    "Qt5Qml",
+    "Qt5Multimedia",
+    "Qt5Designer",
+    "Qt5Location",
+    "Qt5Positioning",
+    "Qt5Sensors",
+    "Qt5Bluetooth",
+    "Qt5Nfc",
+    "Qt5SerialPort",
+    "Qt5Sql",
+    "Qt5Test",
+    "Qt5WebSockets",
+    "Qt5WebChannel",
+    "Qt5Network",
+    "Qt5PrintSupport",
+    "Qt5OpenGL",
+    "Qt5DBus",
+    "Qt5Xml",
+    "opengl32sw",
+    "d3dcompiler_",
+)
 
-def export_slim_snapshot_db(src_db_path: str, dst_db_path: str) -> tuple[int, int, int]:
-    """只读导出精简离线快照库（仅 spectral_snapshot_v1 + spectral_snapshot_meta，不含原始局与个人详单）"""
-    if os.path.exists(dst_db_path):
-        os.remove(dst_db_path)
+UNUSED_QT_PLUGIN_DIRS = (
+    "sqldrivers",
+    "mediaservice",
+    "audio",
+    "bearer",
+    "geoservices",
+    "position",
+    "printsupport",
+    "sensorgestures",
+    "sensors",
+    "webview",
+    "playlistformats",
+    "qmltooling",
+    "scenegraph",
+)
 
-    # 先用项目正式类初始化完整表结构，保证与新版软件 100% 兼容
-    sys.path.insert(0, ROOT_DIR)
-    from cache_store import HaidouCacheDB
 
-    tmp_init = HaidouCacheDB(dst_db_path)
-    tmp_init.close()
-
-    dst = sqlite3.connect(dst_db_path)
-    src = sqlite3.connect(f"file:{src_db_path}?mode=ro", uri=True)
-    try:
-        dst.execute("PRAGMA journal_mode=OFF;")
-        dst.execute("PRAGMA synchronous=OFF;")
-        dst.execute("PRAGMA temp_store=MEMORY;")
-
-        # 复制 spectral_snapshot_meta
-        meta_rows = src.execute(
-            """
-            SELECT region, built_at, total_edges, total_players, scored_players,
-                   lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement
-            FROM spectral_snapshot_meta
-            """
-        ).fetchall()
-        dst.executemany(
-            """
-            INSERT OR REPLACE INTO spectral_snapshot_meta
-            (region, built_at, total_edges, total_players, scored_players,
-             lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            meta_rows,
-        )
-
-        # 流式批量复制 spectral_snapshot_v1（254万行仅需数秒，低内存）
-        cur_src = src.execute(
-            """
-            SELECT region, puuid, axis_val, mmr, ci_low, ci_high,
-                   confidence_label, games_count, updated_at
-            FROM spectral_snapshot_v1
-            """
-        )
-        total_rows = 0
-        scored_rows = 0
-        while True:
-            batch = cur_src.fetchmany(50000)
-            if not batch:
-                break
-            dst.executemany(
-                """
-                INSERT INTO spectral_snapshot_v1
-                (region, puuid, axis_val, mmr, ci_low, ci_high,
-                 confidence_label, games_count, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                batch,
-            )
-            total_rows += len(batch)
-            scored_rows += sum(1 for r in batch if r[3] is not None)
-        dst.commit()
-
-        # 压实并切回干净单文件 DELETE 模式（防止打包带入 -wal/-shm）
-        dst.execute("PRAGMA journal_mode=DELETE;")
-        dst.execute("VACUUM;")
-        dst.commit()
-    finally:
-        src.close()
-        dst.close()
-
-    # 清理可能残留的 wal/shm
-    for suf in ("-wal", "-shm"):
-        p = dst_db_path + suf
-        if os.path.exists(p):
+def clean_old_artifacts() -> None:
+    """清除旧版打包目录、残留 spec 与旧 release 压缩包"""
+    for p in (
+        os.path.join(ROOT_DIR, "build"),
+        os.path.join(ROOT_DIR, "dist"),
+        os.path.join(ROOT_DIR, "HexBox-Lite.spec"),
+    ):
+        if os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+        elif os.path.exists(p):
             os.remove(p)
-
-    edges_meta = int(meta_rows[0][2]) if meta_rows else 0
-    return total_rows, scored_rows, edges_meta
+    if os.path.isdir(RELEASE_DIR):
+        for old_zip in glob.glob(os.path.join(RELEASE_DIR, "HexBox-Lite_*.zip")):
+            try:
+                os.remove(old_zip)
+            except OSError:
+                pass
 
 
 def run_pyinstaller() -> None:
     os.chdir(ROOT_DIR)
-    for d in (os.path.join(ROOT_DIR, "build"), os.path.join(ROOT_DIR, "dist")):
-        if os.path.exists(d):
-            shutil.rmtree(d)
-
     args = [
         "--noconfirm",
         "--clean",
@@ -170,15 +166,14 @@ def run_pyinstaller() -> None:
         "--hidden-import", "psutil",
         "--hidden-import", "hex_score",
         "--hidden-import", "asset_manager",
+        "--hidden-import", "binary_snapshot",
+        "--hidden-import", "daily_updater",
     ]
     for ex in EXCLUDES:
         args.extend(["--exclude-module", ex])
     args.append(os.path.join(ROOT_DIR, "main.py"))
 
-    print("[1/4] Running PyInstaller (with --collect-binaries onnxruntime & DLL-scan guard)...")
-    # PyInstaller 6.x 的 find_binary_dependencies 会硬编码将 PyQt5 置顶导入，
-    # 随后同进程再导入 onnxruntime 会因 PyQt5 旧版 msvcp140.dll 引发 0xC0000005；
-    # 通过 --collect-binaries onnxruntime 显式收集其全部 DLL，并在 DLL 路径探测子进程中跳过 onnxruntime 即可彻底根治。
+    print("[1/4] Running PyInstaller (minimal onedir + onnxruntime DLL-scan guard)...")
     import PyInstaller.__main__ as pyi_main
     import PyInstaller.building.build_main as bm
 
@@ -195,8 +190,65 @@ def run_pyinstaller() -> None:
         bm.find_binary_dependencies = orig_fbd
 
 
+def prune_unneeded_binaries() -> float:
+    """安全裁剪绝不使用的 ffmpeg 视频解码库与冗余 Qt 插件/DLL，返回节省的 MB"""
+    saved_bytes = 0
+    internal_dir = os.path.join(DIST_DIR, "_internal")
+
+    def _rm_file(path: str) -> None:
+        nonlocal saved_bytes
+        try:
+            sz = os.path.getsize(path)
+            os.remove(path)
+            saved_bytes += sz
+        except OSError:
+            pass
+
+    def _rm_dir(path: str) -> None:
+        nonlocal saved_bytes
+        if not os.path.isdir(path):
+            return
+        for r, _ds, fs in os.walk(path):
+            for fn in fs:
+                try:
+                    saved_bytes += os.path.getsize(os.path.join(r, fn))
+                except OSError:
+                    pass
+        shutil.rmtree(path, ignore_errors=True)
+
+    # 1) 裁剪 cv2 仅用于视频解码的 ~26MB ffmpeg DLL（本程序仅用 cv2 做图像缩放与灰度转换）
+    for ff in glob.glob(os.path.join(internal_dir, "**", "opencv_videoio_ffmpeg*.dll"), recursive=True):
+        _rm_file(ff)
+
+    # 2) 裁剪 PyQt5 冗余翻译、QML、无用插件与无用 DLL
+    internal_qt = os.path.join(internal_dir, "PyQt5", "Qt5")
+    for sub in ("translations", "qml"):
+        _rm_dir(os.path.join(internal_qt, sub))
+
+    qt_plugins = os.path.join(internal_qt, "plugins")
+    for pdir in UNUSED_QT_PLUGIN_DIRS:
+        _rm_dir(os.path.join(qt_plugins, pdir))
+
+    qt_bin = os.path.join(internal_qt, "bin")
+    if os.path.isdir(qt_bin):
+        for fn in os.listdir(qt_bin):
+            full = os.path.join(qt_bin, fn)
+            if not os.path.isfile(full):
+                continue
+            if any(fn.startswith(pref) for pref in UNUSED_QT_DLL_PREFIXES):
+                _rm_file(full)
+        # 清理 PyQt5/Qt5/bin 中可能与 onnxruntime 冲突的旧版 VC 运行库（统一复用 _internal 根目录新版 DLL）
+        for dll_name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
+            root_dll = os.path.join(internal_dir, dll_name)
+            old_dll = os.path.join(qt_bin, dll_name)
+            if os.path.exists(root_dll) and os.path.exists(old_dll):
+                _rm_file(old_dll)
+
+    return saved_bytes / (1024 * 1024)
+
+
 def copy_assets() -> None:
-    print("[2/4] Copying static data, Chinese OCR model & official calibration...")
+    print("[2/4] Copying minimal static data, Chinese OCR model, calibration & pruning binaries...")
     data_dst = os.path.join(DIST_DIR, "data")
     models_dst = os.path.join(DIST_DIR, "models")
     updates_dst = os.path.join(DIST_DIR, "data_updates")
@@ -221,44 +273,51 @@ def copy_assets() -> None:
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(updates_dst, fn))
 
-    # 裁剪 PyQt5 里无用的超大 QtWebEngine / QtQml / 翻译等冗余插件进一步瘦身
-    internal_dir = os.path.join(DIST_DIR, "_internal")
-    internal_qt = os.path.join(internal_dir, "PyQt5", "Qt5")
-    for sub in ("translations", "qml"):
-        p = os.path.join(internal_qt, sub)
-        if os.path.isdir(p):
-            shutil.rmtree(p, ignore_errors=True)
-    # 清理 PyQt5/Qt5/bin 中可能与 onnxruntime 冲突的旧版 VC 运行库（统一复用 _internal 根目录新版 DLL）
-    qt_bin = os.path.join(internal_qt, "bin")
-    if os.path.isdir(qt_bin):
-        for dll_name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-            root_dll = os.path.join(internal_dir, dll_name)
-            old_dll = os.path.join(qt_bin, dll_name)
-            if os.path.exists(root_dll) and os.path.exists(old_dll):
-                try:
-                    os.remove(old_dll)
-                except Exception:
-                    pass
+    # 绿色便携版默认关闭自动挂机爬虫（开箱零带宽占用秒查只读二进制快照；需要时可在主界面一键打开）
+    portable_daily_cfg = {
+        "enabled": False,
+        "daily_target_edges": 80000,
+        "catchup_enabled": True,
+        "catchup_per_day_edges": 45000,
+        "max_catchup_edges": 160000,
+        "auto_rebuild": True,
+        "min_rebuild_interval_hours": 20.0,
+        "today_date": "",
+        "today_added_edges": 0,
+        "last_rebuild_date": "",
+        "last_rebuild_at": 0,
+        "last_anchor_refresh_date": "",
+    }
+    with open(os.path.join(updates_dst, "daily_auto_update.json"), "w", encoding="utf-8") as f:
+        json.dump(portable_daily_cfg, f, ensure_ascii=False, indent=2)
+
+    pruned_mb = prune_unneeded_binaries()
+    print(f"      Pruned unneeded runtime binaries: -{pruned_mb:.1f} MB")
 
     readme_txt = (
-        "HexBox-Lite 海克斯大乱斗助手 — 单机全能绿色版\n"
-        "================================================\n"
+        f"HexBox-Lite 海克斯大乱斗助手 {APP_VERSION} — 最精简只读二进制绿色版\n"
+        "====================================================================\n"
         "1. 使用方式：解压整个文件夹后，直接双击 HexBox-Lite.exe 即可运行（无需安装 Python）。\n"
-        "2. 内置数据：已自带艾欧尼亚 (HN1) 254 万+ 玩家精简离线谱快照及 8 点官网标尺校准，\n"
-        "   连上运行中的英雄联盟客户端后即可秒查隐藏分、进局自动显示双方 10 人预估分、选人评分与选牌联动打分。\n"
-        "3. 游戏图标：英雄头像、装备与海克斯图标会在连上 LOL 客户端后自动从本地客户端毫秒级缓存到 asset_cache/ 目录。\n"
-        "4. 快捷键：\n"
-        "   - F8：局内随时唤出/隐藏双方隐藏分透明面板（即使关闭主界面自动弹出也可随时按 F8 唤出）\n"
-        "   - F9：手动重扫当前三选一海克斯卡片\n"
-        "   - Alt+1 / Alt+2 / Alt+3：手动记录本局已选海克斯（通常点击选卡会自动记录）\n"
-        "5. 后续更新快照：主电脑重建新快照后，只需用新导出的精简 haidou_cache.db 覆盖本目录同名文件即可。\n"
+        "2. 只读二进制离线快照（snapshot_hn1.bin）：\n"
+        "   - 内置艾欧尼亚 (HN1) 100 万场全图车队 CG + 高场次参照 CDF 重建的 111 万+ 有效活跃玩家离线快照\n"
+        "     及 9 点纯单排官网标尺校准，采用 28 字节定长排序 + mmap 零内存秒查（仅 ~31 MB）。\n"
+        "   - 首次启动自动创建轻量级本地缓存库，默认关闭后台挂机采集（如需在本机自动滚动更新，点击主界面\n"
+        "     「自动日更：关」即可一键开启）。\n"
+        "3. 后续极速更新离线快照：\n"
+        "   - 主电脑重建新快照后，执行 python build_portable.py --snapshot-only 导出新的 ~31 MB\n"
+        "     snapshot_hn1.bin，直接覆盖本目录同名文件即可零重启/秒级生效。\n"
+        "4. 局内浮窗与快捷键：\n"
+        "   - 隐藏分面板默认停靠游戏左上角偏下、选牌面板居中偏上，两面板均可按住拖动位置与点 × 关闭且不抢焦点；\n"
+        "   - F8：局内随时唤出/隐藏双方隐藏分面板；\n"
+        "   - F9：手动重扫当前三选一海克斯卡片；\n"
+        "   - Alt+1 / Alt+2 / Alt+3：手动记录本局已选海克斯。\n"
     )
     with open(os.path.join(DIST_DIR, "使用说明.txt"), "w", encoding="utf-8") as f:
         f.write(readme_txt)
 
 
 def build_zip(zip_path: str) -> float:
-    print(f"[4/4] Creating portable ZIP: {zip_path} ...")
+    print(f"[4/4] Creating minimal portable ZIP: {zip_path} ...")
     os.makedirs(os.path.dirname(zip_path), exist_ok=True)
     if os.path.exists(zip_path):
         os.remove(zip_path)
@@ -273,18 +332,39 @@ def build_zip(zip_path: str) -> float:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="HexBox-Lite 最精简只读二进制绿色版打包工具")
+    ap.add_argument("--snapshot-only", action="store_true", help="仅导出 ~31MB 只读二进制 snapshot_hn1.bin 到 release/")
+    ap.add_argument("--keep-dist", action="store_true", help="打包完毕后保留 dist/HexBox-Lite 解压目录供本地验证")
+    args = ap.parse_args()
+
+    sys.path.insert(0, ROOT_DIR)
+    from binary_snapshot import export_binary_snapshot
+
+    src_db = os.path.join(ROOT_DIR, "haidou_cache.db")
+    if args.snapshot_only:
+        t0 = time.perf_counter()
+        os.makedirs(RELEASE_DIR, exist_ok=True)
+        out_bin = os.path.join(RELEASE_DIR, "snapshot_hn1.bin")
+        rec_cnt, sc_cnt, edges_m = export_binary_snapshot(src_db, out_bin, region="HN1", min_games=3)
+        mb = os.path.getsize(out_bin) / (1024 * 1024)
+        print(
+            f"[OK] Exported {out_bin} ({mb:.2f} MB) in {time.perf_counter() - t0:.1f}s | "
+            f"{rec_cnt:,} records ({sc_cnt:,} scored, from {edges_m:,} edges)"
+        )
+        return
+
     t0 = time.perf_counter()
+    clean_old_artifacts()
     run_pyinstaller()
     copy_assets()
 
-    print("[3/4] Exporting slim 2.54M offline snapshot DB (stripped raw matches)...")
-    src_db = os.path.join(ROOT_DIR, "haidou_cache.db")
-    dst_db = os.path.join(DIST_DIR, "haidou_cache.db")
-    tot_p, sc_p, edges_m = export_slim_snapshot_db(src_db, dst_db)
-    db_mb = os.path.getsize(dst_db) / (1024 * 1024)
-    print(f"      Exported slim DB: {db_mb:.1f} MB | {tot_p:,} players ({sc_p:,} scored, from {edges_m:,} edges)")
+    print("[3/4] Exporting compact read-only binary snapshot (snapshot_hn1.bin, mmap 28B/rec)...")
+    dst_bin = os.path.join(DIST_DIR, "snapshot_hn1.bin")
+    rec_cnt, sc_cnt, edges_m = export_binary_snapshot(src_db, dst_bin, region="HN1", min_games=3)
+    bin_mb = os.path.getsize(dst_bin) / (1024 * 1024)
+    print(f"      Exported binary snapshot: {bin_mb:.2f} MB | {rec_cnt:,} active records ({sc_cnt:,} scored, from {edges_m:,} edges)")
 
-    zip_name = f"HexBox-Lite_v1.5_HN1_{tot_p // 10000}w_Portable.zip"
+    zip_name = f"HexBox-Lite_{APP_VERSION}_HN1_Portable.zip"
     zip_path = os.path.join(RELEASE_DIR, zip_name)
     zip_mb = build_zip(zip_path)
 
@@ -293,10 +373,21 @@ def main() -> None:
         for r, _d, fs in os.walk(DIST_DIR)
         for f in fs
     )
+
+    # 清理中间临时 build/ 与 .spec，保持工程目录整洁
+    for tmp_p in (os.path.join(ROOT_DIR, "build"), os.path.join(ROOT_DIR, "HexBox-Lite.spec")):
+        if os.path.isdir(tmp_p):
+            shutil.rmtree(tmp_p, ignore_errors=True)
+        elif os.path.exists(tmp_p):
+            os.remove(tmp_p)
+    if not args.keep_dist and os.path.isdir(os.path.join(ROOT_DIR, "dist")):
+        shutil.rmtree(os.path.join(ROOT_DIR, "dist"), ignore_errors=True)
+
     print(
-        f"\n=== PORTABLE BUILD COMPLETE in {time.perf_counter() - t0:.1f}s ===\n"
-        f"  Folder : {DIST_DIR} ({dir_bytes / (1024*1024):.1f} MB uncompressed)\n"
-        f"  Archive: {zip_path} ({zip_mb:.1f} MB compressed)\n"
+        f"\n=== MINIMAL BINARY PORTABLE BUILD COMPLETE in {time.perf_counter() - t0:.1f}s ===\n"
+        f"  Snapshot: snapshot_hn1.bin ({bin_mb:.2f} MB, {rec_cnt:,} active / {sc_cnt:,} scored)\n"
+        f"  Unpacked: {dir_bytes / (1024 * 1024):.1f} MB\n"
+        f"  Archive : {zip_path} ({zip_mb:.1f} MB compressed)\n"
     )
 
 
