@@ -1069,6 +1069,8 @@ class PlayerEstimate:
     hex_perf_score: float = 50.0
     tag: str = ""
     premade_label: str = ""
+    premade_group: int = 0
+    premade_size: int = 1
     anchor_source: str = ""
     is_historical: bool = False
     hero_id: str = ""
@@ -2163,21 +2165,30 @@ class MmrEstimator:
 
     def _detect_session_premades(
         self, team_players: List[RosterPlayer], histories: Dict[str, List[dict]], badge_prefix: str
-    ) -> Dict[str, str]:
+    ) -> Dict[str, Tuple[int, int, str]]:
+        """
+        识别本局同队开黑车队并返回 puuid -> (group_id, group_size, short_badge)：
+        - 长期车队：近30天同队 >= 3 场且同队占比 >= 70%；
+        - 实时连排：最近 8 场内同队 >= 2 场且未对立（opp == 0）。
+        """
         roster_puuids = {p.puuid for p in team_players if p.puuid}
         edges: Dict[str, Set[str]] = {p.puuid: set() for p in team_players if p.puuid}
         for p in team_players:
             if not p.puuid:
                 continue
-            f_set, _, _ = self._find_frequent_allies(p.puuid, histories.get(p.puuid, []), min_coplay=3)
-            for mate_pu in roster_puuids & f_set:
+            p_hist = histories.get(p.puuid, [])
+            if not p_hist:
+                continue
+            # 1) 长期固定车队 (>=3场且同队占比>=70%)
+            f_long, _, _ = self._find_frequent_allies(p.puuid, p_hist, min_coplay=3, min_same_ratio=0.70)
+            # 2) 最近连续开黑 (最近8场内同队>=2场且无对立)
+            f_recent, _, _ = self._find_frequent_allies(p.puuid, p_hist[:8], min_coplay=2, min_same_ratio=1.0)
+            for mate_pu in roster_puuids & (f_long | f_recent):
                 edges[p.puuid].add(mate_pu)
                 edges.setdefault(mate_pu, set()).add(p.puuid)
 
-        labels: Dict[str, str] = {}
+        comps: List[Set[str]] = []
         visited: Set[str] = set()
-        group_idx = 0
-        suffixes = ["一", "二"]
         for pu, nbrs in edges.items():
             if pu in visited or not nbrs:
                 continue
@@ -2191,11 +2202,26 @@ class MmrEstimator:
                 stack.extend(edges.get(cur, set()) - comp)
             visited |= comp
             if len(comp) >= 2:
-                tag = f"{badge_prefix}队{suffixes[min(group_idx, 1)]}({len(comp)}人)"
-                group_idx += 1
-                for mm in comp:
-                    labels[mm] = tag
-        return labels
+                comps.append(comp)
+
+        # 大车队排在前面
+        comps.sort(key=lambda c: (-len(c), min(c)))
+        duo_count = sum(1 for c in comps if len(c) == 2)
+        duo_seq = 0
+        size_names = {2: "双排", 3: "三黑", 4: "四黑", 5: "五黑"}
+
+        info: Dict[str, Tuple[int, int, str]] = {}
+        for g_idx, comp in enumerate(comps, start=1):
+            sz = len(comp)
+            base_lbl = size_names.get(sz, f"{sz}黑")
+            if sz == 2 and duo_count >= 2:
+                duo_seq += 1
+                lbl = f"双排{'AB'[min(duo_seq - 1, 1)]}"
+            else:
+                lbl = base_lbl
+            for mm in comp:
+                info[mm] = (g_idx, sz, lbl)
+        return info
 
     def _calc_player_kda_wr_hs(self, pu: str, p_games: List[dict]) -> Tuple[int, float, float, float]:
         wins, n, ks, ds, as_ = 0, 0, 0, 0, 0
@@ -2251,7 +2277,8 @@ class MmrEstimator:
         ally_premades = self._detect_session_premades(snap.allies, histories, "己方")
         enemy_premades = self._detect_session_premades(snap.enemies, histories, "敌方")
 
-        def _build_est(p: RosterPlayer, pm_lbl: str) -> PlayerEstimate:
+        def _build_est(p: RosterPlayer, pm_info: Tuple[int, int, str]) -> PlayerEstimate:
+            pm_grp, pm_sz, pm_lbl = pm_info
             hero = (
                 self.store.resolve_hero(p.champion_id)
                 if p.champion_id and p.champion_id != "0"
@@ -2297,13 +2324,31 @@ class MmrEstimator:
                 hex_perf_score=hs,
                 tag=tag_lbl,
                 premade_label=pm_lbl,
+                premade_group=pm_grp,
+                premade_size=pm_sz,
                 anchor_source=src,
                 is_historical=is_hist,
                 hero_id=hid,
             )
 
-        ally_ests = [_build_est(p, ally_premades.get(p.puuid, "")) for p in snap.allies]
-        enemy_ests = [_build_est(p, enemy_premades.get(p.puuid, "")) for p in snap.enemies]
+        ally_ests = [_build_est(p, ally_premades.get(p.puuid, (0, 1, ""))) for p in snap.allies]
+        enemy_ests = [_build_est(p, enemy_premades.get(p.puuid, (0, 1, ""))) for p in snap.enemies]
+
+        # 同队内按开黑车队聚拢相邻排列（大车队在前、单排在后），方便局内一眼识别车队
+        def _sort_team(ests: List[PlayerEstimate]) -> List[PlayerEstimate]:
+            return sorted(
+                ests,
+                key=lambda x: (
+                    0 if x.premade_group > 0 else 1,
+                    -x.premade_size,
+                    x.premade_group,
+                    0 if x.is_self else 1,
+                    -(x.estimated_mmr or 0),
+                ),
+            )
+
+        ally_ests = _sort_team(ally_ests)
+        enemy_ests = _sort_team(enemy_ests)
 
         ally_scored = [x.estimated_mmr for x in ally_ests if x.estimated_mmr is not None]
         enemy_scored = [x.estimated_mmr for x in enemy_ests if x.estimated_mmr is not None]

@@ -19,6 +19,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import win32api
 from PyQt5.QtCore import (
     QAbstractNativeEventFilter,
+    QPoint,
     QSize,
     Qt,
     QThread,
@@ -66,6 +67,10 @@ from reco_engine import AugmentRecoEngine, CardEvaluation
 
 
 WM_HOTKEY = 0x0312
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
 HOTKEY_ID_F8 = 8801
 HOTKEY_ID_F9 = 8802
 HOTKEY_ID_ALT1 = 8811
@@ -218,7 +223,7 @@ class WinHotkeyFilter(QAbstractNativeEventFilter):
 
 
 class ClickThroughHudBase(QWidget):
-    """全透明底 + 100% 鼠标点击穿透 + 无焦点抢占 + Win32 Topmost 强制置顶的游戏内 HUD 基类"""
+    """半透明 + 100% 鼠标点击穿透 + 无焦点抢占 + Win32 Topmost 强制置顶的 HUD 基类（选人浮窗用）"""
 
     def __init__(self):
         super().__init__(None)
@@ -231,6 +236,7 @@ class ClickThroughHudBase(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFont(QFont("Microsoft YaHei UI", 9))
 
     def show_topmost(self) -> None:
         """显示并强制 Win32 HWND_TOPMOST 置顶，避免局内游戏窗口压住浮窗"""
@@ -243,6 +249,137 @@ class ClickThroughHudBase(QWidget):
             )
         except Exception:
             pass
+
+
+class InteractiveHudBase(QWidget):
+    """
+    局内可交互半透明悬浮窗基类（双方隐藏分 & 选牌打分专用）：
+    - 支持鼠标点击右上角 × 关闭按钮关闭显示；
+    - 支持按住面板任意非按钮区域自由拖动，拖动后自动记忆位置；
+    - 通过 Win32 WS_EX_NOACTIVATE + 拦截 WM_MOUSEACTIVATE 返回 MA_NOACTIVATE，
+      确保点击关闭或拖动面板时绝不抢占英雄联盟游戏焦点、不切出全屏。
+    """
+
+    closed_by_user = pyqtSignal()
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+            | Qt.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFont(QFont("Microsoft YaHei UI", 9))
+        self._drag_offset: Optional[QPoint] = None
+        self._is_dragging: bool = False
+        self._user_dragged: bool = False
+
+    def _apply_noactivate_style(self) -> None:
+        try:
+            hwnd = int(self.winId())
+            user32 = ctypes.windll.user32
+            ex = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+            if not (ex & WS_EX_NOACTIVATE):
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE)
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_noactivate_style()
+
+    def nativeEvent(self, eventType, message):
+        if eventType == b"windows_generic_MSG":
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == WM_MOUSEACTIVATE:
+                    return True, MA_NOACTIVATE
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
+
+    def show_topmost(self) -> None:
+        """显示并强制 Win32 HWND_TOPMOST 置顶（不激活不抢焦点）"""
+        self.show()
+        self._apply_noactivate_style()
+        self.raise_()
+        try:
+            ctypes.windll.user32.SetWindowPos(
+                int(self.winId()), -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040
+            )
+        except Exception:
+            pass
+
+    def reset_user_position(self) -> None:
+        self._user_dragged = False
+
+    def _make_close_button(self, tooltip: str = "关闭面板") -> QPushButton:
+        btn = QPushButton("×")
+        btn.setFixedSize(20, 20)
+        btn.setCursor(QCursor(Qt.PointingHandCursor))
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setToolTip(tooltip)
+        btn.setStyleSheet(
+            "QPushButton {"
+            "  font-family: 'Microsoft YaHei UI'; background: rgba(255, 255, 255, 18); color: #CBD5E1; border: none;"
+            "  border-radius: 4px; font-size: 14px; font-weight: bold; padding: 0px 0px 2px 0px;"
+            "}"
+            "QPushButton:hover { background: rgba(217, 74, 92, 220); color: #FFFFFF; }"
+            "QPushButton:pressed { background: rgba(185, 55, 72, 240); color: #FFFFFF; }"
+        )
+        btn.clicked.connect(self._on_close_btn_clicked)
+        return btn
+
+    def _on_close_btn_clicked(self) -> None:
+        self._is_dragging = False
+        self._drag_offset = None
+        self.hide()
+        self.closed_by_user.emit()
+
+    def _clamp_to_virtual_screen(self, pos: QPoint) -> QPoint:
+        scr = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if not scr:
+            return pos
+        geo = scr.availableGeometry()
+        max_x = max(geo.x(), geo.x() + geo.width() - max(80, self.width()))
+        max_y = max(geo.y(), geo.y() + geo.height() - max(40, self.height()))
+        nx = max(geo.x() - self.width() + 80, min(max_x + self.width() - 80, pos.x()))
+        ny = max(geo.y(), min(max_y, pos.y()))
+        return QPoint(nx, ny)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if isinstance(child, QPushButton):
+                super().mousePressEvent(event)
+                return
+            self._is_dragging = True
+            self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+            self.setCursor(QCursor(Qt.ClosedHandCursor))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._is_dragging and self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+            target = self._clamp_to_virtual_screen(event.globalPos() - self._drag_offset)
+            self.move(target)
+            self._user_dragged = True
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._is_dragging:
+            self._is_dragging = False
+            self._drag_offset = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class MatchCardWidget(QFrame):
@@ -426,7 +563,10 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
 
         # 1. 当前所选英雄
         my_box = QFrame()
-        my_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 68); border-radius: 6px; border: none; }")
+        my_box.setStyleSheet(
+            "QFrame { background: rgba(14, 18, 25, 204); border-radius: 8px; "
+            "border: 1px solid rgba(148, 163, 184, 58); }"
+        )
         mb_lay = QVBoxLayout(my_box)
         mb_lay.setContentsMargins(10, 7, 10, 7)
         mb_lay.setSpacing(3)
@@ -501,7 +641,10 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
 
         if pool_heroes:
             bench_box = QFrame()
-            bench_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 62); border-radius: 6px; border: none; }")
+            bench_box.setStyleSheet(
+                "QFrame { background: rgba(14, 18, 25, 198); border-radius: 8px; "
+                "border: 1px solid rgba(148, 163, 184, 52); }"
+            )
             bb_lay = QVBoxLayout(bench_box)
             bb_lay.setContentsMargins(10, 7, 10, 7)
             bb_lay.setSpacing(2)
@@ -546,7 +689,10 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
         # 3. 己方阵容评级
         if snap.allies:
             team_box = QFrame()
-            team_box.setStyleSheet("QFrame { background: rgba(10, 13, 18, 62); border-radius: 6px; border: none; }")
+            team_box.setStyleSheet(
+                "QFrame { background: rgba(14, 18, 25, 198); border-radius: 8px; "
+                "border: 1px solid rgba(148, 163, 184, 52); }"
+            )
             tb_lay = QVBoxLayout(team_box)
             tb_lay.setContentsMargins(10, 7, 10, 7)
             tb_lay.setSpacing(2)
@@ -601,59 +747,106 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
         self.raise_()
 
 
-class AugmentOverlayWindow(ClickThroughHudBase):
-    """局内三选一选牌透明底 HUD（真实海克斯图标 + HexScore/Wilson95 + 样本门槛 + 推荐出装）"""
+class AugmentOverlayWindow(InteractiveHudBase):
+    """局内三选一选牌半透明可拖动 HUD（支持点 × 关闭、按住拖动、真实海克斯图标与出装推荐）"""
 
     def __init__(self, store: Optional[HexDataStore] = None, assets: Optional[GameAssetManager] = None):
         super().__init__()
         self.store = store
         self.assets = assets
-        self.setWindowTitle("HexBox-Lite 选牌推荐透明 HUD")
+        self.setWindowTitle("HexBox-Lite 选牌推荐 HUD")
         self._build_ui()
 
     def _build_ui(self) -> None:
-        self.vbox = QVBoxLayout(self)
-        self.vbox.setContentsMargins(6, 4, 6, 4)
-        self.vbox.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.top_row = QHBoxLayout()
-        self.top_row.setSpacing(8)
-        self.top_row.addStretch(1)
-        self.header_lbl = make_shadow_label(
-            "",
-            "font-size: 9.4pt; font-weight: bold; color: #D1D5DB; padding: 2px 8px;",
+        self.shell = QFrame()
+        self.shell.setObjectName("AugShell")
+        self.shell.setStyleSheet(
+            "QFrame#AugShell {"
+            "  font-family: 'Microsoft YaHei UI';"
+            "  background-color: rgba(14, 18, 25, 212);"
+            "  border: 1px solid rgba(148, 163, 184, 68);"
+            "  border-radius: 9px;"
+            "}"
+            "QLabel { font-family: 'Microsoft YaHei UI'; }"
         )
-        self.top_row.addWidget(self.header_lbl)
-        self.build_icons_row = QHBoxLayout()
-        self.build_icons_row.setSpacing(4)
-        self.top_row.addLayout(self.build_icons_row)
-        self.top_row.addStretch(1)
-        self.vbox.addLayout(self.top_row)
+        shell_lay = QVBoxLayout(self.shell)
+        shell_lay.setContentsMargins(0, 0, 0, 8)
+        shell_lay.setSpacing(7)
 
-        self.cards_layout = QHBoxLayout()
-        self.cards_layout.setSpacing(18)
-        self.vbox.addLayout(self.cards_layout)
+        # 顶部拖拽标题栏 + 核心装图标 + 关闭按钮
+        header_bar = QFrame()
+        header_bar.setObjectName("AugHeader")
+        header_bar.setStyleSheet(
+            "QFrame#AugHeader {"
+            "  background-color: rgba(10, 13, 20, 228);"
+            "  border-bottom: 1px solid rgba(148, 163, 184, 42);"
+            "  border-top-left-radius: 8px; border-top-right-radius: 8px;"
+            "}"
+        )
+        top_row = QHBoxLayout(header_bar)
+        top_row.setContentsMargins(10, 5, 8, 5)
+        top_row.setSpacing(7)
+
+        grip = QLabel("⋮⋮")
+        grip.setStyleSheet("background: transparent; border: none; color: #64748B; font-size: 12px; font-weight: bold;")
+        grip.setToolTip("按住面板可自由拖动位置")
+        top_row.addWidget(grip)
+
+        self.header_lbl = QLabel("")
+        self.header_lbl.setMinimumWidth(0)
+        self.header_lbl.setStyleSheet(
+            "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #E2E8F0;"
+        )
+        top_row.addWidget(self.header_lbl, 1)
+
+        self.build_icons_row = QHBoxLayout()
+        self.build_icons_row.setContentsMargins(0, 0, 0, 0)
+        self.build_icons_row.setSpacing(4)
+        top_row.addLayout(self.build_icons_row)
+
+        hint_lbl = QLabel("可拖动 · F9")
+        hint_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #7C889B;")
+        top_row.addWidget(hint_lbl)
+
+        self.btn_close = self._make_close_button("关闭选牌面板（本轮不再弹出，按 F9 可重扫）")
+        top_row.addWidget(self.btn_close)
+        shell_lay.addWidget(header_bar)
+
+        cards_wrap = QWidget()
+        cards_wrap.setStyleSheet("background: transparent;")
+        self.cards_layout = QHBoxLayout(cards_wrap)
+        self.cards_layout.setContentsMargins(9, 0, 9, 0)
+        self.cards_layout.setSpacing(10)
+        shell_lay.addWidget(cards_wrap)
+
+        outer.addWidget(self.shell)
 
     def align_above_game_cards(self, phys_win_rect: Optional[Tuple[int, int, int, int]]) -> None:
         if phys_win_rect:
             lx, ly, lw, lh = phys_to_logical_rect(*phys_win_rect)
             eff_w = min(float(lw), float(lh) * (16.0 / 9.0))
             x_off = (float(lw) - eff_w) * 0.5
-            hud_w = int(round(eff_w * 0.60))
-            self.setFixedWidth(max(780, hud_w))
+            hud_w = max(560, min(1060, int(round(eff_w * 0.54)), max(560, lw - 40)))
+            self.setFixedWidth(hud_w)
             self.adjustSize()
-            hud_h = self.height()
-            cx = lx + int(round(x_off + eff_w * 0.5))
-            card_top_y = ly + int(round(lh * 0.24))
-            target_y = max(ly + 10, card_top_y - hud_h + 10)
-            self.move(cx - self.width() // 2, target_y)
+            if not self._user_dragged:
+                hud_h = self.height()
+                cx = lx + int(round(x_off + eff_w * 0.5))
+                card_top_y = ly + int(round(lh * 0.245))
+                target_y = max(ly + 8, card_top_y - hud_h + 4)
+                self.move(cx - self.width() // 2, target_y)
         else:
             scr = QApplication.primaryScreen()
             if scr:
                 geo = scr.availableGeometry()
-                self.setFixedWidth(max(840, min(1260, int(geo.width() * 0.58))))
+                self.setFixedWidth(max(680, min(1060, int(geo.width() * 0.52))))
                 self.adjustSize()
-                self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 28)
+                if not self._user_dragged:
+                    self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 24)
 
     def update_evaluations(
         self,
@@ -676,20 +869,20 @@ class AugmentOverlayWindow(ClickThroughHudBase):
         hname = my_hero.name if my_hero else "当前英雄"
         picked_str = " / ".join(picked_augments) if picked_augments else "无"
         self.header_lbl.setText(
-            f"{hname} · 第{stage}轮选牌  (已选: {picked_str}  |  推荐≥837场 · Alt+1/2/3)"
+            f"{hname} · 第{stage}轮选牌  |  已选：{picked_str}  (Alt+1/2/3)"
         )
 
         # 顶栏紧凑展示本英雄推荐核心出装真实图标（女神泪三系已合并）
         if my_hero and self.store:
             rec_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
             if rec_items:
-                self.build_icons_row.addWidget(
-                    make_shadow_label("出装:", "font-size: 8.4pt; color: #9CA3AF;")
-                )
+                lbl_b = QLabel("出装:")
+                lbl_b.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #94A3B8;")
+                self.build_icons_row.addWidget(lbl_b)
                 for iid, iname, _note in rec_items:
                     self.build_icons_row.addWidget(
                         AsyncIconLabel(
-                            self.assets, "item", iid, size=20, radius=3,
+                            self.assets, "item", iid, size=19, radius=3,
                             fallback_text=iname, tooltip=iname, border_color="#3E4756"
                         )
                     )
@@ -697,226 +890,461 @@ class AugmentOverlayWindow(ClickThroughHudBase):
         for ev in evals:
             col_box = QFrame()
             if ev.is_best and not ev.is_low_sample:
-                top_bdr = "border: 1px solid rgba(223, 193, 132, 165); border-top: 2px solid #DFC184;"
-                card_bg = "rgba(22, 24, 30, 82)"
+                top_bdr = "border: 1px solid rgba(223, 193, 132, 175); border-top: 2.5px solid #DFC184;"
+                card_bg = "rgba(28, 31, 40, 226)"
             elif ev.is_low_sample:
-                top_bdr = "border: 1px solid rgba(110, 118, 129, 90);"
-                card_bg = "rgba(12, 14, 18, 56)"
+                top_bdr = "border: 1px solid rgba(100, 116, 139, 95);"
+                card_bg = "rgba(18, 22, 30, 198)"
             else:
-                top_bdr = "border: 1px solid rgba(75, 85, 99, 95);"
-                card_bg = "rgba(12, 15, 20, 72)"
+                top_bdr = "border: 1px solid rgba(71, 85, 105, 115);"
+                card_bg = "rgba(21, 26, 35, 218)"
             col_box.setStyleSheet(
-                f"QFrame {{ background: {card_bg}; border-radius: 7px; {top_bdr} }}"
+                f"QFrame {{ background-color: {card_bg}; border-radius: 7px; {top_bdr} }}"
             )
             cl = QVBoxLayout(col_box)
-            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setContentsMargins(9, 7, 9, 7)
             cl.setSpacing(4)
 
             if ev.is_low_sample:
-                sc_col = "#9CA3AF"
+                sc_col = "#94A3B8"
                 best_tag = ""
             else:
-                sc_col = "#DFC184" if ev.is_best else ("#E07A7A" if ev.final_score < 50 else "#F3F4F6")
+                sc_col = "#F0D18D" if ev.is_best else ("#F0808A" if ev.final_score < 50 else "#F8FAFC")
                 best_tag = "首选 · " if ev.is_best else ""
 
             # 顶部：真实海克斯图标 + 分数/等级 + 名称与快捷键
             top_line = QHBoxLayout()
             top_line.setContentsMargins(0, 0, 0, 0)
-            top_line.setSpacing(8)
+            top_line.setSpacing(7)
             rarity_bdr = {"棱彩": "#C084FC", "黄金": "#DFC184", "白银": "#94A3B8"}.get(ev.rarity, "#475569")
             top_line.addWidget(
                 AsyncIconLabel(
-                    self.assets, "augment", ev.augment_id, size=32, radius=5,
+                    self.assets, "augment", ev.augment_id, size=30, radius=5,
                     fallback_text=ev.augment_name, aug_name=ev.augment_name,
                     tooltip=f"{ev.augment_name} ({ev.rarity})", border_color=rarity_bdr
                 )
             )
             title_col = QVBoxLayout()
             title_col.setContentsMargins(0, 0, 0, 0)
-            title_col.setSpacing(1)
-            title_col.addWidget(
-                make_shadow_label(
-                    f"{best_tag}{ev.final_score:.1f}  [{ev.grade}]",
-                    f"font-size: 12pt; font-weight: bold; color: {sc_col};",
-                )
+            title_col.setSpacing(2)
+            sc_lbl = QLabel(f"{best_tag}{ev.final_score:.1f}  [{ev.grade}]")
+            sc_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 14px; font-weight: bold; color: {sc_col};"
             )
+            title_col.addWidget(sc_lbl)
+
             slot_key = f"Alt+{ev.slot_index + 1}"
-            sample_tag = f" · {_fmt_sample_count(ev.games)}({ev.sample_tier})" if ev.games > 0 else ""
-            title_col.addWidget(
-                make_shadow_label(
-                    f"{ev.augment_name} [{slot_key}]{sample_tag}",
-                    "font-size: 9.2pt; font-weight: bold; color: #FFFFFF;",
-                    word_wrap=True,
-                )
+            sample_tag = f" · {_fmt_sample_count(ev.games)}" if ev.games > 0 else ""
+            nm_lbl = QLabel(f"{ev.augment_name} [{slot_key}]{sample_tag}")
+            nm_lbl.setWordWrap(True)
+            nm_lbl.setStyleSheet(
+                "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #F1F5F9;"
             )
+            title_col.addWidget(nm_lbl)
             top_line.addLayout(title_col, 1)
             cl.addLayout(top_line)
 
             # 四维分解 + Wilson95 相对基准摘要
-            meta_parts = [f"英雄{ev.hero_delta:+.0f}", f"轮次{ev.stage_delta:+.0f}", f"联动{ev.synergy_delta:+.0f}", f"克制{ev.matchup_delta:+.0f}"]
+            meta_parts = [
+                f"英雄{ev.hero_delta:+.0f}",
+                f"轮次{ev.stage_delta:+.0f}",
+                f"联动{ev.synergy_delta:+.0f}",
+                f"克制{ev.matchup_delta:+.0f}",
+            ]
             if ev.vs_base_lift is not None:
-                meta_parts.insert(0, f"相对基准{ev.vs_base_lift:+.1f}%")
-            cl.addWidget(
-                make_shadow_label(
-                    " · ".join(meta_parts),
-                    "font-size: 8.3pt; color: #CBD5E1;",
-                    word_wrap=True,
-                )
-            )
+                meta_parts.insert(0, f"基准{ev.vs_base_lift:+.1f}%")
+            meta_lbl = QLabel(" · ".join(meta_parts))
+            meta_lbl.setWordWrap(True)
+            meta_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #94A3B8;")
+            cl.addWidget(meta_lbl)
 
             for raw_r in ev.reasons[:2]:
-                is_warn = "⚠" in raw_r or "冲突" in raw_r or "低样本" in raw_r
                 r_txt = clean_reason_text(raw_r).replace("⚠", "[冲突]").strip()
-                rc = "#E07A7A" if ("冲突" in raw_r or "⚠" in raw_r) else ("#9CA3AF" if "低样本" in raw_r else ("#DFC184" if ev.is_best else "#E5E7EB"))
-                cl.addWidget(
-                    make_shadow_label(r_txt, f"font-size: 8.8pt; color: {rc};", word_wrap=True)
+                rc = (
+                    "#F0808A"
+                    if ("冲突" in raw_r or "⚠" in raw_r)
+                    else ("#94A3B8" if "低样本" in raw_r else ("#E8CA87" if ev.is_best else "#DCE3EC"))
                 )
+                r_lbl = QLabel(r_txt)
+                r_lbl.setWordWrap(True)
+                r_lbl.setStyleSheet(f"background: transparent; border: none; font-size: 11px; color: {rc};")
+                cl.addWidget(r_lbl)
 
             self.cards_layout.addWidget(col_box, 1)
 
         self.align_above_game_cards(phys_win_rect)
-        if not self.isVisible():
-            self.show()
-        self.raise_()
+        self.show_topmost()
 
 
-class RosterOverlayWindow(ClickThroughHudBase):
-    """进局双方 10 人预估海斗分全透明穿透 HUD (F8 显隐，柔和蓝/红阵营区分 + 真实英雄头像)"""
+class RosterOverlayWindow(InteractiveHudBase):
+    """
+    进局双方 10 人预估海斗分紧凑侧边半透明 HUD (F8 显隐)：
+    - 窄幅上下双阵营（宽 350~378px），默认停靠游戏窗口左上角偏下，与屏幕中央选牌面板彻底零重叠；
+    - 82% 半透明深色磨砂底板，清晰不花眼；支持右上角 × 关闭与按住面板自由拖动；
+    - 冷蓝（己方）vs 珊瑚红（敌方）鲜明阵营配色，同开黑车队聚拢相邻并用琥珀金/紫罗兰边条+实心胶囊凸显。
+    """
 
     def __init__(self, assets: Optional[GameAssetManager] = None):
         super().__init__()
         self.assets = assets
-        self.setWindowTitle("HexBox-Lite 双方预估海斗分透明 HUD")
-        target_w = 980
+        self.setWindowTitle("HexBox-Lite 双方预估海斗分 HUD")
+        target_w = 334
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
-            target_w = max(880, min(1260, int(geo.width() * 0.54)))
-        self.setMinimumWidth(target_w)
+            target_w = max(312, min(348, int(geo.width() * 0.185)))
+        self.setFixedWidth(target_w)
         self._build_ui()
-        self._position_top_hud()
+        self._position_left_hud()
 
-    def _position_top_hud(self) -> None:
+    def _position_left_hud(self, phys_win_rect: Optional[Tuple[int, int, int, int]] = None) -> None:
+        """
+        默认定位到游戏窗口左上角偏下（y ≈ 26% 窗口高，紧接上方选牌面板下缘且靠最左侧），
+        与屏幕上方选牌推荐面板及正中三张海克斯卡横纵双轴物理隔离、零重叠；
+        用户手动拖动后严格尊重自定义位置。
+        """
+        if self._user_dragged:
+            return
+        rect = phys_win_rect
+        if rect is None:
+            win_info = LocalAugmentOcr.find_lol_game_window()
+            if win_info:
+                _hwnd, rect = win_info
+        if rect:
+            lx, ly, lw, lh = phys_to_logical_rect(*rect)
+            # 按游戏窗口逻辑宽度动态适配紧凑宽，始终不超过左卡起始边界 (~22% 宽)
+            fit_w = max(306, min(348, int(round(lw * 0.19))))
+            if fit_w != self.width():
+                self.setFixedWidth(fit_w)
+                self.adjustSize()
+            tx = lx + 12
+            ty = ly + max(186, int(round(lh * 0.26)))
+            max_y = ly + max(110, lh - max(200, self.height()) - 14)
+            self.move(max(0, tx), max(ly + 80, min(ty, max_y)))
+            return
+
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
-            self.move(geo.x() + (geo.width() - self.minimumWidth()) // 2, geo.y() + 48)
+            tx = geo.x() + 14
+            ty = geo.y() + max(186, int(round(geo.height() * 0.255)))
+            max_y = geo.y() + max(110, geo.height() - max(200, self.height()) - 16)
+            self.move(tx, max(geo.y() + 80, min(ty, max_y)))
 
     def _build_ui(self) -> None:
-        vbox = QVBoxLayout(self)
-        vbox.setContentsMargins(8, 6, 8, 6)
-        vbox.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.summary_lbl = make_shadow_label(
-            "双方预估海斗分对比（进入对局读条自动更新 · 按 F8 开关显示）",
-            "font-size: 10.5pt; font-weight: bold; color: #F3F4F6; padding: 3px 8px;",
-            word_wrap=True,
+        self.shell = QFrame()
+        self.shell.setObjectName("RosterShell")
+        self.shell.setStyleSheet(
+            "QFrame#RosterShell {"
+            "  font-family: 'Microsoft YaHei UI';"
+            "  background-color: rgba(14, 18, 25, 214);"
+            "  border: 1px solid rgba(148, 163, 184, 70);"
+            "  border-radius: 9px;"
+            "}"
+            "QLabel { font-family: 'Microsoft YaHei UI'; }"
         )
-        vbox.addWidget(self.summary_lbl)
+        shell_lay = QVBoxLayout(self.shell)
+        shell_lay.setContentsMargins(0, 0, 0, 7)
+        shell_lay.setSpacing(6)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(18)
+        # 顶栏：拖拽抓手 + 双方均分对比摘要 + F8提示 + ×关闭按钮
+        header = QFrame()
+        header.setObjectName("RosterHeader")
+        header.setStyleSheet(
+            "QFrame#RosterHeader {"
+            "  background-color: rgba(10, 13, 20, 230);"
+            "  border-bottom: 1px solid rgba(148, 163, 184, 42);"
+            "  border-top-left-radius: 8px; border-top-right-radius: 8px;"
+            "}"
+        )
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(8, 5, 6, 5)
+        h_lay.setSpacing(5)
+
+        grip = QLabel("⋮⋮")
+        grip.setStyleSheet("background: transparent; border: none; color: #64748B; font-size: 12px; font-weight: bold;")
+        grip.setToolTip("按住面板可自由拖动位置")
+        h_lay.addWidget(grip)
+
+        self.summary_lbl = QLabel("双方海斗分 · 等待进局")
+        self.summary_lbl.setTextFormat(Qt.RichText)
+        self.summary_lbl.setMinimumWidth(0)
+        self.summary_lbl.setStyleSheet(
+            "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #E2E8F0;"
+        )
+        h_lay.addWidget(self.summary_lbl, 1)
+
+        f8_lbl = QLabel("F8")
+        f8_lbl.setStyleSheet(
+            "background: rgba(255, 255, 255, 14); color: #94A3B8; border: none; "
+            "border-radius: 3px; padding: 1px 4px; font-size: 10px; font-weight: bold;"
+        )
+        h_lay.addWidget(f8_lbl)
+
+        self.btn_close = self._make_close_button("关闭隐藏分面板（按 F8 可随时重新唤出）")
+        h_lay.addWidget(self.btn_close)
+        shell_lay.addWidget(header)
+
+        # 上下双阵营紧凑主体
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(7, 0, 7, 0)
+        body_lay.setSpacing(7)
+
         self.ally_box = QVBoxLayout()
-        self.ally_box.setSpacing(4)
+        self.ally_box.setContentsMargins(0, 0, 0, 0)
+        self.ally_box.setSpacing(3)
         self.enemy_box = QVBoxLayout()
-        self.enemy_box.setSpacing(4)
-        cols.addLayout(self.ally_box, 1)
-        cols.addLayout(self.enemy_box, 1)
-        vbox.addLayout(cols)
+        self.enemy_box.setContentsMargins(0, 0, 0, 0)
+        self.enemy_box.setSpacing(3)
 
-    def _fill_team_column(
-        self, layout: QVBoxLayout, title: str, players: List[PlayerEstimate], is_ally_col: bool
+        body_lay.addLayout(self.ally_box)
+        body_lay.addLayout(self.enemy_box)
+        shell_lay.addWidget(body)
+
+        outer.addWidget(self.shell)
+
+    @staticmethod
+    def _summarize_team_parties(players: List[PlayerEstimate]) -> List[Tuple[int, str]]:
+        seen: Dict[int, str] = {}
+        for p in players:
+            if p.premade_group > 0 and p.premade_label and p.premade_group not in seen:
+                seen[p.premade_group] = p.premade_label
+        return sorted(seen.items())
+
+    def _fill_team_section(
+        self, layout: QVBoxLayout, side_name: str, avg_mmr: int, players: List[PlayerEstimate], is_ally: bool
     ) -> None:
         while layout.count():
             it = layout.takeAt(0)
             if it.widget():
                 it.widget().deleteLater()
 
-        head_col = "#6CB6FF" if is_ally_col else "#F08C96"
-        layout.addWidget(
-            make_shadow_label(title, f"font-size: 10pt; font-weight: bold; color: {head_col};")
+        # 阵营标题栏（蓝方冷蓝 / 红方珊瑚红）+ 开黑构成汇总胶囊
+        if is_ally:
+            hdr_bg = "rgba(22, 49, 86, 224)"
+            hdr_bar = "#4E9AF1"
+            hdr_col = "#8AC5FF"
+            row_base_bg = "rgba(18, 33, 55, 202)"
+            row_border = "#3B78C2"
+            icon_bdr = "#3E6B9E"
+        else:
+            hdr_bg = "rgba(74, 24, 35, 224)"
+            hdr_bar = "#E05A6D"
+            hdr_col = "#F7A1AC"
+            row_base_bg = "rgba(52, 20, 29, 202)"
+            row_border = "#B84A5A"
+            icon_bdr = "#944350"
+
+        sec_hdr = QFrame()
+        sec_hdr.setStyleSheet(
+            f"QFrame {{ background-color: {hdr_bg}; border-left: 3px solid {hdr_bar}; "
+            f"border-radius: 5px; }}"
         )
+        sh_lay = QHBoxLayout(sec_hdr)
+        sh_lay.setContentsMargins(7, 3, 7, 3)
+        sh_lay.setSpacing(5)
+
+        scored_cnt = sum(1 for p in players if p.estimated_mmr is not None)
+        title_txt = f"{side_name} 均分 {avg_mmr}" if players else f"{side_name}"
+        t_lbl = QLabel(title_txt)
+        t_lbl.setStyleSheet(
+            f"background: transparent; border: none; font-size: 12px; font-weight: bold; color: {hdr_col};"
+        )
+        sh_lay.addWidget(t_lbl)
+
+        if players:
+            cnt_lbl = QLabel(f"{scored_cnt}/{len(players)}")
+            cnt_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #94A3B8;")
+            sh_lay.addWidget(cnt_lbl)
+
+        sh_lay.addStretch(1)
+
+        # 队内车队配色：车队1=琥珀金, 车队2=亮紫罗兰
+        party_palettes = {
+            1: ("#F5B942", "rgba(245, 185, 66, 52)", "#FDE08D", "rgba(245, 185, 66, 165)"),
+            2: ("#C084FC", "rgba(192, 132, 252, 52)", "#E9D5FF", "rgba(192, 132, 252, 165)"),
+        }
+        party_summary = self._summarize_team_parties(players)
+        if party_summary:
+            for grp_id, p_lbl in party_summary:
+                _bar, p_bg, p_fg, p_bdr = party_palettes.get(grp_id, party_palettes[1])
+                pill = QLabel(p_lbl)
+                pill.setStyleSheet(
+                    f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
+                    f"border-radius: 3px; padding: 1px 5px; font-size: 10px; font-weight: bold;"
+                )
+                sh_lay.addWidget(pill)
+        elif players:
+            solo_lbl = QLabel("全单排")
+            solo_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #7C889B;")
+            sh_lay.addWidget(solo_lbl)
+
+        layout.addWidget(sec_hdr)
 
         if not players:
-            layout.addWidget(
-                make_shadow_label("等待进入对局读条获取双方名单...", "font-size: 9.2pt; color: #9CA3AF;")
+            wait_lbl = QLabel("等待进入对局读条获取双方名单...")
+            wait_lbl.setStyleSheet(
+                "background: transparent; border: none; font-size: 11px; color: #94A3B8; padding: 4px 6px;"
             )
+            layout.addWidget(wait_lbl)
             return
 
-        side_accent = "#4E8CD4" if is_ally_col else "#C95D6B"
-        side_bg = "rgba(18, 30, 46, 72)" if is_ally_col else "rgba(42, 20, 26, 72)"
-
         for p in players:
+            grp_id = int(getattr(p, "premade_group", 0) or 0)
+            pm_lbl = (p.premade_label or "").strip()
+            if grp_id <= 0 and pm_lbl:
+                grp_id = 1
+
             row_frame = QFrame()
-            bg = "rgba(56, 48, 28, 86)" if p.is_self else side_bg
-            left_bar = f"border-left: 2px solid {'#DFC184' if p.is_self else side_accent};"
-            row_frame.setStyleSheet(f"QFrame {{ background: {bg}; border-radius: 5px; {left_bar} }}")
+            if grp_id > 0:
+                p_bar, p_pill_bg, p_pill_fg, p_pill_bdr = party_palettes.get(grp_id, party_palettes[1])
+                if p.is_self:
+                    bg = "rgba(56, 48, 28, 222)"
+                elif grp_id == 1:
+                    bg = "rgba(33, 44, 60, 214)" if is_ally else "rgba(66, 31, 34, 214)"
+                else:
+                    bg = "rgba(37, 34, 62, 214)" if is_ally else "rgba(62, 26, 48, 214)"
+                left_css = f"border-left: 3.5px solid {p_bar};"
+                avatar_bdr = p_bar
+            else:
+                p_pill_bg = p_pill_fg = p_pill_bdr = ""
+                bg = "rgba(52, 46, 28, 218)" if p.is_self else row_base_bg
+                left_css = f"border-left: 2.5px solid {'#DFC184' if p.is_self else row_border};"
+                avatar_bdr = "#DFC184" if p.is_self else icon_bdr
+
+            row_frame.setStyleSheet(
+                f"QFrame {{ background-color: {bg}; border-radius: 5px; {left_css} }}"
+            )
+            row_frame.setToolTip(
+                f"{p.hero_name} · {p.display_name}\n"
+                f"海斗分：{p.estimated_mmr or '暂无'} ({p.top_percent_text})  {p.tag}\n"
+                f"{p.anchor_source}"
+            )
+
             outer = QHBoxLayout(row_frame)
-            outer.setContentsMargins(8, 5, 10, 5)
-            outer.setSpacing(8)
+            outer.setContentsMargins(6, 3, 7, 3)
+            outer.setSpacing(6)
 
             outer.addWidget(
                 AsyncIconLabel(
-                    self.assets, "champion", p.hero_id, size=26, radius=4,
-                    fallback_text=p.hero_name, border_color="#3E4756"
+                    self.assets, "champion", p.hero_id, size=24, radius=4,
+                    fallback_text=p.hero_name, border_color=avatar_bdr
                 )
             )
 
             rl = QVBoxLayout()
             rl.setContentsMargins(0, 0, 0, 0)
-            rl.setSpacing(2)
+            rl.setSpacing(1)
 
+            # 第一行：[我] + 英雄·简名 + 醒目开黑胶囊 + 右对齐大号海斗分
             line1 = QHBoxLayout()
-            me_badge = "[我] " if p.is_self else ""
-            line1.addWidget(
-                make_shadow_label(
-                    f"{me_badge}{p.hero_name} · {p.display_name}",
-                    "font-size: 9.4pt; font-weight: bold; color: #F3F4F6;",
-                ),
-                1,
+            line1.setContentsMargins(0, 0, 0, 0)
+            line1.setSpacing(4)
+
+            if p.is_self:
+                me_pill = QLabel("我")
+                me_pill.setStyleSheet(
+                    "background: rgba(223, 193, 132, 55); color: #FDE68A; border: 1px solid rgba(223, 193, 132, 160); "
+                    "border-radius: 3px; padding: 0px 3px; font-size: 10px; font-weight: bold;"
+                )
+                line1.addWidget(me_pill)
+
+            short_name = (p.display_name or "").split("#")[0]
+            max_nm_len = 5 if (grp_id > 0 or p.is_self) else 7
+            if len(short_name) > max_nm_len:
+                short_name = short_name[: max_nm_len - 1] + "…"
+            nm_lbl = QLabel(f"{p.hero_name} · {short_name}")
+            nm_lbl.setMinimumWidth(0)
+            nm_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 12px; font-weight: bold; "
+                f"color: {'#FDE68A' if p.is_self else '#F1F5F9'};"
             )
+            line1.addWidget(nm_lbl, 1)
+
+            if grp_id > 0 and pm_lbl:
+                pm_pill = QLabel(pm_lbl)
+                pm_pill.setStyleSheet(
+                    f"background: {p_pill_bg}; color: {p_pill_fg}; border: 1px solid {p_pill_bdr}; "
+                    f"border-radius: 3px; padding: 0px 4px; font-size: 10px; font-weight: bold;"
+                )
+                line1.addWidget(pm_pill)
 
             if p.estimated_mmr is not None:
                 if p.is_historical:
-                    sc_str = f"~{p.estimated_mmr} (历史参考)"
+                    sc_str = f"~{p.estimated_mmr}"
                     sc_col = "#CBD5E1"
                 else:
-                    sc_str = f"海斗 {p.estimated_mmr} ({p.top_percent_text})"
-                    sc_col = "#DFC184" if p.estimated_mmr >= 2600 else "#F3F4F6"
+                    sc_str = str(p.estimated_mmr)
+                    sc_col = (
+                        "#F5D07E"
+                        if p.estimated_mmr >= 2600
+                        else ("#93C5FD" if p.estimated_mmr >= 2000 else "#F8FAFC")
+                    )
             else:
-                sc_str = "暂无评分"
-                sc_col = "#9CA3AF"
-            line1.addWidget(
-                make_shadow_label(sc_str, f"font-size: 9.5pt; font-weight: bold; color: {sc_col};")
+                sc_str = "--"
+                sc_col = "#7C889B"
+
+            sc_lbl = QLabel(sc_str)
+            sc_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 13px; font-weight: bold; color: {sc_col};"
             )
+            line1.addWidget(sc_lbl)
             rl.addLayout(line1)
 
+            # 第二行：场次/胜率/KDA/评分 + 右对齐百分位/状态
             line2 = QHBoxLayout()
-            premade_str = f" [{p.premade_label}]" if p.premade_label else ""
-            g_prefix = "历史" if p.is_historical else "近30天"
-            line2.addWidget(
-                make_shadow_label(
-                    f"{g_prefix} {p.recent_games}场 · 胜率 {p.win_rate:.0%} · KDA {p.avg_kda:.1f} · 评分 {p.hex_perf_score:.0f}",
-                    "font-size: 8.4pt; color: #CBD5E1;",
-                ),
-                1,
+            line2.setContentsMargins(0, 0, 0, 0)
+            line2.setSpacing(4)
+            g_prefix = "史" if p.is_historical else ""
+            stat_lbl = QLabel(
+                f"{g_prefix}{p.recent_games}场 · 胜{p.win_rate:.0%} · KDA {p.avg_kda:.1f} · 评{p.hex_perf_score:.0f}"
             )
-            line2.addWidget(
-                make_shadow_label(
-                    f"{p.tag}{premade_str}",
-                    "font-size: 8.4pt; color: #D1D5DB;",
-                )
-            )
-            rl.addLayout(line2)
-            outer.addLayout(rl, 1)
+            stat_lbl.setMinimumWidth(0)
+            stat_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #94A3B8;")
+            line2.addWidget(stat_lbl, 1)
 
+            pct_txt = "历史参考" if (p.is_historical and p.estimated_mmr is not None) else (
+                p.top_percent_text.replace(" ", "") if p.estimated_mmr is not None else "暂无分"
+            )
+            pct_lbl = QLabel(pct_txt)
+            pct_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 10px; "
+                f"color: {'#E2C585' if (p.estimated_mmr or 0) >= 2600 else '#A5B4C7'};"
+            )
+            line2.addWidget(pct_lbl)
+            rl.addLayout(line2)
+
+            outer.addLayout(rl, 1)
             layout.addWidget(row_frame)
 
     def update_report(self, report: MatchMmrReport) -> None:
-        self.summary_lbl.setText(f"{report.summary_text}   [F8 隐藏]")
-        self._fill_team_column(self.ally_box, f"己方阵营（均分 {report.ally_avg_mmr}）", report.allies, True)
-        self._fill_team_column(self.enemy_box, f"敌方阵营（均分 {report.enemy_avg_mmr}）", report.enemies, False)
+        if report.enemies:
+            diff = int(report.ally_avg_mmr - report.enemy_avg_mmr)
+            diff_col = "#6EE7B7" if diff >= 0 else "#F7A1AC"
+            sign = "+" if diff >= 0 else ""
+            self.summary_lbl.setText(
+                f"<span style='color:#7CC0FF;'>己 {report.ally_avg_mmr}</span>"
+                f"<span style='color:#64748B;'> vs </span>"
+                f"<span style='color:#F7A1AC;'>敌 {report.enemy_avg_mmr}</span>"
+                f"<span style='color:#64748B;'> (</span>"
+                f"<span style='color:{diff_col};'>{sign}{diff}</span>"
+                f"<span style='color:#64748B;'>)</span>"
+            )
+        else:
+            self.summary_lbl.setText(
+                f"<span style='color:#7CC0FF;'>选人 · 己方均分 {report.ally_avg_mmr}</span>"
+            )
+
+        self._fill_team_section(self.ally_box, "己方", report.ally_avg_mmr, report.allies, True)
+        self._fill_team_section(self.enemy_box, "敌方", report.enemy_avg_mmr, report.enemies, False)
         self.adjustSize()
+        self._position_left_hud()
 
 
 class FeatureSwitchCard(QFrame):
@@ -1162,6 +1590,7 @@ class MainControlWindow(QMainWindow):
         self._active_game_id: int = 0
         self._auto_loaded_self = False
         self._last_ocr_sig = ""
+        self._dismissed_offer_names: set[str] = set()
         self._active_offer_names: List[str] = []
         self._last_offer_phys_rect: Optional[Tuple[int, int, int, int]] = None
         self._pending_clicked_slot: Optional[int] = None
@@ -1190,6 +1619,7 @@ class MainControlWindow(QMainWindow):
 
         self.champ_select_overlay = ChampSelectOverlayWindow(self.store, self.assets)
         self.augment_overlay = AugmentOverlayWindow(self.store, self.assets)
+        self.augment_overlay.closed_by_user.connect(self._on_augment_closed_by_user)
         self.roster_overlay = RosterOverlayWindow(self.assets)
 
         self._build_ui()
@@ -1344,7 +1774,7 @@ class MainControlWindow(QMainWindow):
 
         self.sw_roster = FeatureSwitchCard(
             title="进局自动显示双方隐藏分",
-            subtitle="进入读条透明悬浮双方 10 人海斗分（关闭后局内按 F8 仍可随时唤出）",
+            subtitle="游戏左上角半透明悬浮 10 人海斗分与开黑标注（可拖动 / 点 × 关闭 / F8 唤出）",
             initial=True,
             action_label="F8 面板",
             on_action=self.toggle_roster_overlay,
@@ -1353,7 +1783,7 @@ class MainControlWindow(QMainWindow):
 
         self.sw_ocr = FeatureSwitchCard(
             title="局内选牌联动打分",
-            subtitle="三选一卡片上方透明悬浮四维评分（点击选卡自动记录 · F9 重扫）",
+            subtitle="三选一卡片上方半透明悬浮四维评分（可拖动 / 点 × 关闭 / F9 重扫）",
             initial=True,
             action_label="F9 扫牌",
             on_action=self.manual_ocr_scan,
@@ -1682,9 +2112,17 @@ class MainControlWindow(QMainWindow):
 
         if not self.augment_overlay.isVisible() or not self._active_offer_names or not self._last_offer_phys_rect:
             return
+        if self.augment_overlay._is_dragging or self.roster_overlay._is_dragging:
+            return
         if (ctypes.windll.user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0:
             return
         try:
+            # 鼠标落在悬浮窗自身内部（点 × 或拖动面板）时，严禁误判为点击底下游戏海克斯卡
+            cur_qt = QCursor.pos()
+            if self.augment_overlay.isVisible() and self.augment_overlay.frameGeometry().contains(cur_qt):
+                return
+            if self.roster_overlay.isVisible() and self.roster_overlay.frameGeometry().contains(cur_qt):
+                return
             cx, cy = win32api.GetCursorPos()
             wx, wy, ww, wh = self._last_offer_phys_rect
             if ww <= 0 or wh <= 0:
@@ -2385,6 +2823,7 @@ class MainControlWindow(QMainWindow):
 
         if snap.game_id and snap.game_id != self._active_game_id:
             self._active_game_id = snap.game_id
+            self._dismissed_offer_names.clear()
             if self.picked_augments:
                 self._clear_picked_augments()
 
@@ -2442,7 +2881,13 @@ class MainControlWindow(QMainWindow):
         if self.roster_overlay.isVisible():
             self.roster_overlay.hide()
         else:
+            self.roster_overlay._position_left_hud()
             self.roster_overlay.show_topmost()
+
+    def _on_augment_closed_by_user(self) -> None:
+        """用户点击选牌面板 × 关闭：记录当前轮次卡面，避免每秒 OCR 自动弹回"""
+        self._dismissed_offer_names = {x for x in self._active_offer_names if x and x != "未识别"}
+        self._pending_clicked_slot = None
 
     def _auto_ocr_tick(self) -> None:
         if not self.sw_ocr.enabled:
@@ -2453,29 +2898,35 @@ class MainControlWindow(QMainWindow):
         if res.is_offer_screen:
             self._miss_streak = 0
             names = [s.matched_name or "" for s in res.slots]
+            new_set = {x for x in names if x}
+            if self._dismissed_offer_names and len(self._dismissed_offer_names & new_set) >= 2:
+                return
             sig = "|".join(names)
             if sig != self._last_ocr_sig:
                 # 区分单卡刷新 (Reroll) 与选牌：若与上一帧有 2 张卡相同、仅 1 张变动，说明玩家点了刷新而非选卡
                 prev_set = {x for x in self._active_offer_names if x and x != "未识别"}
-                new_set = {x for x in names if x}
                 overlap = len(prev_set & new_set)
                 if overlap >= 2:
                     # 明确属于单卡刷新，清空待确认点击槽位防误记
                     self._pending_clicked_slot = None
+                self._dismissed_offer_names.clear()
                 self._last_ocr_sig = sig
                 self._pending_clicked_slot = None
                 self._present_scan_result(res)
         else:
             self._miss_streak += 1
-            if self._miss_streak == 2 and self.augment_overlay.isVisible():
-                if self._pending_clicked_slot is not None and 0 <= self._pending_clicked_slot < len(self._active_offer_names):
-                    picked_name = self._active_offer_names[self._pending_clicked_slot]
-                    self._add_picked_augment(picked_name)
+            if self._miss_streak == 2:
+                if self.augment_overlay.isVisible():
+                    if self._pending_clicked_slot is not None and 0 <= self._pending_clicked_slot < len(self._active_offer_names):
+                        picked_name = self._active_offer_names[self._pending_clicked_slot]
+                        self._add_picked_augment(picked_name)
+                    self.augment_overlay.hide()
                 self._pending_clicked_slot = None
                 self._last_ocr_sig = ""
-                self.augment_overlay.hide()
+                self._dismissed_offer_names.clear()
 
     def manual_ocr_scan(self) -> None:
+        self._dismissed_offer_names.clear()
         res = self.ocr.capture_and_scan_game(allow_fullscreen_fallback=True)
         if res and res.is_offer_screen:
             self._present_scan_result(res)
@@ -2500,3 +2951,10 @@ class MainControlWindow(QMainWindow):
             ocr_ms=res.elapsed_ms,
             phys_win_rect=res.window_rect,
         )
+        if self.roster_overlay.isVisible() and not self.roster_overlay._user_dragged:
+            self.roster_overlay._position_left_hud(res.window_rect)
+            # 最终硬兜底：若极小分辨率下纵轴仍擦边，将隐藏分面板顺移至选牌面板下缘 + 8px
+            a_geo = self.augment_overlay.frameGeometry()
+            r_geo = self.roster_overlay.frameGeometry()
+            if r_geo.intersects(a_geo):
+                self.roster_overlay.move(r_geo.x(), a_geo.bottom() + 8)

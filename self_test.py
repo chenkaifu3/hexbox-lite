@@ -873,12 +873,57 @@ def run_tests() -> None:
     assert not win.roster_overlay.isVisible(), "再次按 F8 未能隐藏浮窗!"
     print("   PASS: 关闭主界面开关后 F8 仍可随时手动置顶唤出/隐藏！")
 
-    # 顺手触发选牌浮窗渲染与 OCR 词表热刷新冒烟
+    # 顺手触发选牌浮窗渲染、几何零重叠、点 × 关闭与拖拽位置记忆校验
     ocr.refresh_vocab()
     sample_cards = reco.evaluate_cards(list(store.augments_by_name.keys())[:3], my_hero=ashe, stage=2)
-    win.augment_overlay.update_evaluations(sample_cards, my_hero=ashe, picked_augments=[], stage=2)
-    assert win.augment_overlay.isVisible()
-    win.augment_overlay.hide()
+    scr0 = app.primaryScreen()
+    dpr0 = scr0.devicePixelRatio() if scr0 else 1.0
+    geo0 = scr0.availableGeometry() if scr0 else None
+    sim_game_rect = (
+        (0, 0, int(round(geo0.width() * dpr0)), int(round(geo0.height() * dpr0)))
+        if geo0 else (0, 0, 1920, 1080)
+    )
+    win.roster_overlay.reset_user_position()
+    win.roster_overlay.update_report(rep)
+    win.roster_overlay._position_left_hud(sim_game_rect)
+    win.roster_overlay.show_topmost()
+    win.augment_overlay.reset_user_position()
+    win.augment_overlay.update_evaluations(
+        sample_cards, my_hero=ashe, picked_augments=[], stage=2, phys_win_rect=sim_game_rect
+    )
+    assert win.augment_overlay.isVisible() and win.roster_overlay.isVisible()
+    # 验证两者已移除鼠标穿透且保留无焦点抢占标志
+    from PyQt5.QtCore import Qt as _Qt
+    assert not bool(win.roster_overlay.windowFlags() & _Qt.WindowTransparentForInput)
+    assert not bool(win.augment_overlay.windowFlags() & _Qt.WindowTransparentForInput)
+    assert bool(win.roster_overlay.windowFlags() & _Qt.WindowDoesNotAcceptFocus)
+    assert bool(win.augment_overlay.windowFlags() & _Qt.WindowDoesNotAcceptFocus)
+    # 验证隐藏分窄幅紧凑停靠左上角偏下，且与居中选牌面板零重叠
+    r_geo = win.roster_overlay.geometry()
+    a_geo = win.augment_overlay.geometry()
+    assert r_geo.width() <= 360, f"隐藏分面板过宽: {r_geo.width()}"
+    assert r_geo.x() <= 40 and r_geo.y() >= 140, f"隐藏分未停靠左上角偏下: {r_geo}"
+    assert not r_geo.intersects(a_geo), f"隐藏分与选牌面板发生叠放! roster={r_geo}, aug={a_geo}"
+
+    # 验证点击 × 关闭按钮可立即关闭面板，并触发选牌防自动弹回记录
+    win._active_offer_names = [c.augment_name for c in sample_cards]
+    win.augment_overlay.btn_close.click()
+    assert not win.augment_overlay.isVisible(), "点击选牌面板 × 未能关闭!"
+    assert len(win._dismissed_offer_names) >= 2, "关闭选牌面板后未记录防 OCR 弹回集合!"
+    win.roster_overlay.btn_close.click()
+    assert not win.roster_overlay.isVisible(), "点击隐藏分面板 × 未能关闭!"
+
+    # 验证拖动后位置记忆不被后续 update_report 覆盖
+    win.roster_overlay.show_topmost()
+    win.roster_overlay.move(260, 220)
+    win.roster_overlay._user_dragged = True
+    win.roster_overlay.update_report(rep)
+    assert win.roster_overlay.x() == 260 and win.roster_overlay.y() == 220, "用户拖动位置在刷新后被重置!"
+    win.roster_overlay.hide()
+    print(
+        f"   PASS: 防叠放零重叠(隐藏分{r_geo.x()},{r_geo.y()} {r_geo.width()}x{r_geo.height()} vs "
+        f"选牌{a_geo.x()},{a_geo.y()} {a_geo.width()}x{a_geo.height()}) | 点×关闭 | 拖动记忆 | 无焦点置顶"
+    )
 
     QTimer.singleShot(250, win.close)
     QTimer.singleShot(400, app.quit)
