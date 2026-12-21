@@ -936,6 +936,31 @@ class HaidouCacheDB:
             ).fetchall()
         return {str(r[0]) for r in rows}
 
+    def get_due_recrawl_puuids(
+        self,
+        region: str,
+        recrawl_sec: int = 259200,
+        min_games_found: int = 5,
+        limit: int = 800,
+    ) -> List[str]:
+        """
+        捞出满复采周期（默认 3 天）且此前活跃（上次抓到 >=5 场海斗）的到期复采玩家，
+        按最早爬取时间升序返回，供日更模式精准收割最近 1~3 天全服最新对局。
+        """
+        reg = (region or "HN1").upper()
+        cutoff = int(time.time()) - int(recrawl_sec)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT puuid FROM crawled_players_v1
+                WHERE region = ? AND last_crawled_at < ? AND games_found >= ?
+                ORDER BY last_crawled_at ASC
+                LIMIT ?
+                """,
+                (reg, cutoff, int(min_games_found), int(max(1, limit))),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
+
     # ---------------- 全服冻结谱快照 ----------------
     def save_spectral_snapshot(
         self,

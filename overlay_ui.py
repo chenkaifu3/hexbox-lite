@@ -30,6 +30,7 @@ from PyQt5.QtGui import QBrush, QColor, QCursor, QFont, QIcon
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -43,6 +44,7 @@ from PyQt5.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -51,6 +53,7 @@ from PyQt5.QtWidgets import (
 )
 
 from asset_manager import GameAssetManager
+from daily_updater import DailyUpdateManager
 from data_loader import HeroInfo, HexDataStore
 from hn1_crawler import CrawlerStatus, Hn1HexCrawler
 from lcu_client import GameSessionSnapshot, LcuConnector
@@ -1559,6 +1562,7 @@ class MainControlWindow(QMainWindow):
     """极简护眼主界面 + 纯无监督艾欧尼亚海克斯大乱斗超图谱分解工作台"""
 
     crawler_status_sig = pyqtSignal(object)
+    crawler_goal_sig = pyqtSignal(int)
 
     def __init__(
         self,
@@ -1599,13 +1603,18 @@ class MainControlWindow(QMainWindow):
         self._f8_was_down: bool = False
         self._snapshot_worker: Optional[SnapshotRebuildWorker] = None
         self._version_worker: Optional[VersionSyncWorker] = None
+        self._crawler_resume_after_rebuild: bool = False
+        self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
+        self.crawler_goal_sig.connect(self._on_crawler_goal_reached)
         self.crawler = Hn1HexCrawler(
             lcu=self.lcu,
             cache_db=self.lcu.cache_db,
             region="HN1",
             on_status=lambda st: self.crawler_status_sig.emit(st),
+            on_edges_added=self._on_crawler_edges_added,
+            on_goal_reached=lambda cnt: self.crawler_goal_sig.emit(int(cnt)),
         )
 
         self.assets = GameAssetManager(self.lcu)
@@ -1641,6 +1650,12 @@ class MainControlWindow(QMainWindow):
         self.click_watch_timer.timeout.connect(self._watch_offer_card_click)
         self.click_watch_timer.start()
 
+        self.daily_timer = QTimer(self)
+        self.daily_timer.setInterval(30_000)
+        self.daily_timer.timeout.connect(self._daily_update_tick)
+        self.daily_timer.start()
+        QTimer.singleShot(6000, self._daily_update_tick)
+
     def _apply_responsive_window_geometry(self) -> None:
         self.setMinimumSize(1060, 680)
         screen = QApplication.primaryScreen()
@@ -1673,6 +1688,7 @@ class MainControlWindow(QMainWindow):
             user32.UnregisterHotKey(None, hk_id)
         self.ocr_timer.stop()
         self.click_watch_timer.stop()
+        self.daily_timer.stop()
         self.crawler.stop()
         self.worker.stop()
         self.worker.wait(1500)
@@ -1848,6 +1864,13 @@ class MainControlWindow(QMainWindow):
         )
         self.btn_calib.clicked.connect(self._on_open_calibration_dialog)
         pb_lay.addWidget(self.btn_calib)
+
+        self.btn_daily_auto = QPushButton("自动日更：开")
+        self.btn_daily_auto.setObjectName("SecondaryBtn")
+        self.btn_daily_auto.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_daily_auto.clicked.connect(self._on_open_daily_dialog)
+        pb_lay.addWidget(self.btn_daily_auto)
+        self._refresh_daily_button_style()
         root.addWidget(pool_bar)
 
         # 3. 隐藏分查询与总览面板
@@ -2184,20 +2207,118 @@ class MainControlWindow(QMainWindow):
         else:
             snap_txt = "未建快照"
         ver_txt = f"版本 {self.store.game_version}" if self.store.game_version else "基础包"
-        msg_tail = f"  |  {extra_msg}" if extra_msg else ""
+        st_c = self.crawler.get_status()
+        rb_run = bool(self._snapshot_worker is not None and self._snapshot_worker.isRunning())
+        conn = bool(self.latest_snap and self.latest_snap.connected)
+        phase = self.latest_snap.phase if self.latest_snap else "Disconnected"
+        daily_badge = self.daily_mgr.format_status_badge(
+            snap_built_at=int(meta["built_at"]) if meta else 0,
+            crawler_running=bool(st_c.running and not st_c.paused),
+            rebuild_running=rb_run,
+            connected=conn,
+            phase=phase,
+        )
+        msg_tail = f"  |  {extra_msg}" if extra_msg else f"  |  {daily_badge}"
         self.lbl_pool_status.setText(
             f"艾欧尼亚(HN1)海斗池：{st['total_edges']} 场 / {st['active_players_ge3']} 活跃人  |  "
             f"{snap_txt}  |  {ver_txt}{msg_tail}"
         )
+        self._refresh_daily_button_style()
+
+    def _refresh_daily_button_style(self) -> None:
+        if not hasattr(self, "btn_daily_auto"):
+            return
+        cfg = self.daily_mgr.get_config()
+        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        snap_ts = int(meta["built_at"]) if meta else 0
+        eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
+        if cfg.enabled:
+            self.btn_daily_auto.setText("自动日更：开")
+            self.btn_daily_auto.setStyleSheet(
+                "QPushButton { background-color: #1D3550; color: #DCEBFF; border: 1px solid #3B6EA8; "
+                "border-radius: 5px; padding: 4px 11px; font-size: 9pt; font-weight: bold; }"
+                "QPushButton:hover { background-color: #254466; }"
+            )
+        else:
+            self.btn_daily_auto.setText("自动日更：关")
+            self.btn_daily_auto.setStyleSheet(
+                "QPushButton { background-color: #21262F; color: #9CA3AF; border: 1px solid #30363D; "
+                "border-radius: 5px; padding: 4px 11px; font-size: 9pt; }"
+                "QPushButton:hover { background-color: #2B313C; }"
+            )
+        self.btn_daily_auto.setToolTip(
+            f"今日新增：{cfg.today_added_edges:,} / 本次目标 {eff_target:,} 场"
+            f"（基础 {cfg.daily_target_edges:,}，距上次重建 {gap_days} 天）\n"
+            f"采满后仅在客户端空闲（非选人/非局内）时自动后台重建快照。\n点击设置目标场数或开关。"
+        )
+
+    def _on_crawler_edges_added(self, delta: int) -> None:
+        self.daily_mgr.record_added_edges(int(delta), force_save=False)
+
+    def _on_crawler_goal_reached(self, _sess_added: int) -> None:
+        self.daily_mgr.record_added_edges(0, force_save=True)
+        self._refresh_pool_status_label()
+        QTimer.singleShot(1500, self._daily_update_tick)
+
+    def _start_auto_daily_crawl(self, target: int, already_added: int) -> None:
+        rem = max(1, int(target) - int(already_added))
+        anchor_pus: List[str] = []
+        if self.daily_mgr.needs_anchor_refresh_today():
+            anchor_pus = [
+                str(a.get("puuid") or "").strip()
+                for a in self.estimator.load_calibration_anchors("HN1")
+                if a.get("puuid")
+            ]
+            self.daily_mgr.mark_anchor_refreshed()
+        due_recrawl = self.lcu.cache_db.get_due_recrawl_puuids("HN1", limit=800)
+        self.crawler.start(
+            edge_goal=rem,
+            priority_puuids=anchor_pus,
+            recrawl_puuids=due_recrawl,
+            auto_mode=True,
+        )
+        self.btn_crawl.setText("暂停采集")
+        self._refresh_daily_button_style()
+
+    def _daily_update_tick(self) -> None:
+        if not self.daily_mgr.get_config().enabled:
+            return
+        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        snap_ts = int(meta["built_at"]) if meta else 0
+        st_c = self.crawler.get_status()
+        rb_run = bool(self._snapshot_worker is not None and self._snapshot_worker.isRunning())
+        conn = bool(self.latest_snap and self.latest_snap.connected)
+        phase = self.latest_snap.phase if self.latest_snap else "Disconnected"
+
+        act, added, target = self.daily_mgr.evaluate_action(
+            connected=conn,
+            phase=phase,
+            snap_built_at=snap_ts,
+            crawler_running=st_c.running,
+            crawler_paused=st_c.paused,
+            rebuild_running=rb_run,
+        )
+        if act == "start_crawl":
+            self._start_auto_daily_crawl(target, added)
+        elif act == "start_rebuild":
+            self._trigger_snapshot_rebuild(is_auto=True)
+        elif act == "wait_idle_rebuild":
+            self._refresh_pool_status_label("日更采集已达标 · 等待当前对局结束后自动重建快照")
+        else:
+            self._refresh_daily_button_style()
 
     def _on_toggle_crawler(self) -> None:
         st = self.crawler.get_status()
         if st.running and not st.paused:
             self.crawler.pause()
+            self.daily_mgr.set_manual_paused_today(True)
             self.btn_crawl.setText("继续采集")
+            self._refresh_daily_button_style()
         else:
-            self.crawler.start()
+            self.daily_mgr.set_manual_paused_today(False)
+            self.crawler.start(edge_goal=0, auto_mode=False)
             self.btn_crawl.setText("暂停采集")
+            self._refresh_daily_button_style()
 
     def _on_crawler_status(self, st: CrawlerStatus) -> None:
         if st.running and not st.paused:
@@ -2218,31 +2339,141 @@ class MainControlWindow(QMainWindow):
             f"艾欧尼亚(HN1)海斗池：{st.total_edges} 场 / {st.active_players_ge3} 活跃人  |  "
             f"{snap_txt}  |  {ver_txt}  |  {st.message}"
         )
+        self._refresh_daily_button_style()
 
-    def _on_rebuild_snapshot_clicked(self) -> None:
+    def _trigger_snapshot_rebuild(self, is_auto: bool = False) -> None:
         if self._snapshot_worker is not None and self._snapshot_worker.isRunning():
             return
+        st_c = self.crawler.get_status()
+        # 重建最后落盘会短时持写锁：若采集器正在跑则先自动暂停，手动模式重建完自动恢复
+        self._crawler_resume_after_rebuild = bool(st_c.running and not st_c.paused and not st_c.auto_mode)
+        if st_c.running and not st_c.paused:
+            self.crawler.pause()
         self.btn_rebuild.setEnabled(False)
-        self.btn_rebuild.setText("重建中...")
-        self._refresh_pool_status_label("正在执行 2-Core 稀疏谱分解与整图 5 折重解...")
+        self.btn_rebuild.setText("自动重建中..." if is_auto else "重建中...")
+        prefix = "自动日更" if is_auto else "手动"
+        self._refresh_pool_status_label(f"{prefix}触发全图车队 CG 谱分解与 5 折重解（约需 5 分钟）...")
         self._snapshot_worker = SnapshotRebuildWorker(self.estimator, region="HN1")
         self._snapshot_worker.finished_ok.connect(self._on_snapshot_rebuilt)
         self._snapshot_worker.failed_err.connect(self._on_snapshot_failed)
         self._snapshot_worker.start()
 
+    def _on_rebuild_snapshot_clicked(self) -> None:
+        self._trigger_snapshot_rebuild(is_auto=False)
+
     def _on_snapshot_rebuilt(self, meta: dict) -> None:
         self.btn_rebuild.setEnabled(True)
         self.btn_rebuild.setText("重建谱快照")
+        warns = self.daily_mgr.mark_rebuild_completed(meta)
+        warn_txt = f"  ⚠ 质检提示：{'；'.join(warns)}" if warns else ""
         self._refresh_pool_status_label(
             f"快照已更新：{meta.get('total_edges', 0)} 场 / {meta.get('scored_players', 0)} 人 | "
             f"LCC {meta.get('lcc_ratio', 1.0):.0%} · win_t={meta.get('win_t_stat', 0.0):.2f} · "
-            f"收敛 {meta.get('axis_agreement', 0.0):.2f}"
+            f"收敛 {meta.get('axis_agreement', 0.0):.2f}{warn_txt}"
         )
+        if self._crawler_resume_after_rebuild:
+            self._crawler_resume_after_rebuild = False
+            self.crawler.start(edge_goal=0, auto_mode=False)
 
     def _on_snapshot_failed(self, err: str) -> None:
         self.btn_rebuild.setEnabled(True)
         self.btn_rebuild.setText("重建谱快照")
         self._refresh_pool_status_label(f"快照重建失败：{err}")
+        if self._crawler_resume_after_rebuild:
+            self._crawler_resume_after_rebuild = False
+            self.crawler.start(edge_goal=0, auto_mode=False)
+
+    def _on_open_daily_dialog(self) -> None:
+        """极简每日自动更新配置弹窗"""
+        cfg = self.daily_mgr.get_config()
+        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        snap_ts = int(meta["built_at"]) if meta else 0
+        eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("自动更新与定额采集设置")
+        dlg.setMinimumWidth(460)
+        dlg.setStyleSheet(
+            "QDialog { background-color: #121418; color: #D1D5DB; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #D1D5DB; font-size: 9.4pt; }"
+            "QCheckBox { color: #E5E7EB; font-size: 9.5pt; spacing: 8px; }"
+            "QSpinBox { background-color: #181B21; color: #E5E7EB; border: 1px solid #2E3440; border-radius: 5px; padding: 4px 8px; font-size: 9.6pt; }"
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; border-radius: 5px; padding: 6px 14px; }"
+            "QPushButton:hover { background-color: #2B313C; }"
+        )
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        chk_enable = QCheckBox("开启自动更新（客户端在线时自动保鲜补采 + 空闲重建）")
+        chk_enable.setChecked(cfg.enabled)
+        lay.addWidget(chk_enable)
+
+        row_tgt = QHBoxLayout()
+        row_tgt.addWidget(QLabel("单次基础采集目标（场）："))
+        sp_target = QSpinBox()
+        sp_target.setRange(5_000, 300_000)
+        sp_target.setSingleStep(5_000)
+        sp_target.setValue(cfg.daily_target_edges)
+        row_tgt.addWidget(sp_target)
+        row_tgt.addStretch(1)
+        lay.addLayout(row_tgt)
+
+        chk_catchup = QCheckBox("多日未上线自动补额（按缺口温和补齐，上限 160,000 场）")
+        chk_catchup.setChecked(cfg.catchup_enabled)
+        lay.addWidget(chk_catchup)
+
+        chk_rebuild = QCheckBox("采满达标后自动重建快照（严格避开选人/对局，仅大厅空闲执行）")
+        chk_rebuild.setChecked(cfg.auto_rebuild)
+        lay.addWidget(chk_rebuild)
+
+        last_ts = max(int(cfg.last_rebuild_at or 0), snap_ts)
+        last_str = datetime.fromtimestamp(last_ts).strftime("%Y-%m-%d %H:%M") if last_ts > 0 else "暂无"
+        info_lbl = QLabel(
+            f"今日累计新增：{cfg.today_added_edges:,} 场  |  本次生效目标：{eff_target:,} 场（距上次重建 {gap_days} 天）\n"
+            f"最近快照时间：{last_str}（20 小时内不重复自动重算；另支持 daily_update.py 命令行定时）"
+        )
+        info_lbl.setStyleSheet("color: #9CA3AF; font-size: 8.8pt; padding-top: 4px;")
+        lay.addWidget(info_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_run_now = QPushButton("立即补采一轮")
+        btn_cancel = QPushButton("关闭")
+        btn_save = QPushButton("保存")
+        btn_save.setStyleSheet(
+            "background-color: #2D5A8E; color: #F0F4F8; border: none; border-radius: 5px; padding: 6px 16px; font-weight: bold;"
+        )
+        btn_row.addWidget(btn_run_now)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        lay.addLayout(btn_row)
+
+        def _apply_settings() -> None:
+            self.daily_mgr.update_settings(
+                enabled=chk_enable.isChecked(),
+                daily_target_edges=sp_target.value(),
+                catchup_enabled=chk_catchup.isChecked(),
+                auto_rebuild=chk_rebuild.isChecked(),
+            )
+            self._refresh_pool_status_label()
+
+        def _on_save() -> None:
+            _apply_settings()
+            dlg.accept()
+            QTimer.singleShot(500, self._daily_update_tick)
+
+        def _on_run_now() -> None:
+            _apply_settings()
+            self.daily_mgr.set_manual_paused_today(False)
+            eff_t, _ = self.daily_mgr.compute_effective_target(snap_ts)
+            self._start_auto_daily_crawl(eff_t, 0)
+            dlg.accept()
+
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_save.clicked.connect(_on_save)
+        btn_run_now.clicked.connect(_on_run_now)
+        dlg.exec_()
 
     def _on_sync_version_clicked(self) -> None:
         if self._version_worker is not None and self._version_worker.isRunning():

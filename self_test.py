@@ -1019,11 +1019,129 @@ def run_tests() -> None:
     QTimer.singleShot(400, app.quit)
     rc = app.exec_()
     assert rc == 0
+
+    print("8. [Daily Auto-Update Hook, Catch-up Target, Idle Guard & Priority Crawl Check]")
+    from daily_updater import DailyUpdateManager
+    from hn1_crawler import Hn1HexCrawler
+
+    tmp_daily_cfg = os.path.join(tempfile.gettempdir(), f"hexbox_daily_test_{os.getpid()}.json")
+    tmp_daily_db = os.path.join(tempfile.gettempdir(), f"hexbox_daily_db_{os.getpid()}.db")
+    daily_db = HaidouCacheDB(tmp_daily_db)
+    try:
+        mgr = DailyUpdateManager(config_path=tmp_daily_cfg)
+        base_now = 1_800_000_000.0
+        assert mgr.get_config(now_ts=base_now).daily_target_edges == 80_000
+        # 1) 刚建好 2 小时快照 -> done_today 防重复空跑
+        act_fresh, _, _ = mgr.evaluate_action(
+            connected=True, phase="Lobby", snap_built_at=int(base_now - 7200), now_ts=base_now
+        )
+        assert act_fresh == "done_today", f"20h内新鲜快照不应触发日更: {act_fresh}"
+
+        # 2) 间隔 3 天未上线 -> 自动漏日补额 135,000；间隔 5 天 -> 封顶 160,000
+        t3, g3 = mgr.compute_effective_target(snap_built_at=int(base_now - 3 * 86400 - 100), now_ts=base_now)
+        t5, g5 = mgr.compute_effective_target(snap_built_at=int(base_now - 5 * 86400 - 100), now_ts=base_now)
+        assert g3 == 3 and t3 == 135_000, f"3天漏日补额异常: {t3}, {g3}"
+        assert g5 == 5 and t5 == 160_000, f"5天补额封顶异常: {t5}, {g5}"
+
+        # 3) 超 24h 且在线 -> start_crawl；手动暂停当日尊重 -> manual_paused
+        old_snap = int(base_now - 2 * 86400)
+        act_c, _, tgt_c = mgr.evaluate_action(
+            connected=True, phase="Lobby", snap_built_at=old_snap, now_ts=base_now
+        )
+        assert act_c == "start_crawl" and tgt_c == 90_000, f"预期 start_crawl/90000: {act_c}/{tgt_c}"
+        mgr.set_manual_paused_today(True, now_ts=base_now)
+        act_p, _, _ = mgr.evaluate_action(
+            connected=True, phase="Lobby", snap_built_at=old_snap, now_ts=base_now
+        )
+        assert act_p == "manual_paused", f"未尊重当日手动暂停: {act_p}"
+        mgr.set_manual_paused_today(False, now_ts=base_now)
+
+        # 4) 采满定额后：局内/选人严格拦截 -> wait_idle_rebuild；大厅空闲放行 -> start_rebuild
+        mgr.record_added_edges(tgt_c, now_ts=base_now, force_save=True)
+        for busy_p in ("ChampSelect", "GameStart", "InProgress", "Reconnect"):
+            act_b, _, _ = mgr.evaluate_action(
+                connected=True, phase=busy_p, snap_built_at=old_snap, now_ts=base_now
+            )
+            assert act_b == "wait_idle_rebuild", f"{busy_p} 期间误触发重建: {act_b}"
+        act_r, _, _ = mgr.evaluate_action(
+            connected=True, phase="Lobby", snap_built_at=old_snap, now_ts=base_now
+        )
+        assert act_r == "start_rebuild", f"大厅空闲未放行重建: {act_r}"
+
+        # 5) 质检红绿灯校验 + 跨日归零校验
+        ok_w = mgr.mark_rebuild_completed(
+            {"built_at": int(base_now), "total_edges": 50000, "lcc_ratio": 1.0, "axis_agreement": 0.996, "win_t_stat": 88.0},
+            now_ts=base_now,
+        )
+        assert not ok_w, f"健康快照误报告警: {ok_w}"
+        bad_w = mgr.inspect_snapshot_health(
+            {"total_edges": 50000, "lcc_ratio": 0.85, "axis_agreement": 0.72, "win_t_stat": 1.2}
+        )
+        assert len(bad_w) == 3, f"异常快照未完整报出 3 项告警: {bad_w}"
+        next_day_cfg = mgr.get_config(now_ts=base_now + 2 * 86400)
+        assert next_day_cfg.today_added_edges == 0, "跨日累计新增未归零!"
+
+        # 6) 到期高活跃复采查询 + 爬虫优先队列保鲜 & 定额达标自动停采
+        now_s = int(time.time())
+        with daily_db._lock:
+            daily_db._conn.execute(
+                "INSERT OR REPLACE INTO crawled_players_v1 (region, puuid, last_crawled_at, games_found) VALUES (?, ?, ?, ?)",
+                ("HN1", "due_active_1", now_s - 4 * 86400, 12),
+            )
+            daily_db._conn.execute(
+                "INSERT OR REPLACE INTO crawled_players_v1 (region, puuid, last_crawled_at, games_found) VALUES (?, ?, ?, ?)",
+                ("HN1", "due_low_1", now_s - 5 * 86400, 2),
+            )
+            daily_db._conn.execute(
+                "INSERT OR REPLACE INTO crawled_players_v1 (region, puuid, last_crawled_at, games_found) VALUES (?, ?, ?, ?)",
+                ("HN1", "fresh_active_1", now_s - 1 * 86400, 20),
+            )
+            daily_db._conn.commit()
+        due_list = daily_db.get_due_recrawl_puuids("HN1", recrawl_sec=3 * 86400, min_games_found=5, limit=10)
+        assert "due_active_1" in due_list and "due_low_1" not in due_list and "fresh_active_1" not in due_list
+
+        pulled_order = []
+        added_tally = [0]
+        goal_hit_evt = threading.Event()
+
+        def _fake_sgp(reg, pu, total_count=40):
+            pulled_order.append(pu)
+            g1 = _mk_5v5_game(
+                980000 + len(pulled_order),
+                [pu, "c_a1", "c_a2", "c_a3", "c_a4"],
+                ["c_b1", "c_b2", "c_b3", "c_b4", "c_b5"],
+            )
+            return 200, [g1]
+
+        mock_lcu.discover = MagicMock(return_value=True)
+        mock_lcu.fetch_sgp_history_for_region = MagicMock(side_effect=_fake_sgp)
+        cr = Hn1HexCrawler(
+            lcu=mock_lcu,
+            cache_db=daily_db,
+            region="HN1",
+            on_edges_added=lambda d: added_tally.__setitem__(0, added_tally[0] + int(d)),
+            on_goal_reached=lambda _n: goal_hit_evt.set(),
+        )
+        cr.start(edge_goal=2, priority_puuids=["anchor_gold_1", "anchor_gold_2"], recrawl_puuids=due_list, auto_mode=True)
+        assert goal_hit_evt.wait(timeout=8.0), "爬虫定额达标未在预期时间内自动停采!"
+        cr.stop()
+        assert "anchor_gold_1" in pulled_order[:3] and "anchor_gold_2" in pulled_order[:3], f"黄金锚点未优先保鲜: {pulled_order}"
+        assert added_tally[0] >= 2, f"增量回调计数异常: {added_tally}"
+        print(f"   PASS: 漏日补额(3d->{t3}, 5d->{t5}) | 局内拦截重建 | 锚点优先保鲜 | 定额自动停采(+{added_tally[0]}场)")
+    finally:
+        daily_db.close()
+        for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):
+            if os.path.exists(_p):
+                try:
+                    os.remove(_p)
+                except Exception:
+                    pass
+
     try:
         os.remove(tmp_db)
     except Exception:
         pass
-    print("\n=== ALL v1.5 HEXSCORE, INACTIVE HISTORICAL, ASSET ICONS & UI TESTS PASSED ===")
+    print("\n=== ALL v1.9.2 SPECTRAL MMR, PARTY CG, DAILY AUTO-UPDATE & UI TESTS PASSED ===")
 
 
 if __name__ == "__main__":

@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-艾欧尼亚 (HN1) 海克斯大乱斗专采器 v1.2 (hn1_crawler.py)
+艾欧尼亚 (HN1) 海克斯大乱斗专采器 v1.3 (hn1_crawler.py)
 核心优化：
 1. 严格锁定大区 HN1，严格只采集海克斯大乱斗 (gameMode == "KIWI" or queueId == 2400，且 duration >= 240s、近 30 天内)。
 2. 零排位分读取：不查询、不存储任何排位段位分，只向 HN1 SGP 网关采集签到表超边 (members, winners)。
 3. 零全表扫 O(1) 增量统计：启动时流式初始化一次基线计数，之后仅根据 put_hyperedges_batch_new 返回的
    真正新增超边在内存中 O(1) 增量更新 (total_edges / total_players / active_players_ge3)，采集全程不扫全表。
 4. 全量三层未采分桶 + 动态均衡配比（无 Top 3000 截断、无全表 sort）：
-   - 起步织密期 (< 20 万场)：35% 高交叉 (deg>=5) + 35% 中度活跃 (deg 3~4) + 30% 边缘广度 (deg 1~2)
-   - 长跑均衡期 (>= 20 万场)：25% 高交叉 (deg>=5) + 30% 中度活跃 (deg 3~4) + 45% 边缘广度 (deg 1~2)
-5. 支持暂停/继续/断点续采、3 天周期自动复采旧玩家以持续更新战绩、遇 429 自动指数退避。
+   - 起步织密期 (< 20 万场)：25% 高交叉 (deg>=5) + 35% 中度活跃 (deg 3~4) + 40% 边缘广度 (deg 1~2)
+   - 长跑均衡期 (>= 20 万场)：20% 高交叉 (deg>=5) + 30% 中度活跃 (deg 3~4) + 50% 边缘广度 (deg 1~2)
+5. 支持每日自动更新口子：黄金锚点优先保鲜队列 + 3 天到期高活跃玩家 30% 混合复采 + 定额自动停采。
 """
 from __future__ import annotations
 
@@ -244,6 +244,9 @@ class CrawlerStatus:
     crawled_players: int = 0
     session_added_edges: int = 0
     session_crawled: int = 0
+    goal_edges: int = 0
+    auto_mode: bool = False
+    goal_reached: bool = False
     message: str = "空闲"
 
 
@@ -254,11 +257,15 @@ class Hn1HexCrawler:
         cache_db: HaidouCacheDB,
         region: str = "HN1",
         on_status: Optional[Callable[[CrawlerStatus], None]] = None,
+        on_edges_added: Optional[Callable[[int], None]] = None,
+        on_goal_reached: Optional[Callable[[int], None]] = None,
     ):
         self.lcu = lcu
         self.cache_db = cache_db
         self.region = (region or "HN1").upper()
         self.on_status = on_status
+        self.on_edges_added = on_edges_added
+        self.on_goal_reached = on_goal_reached
 
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -266,6 +273,10 @@ class Hn1HexCrawler:
         self._pause_evt = threading.Event()
         self._rng = random.Random()
         self._status = CrawlerStatus(region=self.region)
+        self._priority_queue: List[str] = []
+        self._recrawl_queue: List[str] = []
+        self._goal_edges: int = 0
+        self._auto_mode: bool = False
 
     def get_status(self) -> CrawlerStatus:
         with self._lock:
@@ -287,22 +298,70 @@ class Hn1HexCrawler:
             except Exception:
                 pass
 
-    def start(self) -> None:
+    def enqueue_priority(self, puuids: Optional[List[str]] = None, recrawl_puuids: Optional[List[str]] = None) -> None:
+        """动态注入黄金锚点强制保鲜队列与到期高活跃复采队列"""
         with self._lock:
+            if puuids:
+                seen = set(self._priority_queue)
+                for p in puuids:
+                    ps = str(p or "").strip()
+                    if ps and ps not in seen:
+                        self._priority_queue.append(ps)
+                        seen.add(ps)
+            if recrawl_puuids:
+                seen_r = set(self._recrawl_queue)
+                for p in recrawl_puuids:
+                    ps = str(p or "").strip()
+                    if ps and ps not in seen_r:
+                        self._recrawl_queue.append(ps)
+                        seen_r.add(ps)
+
+    def start(
+        self,
+        edge_goal: int = 0,
+        priority_puuids: Optional[List[str]] = None,
+        recrawl_puuids: Optional[List[str]] = None,
+        auto_mode: bool = False,
+    ) -> None:
+        if priority_puuids or recrawl_puuids:
+            self.enqueue_priority(priority_puuids, recrawl_puuids)
+        with self._lock:
+            self._goal_edges = max(0, int(edge_goal or 0))
+            self._auto_mode = bool(auto_mode)
+            self._status.goal_edges = self._goal_edges
+            self._status.auto_mode = self._auto_mode
+            self._status.goal_reached = False
             if self._thread is not None and self._thread.is_alive():
                 self._pause_evt.clear()
                 self._status.paused = False
                 self._status.running = True
-                self._emit_status("采集中...")
-                return
-            self._stop_evt.clear()
-            self._pause_evt.clear()
-            self._status.running = True
-            self._status.paused = False
-            self._status.message = "正在初始化艾欧尼亚海斗超图池..."
-            t = threading.Thread(target=self._run_loop, name="Hn1HexCrawler", daemon=True)
-            self._thread = t
-            t.start()
+                if not auto_mode:
+                    self._status.session_added_edges = 0
+                mode_lbl = f"自动日更采集中 (目标 +{self._goal_edges:,} 场)..." if self._goal_edges > 0 else "采集中..."
+                self._status.message = mode_lbl
+                snap = CrawlerStatus(**self._status.__dict__)
+                t_alive = True
+            else:
+                t_alive = False
+                self._stop_evt.clear()
+                self._pause_evt.clear()
+                self._status.running = True
+                self._status.paused = False
+                self._status.session_added_edges = 0
+                self._status.session_crawled = 0
+                self._status.message = (
+                    f"正在初始化艾欧尼亚日更保鲜队列 (目标 +{self._goal_edges:,} 场)..."
+                    if self._goal_edges > 0
+                    else "正在初始化艾欧尼亚海斗超图池..."
+                )
+                t = threading.Thread(target=self._run_loop, name="Hn1HexCrawler", daemon=True)
+                self._thread = t
+                t.start()
+        if t_alive and self.on_status:
+            try:
+                self.on_status(snap)
+            except Exception:
+                pass
 
     def pause(self) -> None:
         self._pause_evt.set()
@@ -377,7 +436,18 @@ class Hn1HexCrawler:
                 continue
 
             batch: List[str] = []
-            if frontier.total_players < 50:
+            batch_forced: Set[str] = set()
+
+            # 1) 最高优先级：黄金校准锚点等强制保鲜队列（无视 3 天防重，确保核心标尺永不滑出 30 天窗）
+            with self._lock:
+                while self._priority_queue and len(batch) < 3:
+                    p = self._priority_queue.pop(0)
+                    if p and p not in batch:
+                        batch.append(p)
+                        batch_forced.add(p)
+
+            # 2) 冷启动少量种子（仅库内 < 50 人时触发）
+            if len(batch) < 3 and frontier.total_players < 50:
                 if not seed_queue:
                     seed_queue = [
                         p for p in self.lcu.fetch_crawler_seed_puuids()
@@ -389,6 +459,17 @@ class Hn1HexCrawler:
                         batch.append(p)
                         frontier.mark_crawled(p)
 
+            # 3) 日更混合保鲜：至多占每批 1/3 槽位抽取“满 3 天到期且高活跃”的旧玩家，精准收割近 1~3 天最新鲜全服对局
+            if len(batch) < 3:
+                with self._lock:
+                    while self._recrawl_queue and len(batch) < 1:
+                        rp = self._recrawl_queue.pop(0)
+                        if rp and not frontier.is_crawled(rp):
+                            batch.append(rp)
+                            frontier.mark_crawled(rp)
+                            break
+
+            # 4) 其余 2~3 槽位（>=67%）严格走全量三桶无偏均衡抽样 (20% 高 / 30% 中 / 50% 边)
             if len(batch) < 3:
                 batch.extend(frontier.sample_batch(3 - len(batch), self._rng))
 
@@ -414,7 +495,11 @@ class Hn1HexCrawler:
                 for pu, code, gs in pool.map(_pull, batch):
                     if code == 429:
                         hit_429 = True
-                        frontier.unmark_crawled(pu)
+                        if pu in batch_forced:
+                            with self._lock:
+                                self._priority_queue.insert(0, pu)
+                        else:
+                            frontier.unmark_crawled(pu)
                         continue
                     if code == 404:
                         crawled_marks.append((pu, 0))
@@ -422,7 +507,11 @@ class Hn1HexCrawler:
                     if code != 200:
                         # 500/502/503/超时等临时网络错误：回退未采池等待重试，绝不误锁 3 天
                         hit_transient_err = True
-                        frontier.unmark_crawled(pu)
+                        if pu in batch_forced:
+                            with self._lock:
+                                self._priority_queue.insert(0, pu)
+                        else:
+                            frontier.unmark_crawled(pu)
                         continue
                     found_hex = 0
                     for g in gs:
@@ -445,11 +534,35 @@ class Hn1HexCrawler:
                 frontier.crawled_players += new_crawled_cnt
 
             added = len(inserted_rows)
+            goal_hit = False
+            sess_added_now = 0
             with self._lock:
                 self._status.session_added_edges += added
                 self._status.session_crawled += len(crawled_marks)
                 since_last_refresh += added
                 since_last_prune += added
+                sess_added_now = self._status.session_added_edges
+                if self._goal_edges > 0 and sess_added_now >= self._goal_edges:
+                    goal_hit = True
+                    self._status.goal_reached = True
+
+            if added > 0 and self.on_edges_added:
+                try:
+                    self.on_edges_added(added)
+                except Exception:
+                    pass
+
+            if goal_hit:
+                self._emit_status(
+                    f"定额采集达标 (+{sess_added_now:,} 场 / 已扫 {self._status.session_crawled} 人)",
+                    frontier=frontier,
+                )
+                if self.on_goal_reached:
+                    try:
+                        self.on_goal_reached(sess_added_now)
+                    except Exception:
+                        pass
+                break
 
             if hit_429:
                 wait_s = backoff_steps[min(backoff_idx, len(backoff_steps) - 1)]
@@ -473,8 +586,10 @@ class Hn1HexCrawler:
             if since_last_refresh >= 20 or (self._status.session_crawled % 6 == 0):
                 since_last_refresh = 0
                 stage_lbl = "织密" if frontier.total_edges < _BALANCE_STAGE_EDGES else "均衡"
+                goal_txt = f" / 目标 {self._goal_edges:,}" if self._goal_edges > 0 else ""
+                prefix = "日更采集" if self._auto_mode else "采集中"
                 self._emit_status(
-                    f"采集中({stage_lbl}) · 本轮新增 +{self._status.session_added_edges} 场 / 已扫 {self._status.session_crawled} 人",
+                    f"{prefix}({stage_lbl}) · 本轮新增 +{self._status.session_added_edges:,}{goal_txt} 场 / 已扫 {self._status.session_crawled} 人",
                     frontier=frontier,
                 )
 
@@ -493,4 +608,6 @@ class Hn1HexCrawler:
             self._status.crawled_players = final_crawled
             self._status.running = False
             self._status.paused = False
-        self._emit_status("已停止")
+            reached = self._status.goal_reached
+            sess_final = self._status.session_added_edges
+        self._emit_status(f"定额达标已自动停采 (+{sess_final:,} 场)" if reached else "已停止")
