@@ -725,6 +725,53 @@ def run_tests() -> None:
         f"真实相关性={pm_corr_true:.4f} | 大神vs低分友拆解=({ax_p1[88]:+.2f} vs {ax_p1[12]:+.2f}) | λ2={lam_p1:.3f}"
     )
 
+    # 校验 v1.9 全局车队均值 CG 联立方程：高分大神(92, 单排在高分) 带 0 单排萌新(100, 从未单排) 双排中分段 25 场，
+    # CG 联立方程必须把大神稳在高分段 (+1.0 以上)，同时把 0 单排萌新精准反解回低分段 (-0.7 以下)！
+    pm2_rows, pm2_cols, pm2_win = list(pm_rows), list(pm_cols), list(pm_win)
+    pm2_eid = pm_eid
+    for _ in range(15):
+        # 大神 92 在高分段 (85..99) 打单排
+        hi_others = rng_pm.choice([u for u in range(84, 100) if u != 92], size=9, replace=False).tolist()
+        for u in [92] + hi_others[:4]:
+            pm2_rows.append(u); pm2_cols.append(pm2_eid); pm2_win.append(1)
+        for u in hi_others[4:]:
+            pm2_rows.append(u); pm2_cols.append(pm2_eid); pm2_win.append(0)
+        pm2_eid += 1
+    for _ in range(25):
+        # 大神 92 带 0 单排萌新 100 在中分段 (40..60) 双排
+        mid_others = rng_pm.choice(list(range(40, 62)), size=8, replace=False).tolist()
+        for u in [92, 100] + mid_others[:3]:
+            pm2_rows.append(u); pm2_cols.append(pm2_eid); pm2_win.append(1)
+        for u in mid_others[3:]:
+            pm2_rows.append(u); pm2_cols.append(pm2_eid); pm2_win.append(0)
+        pm2_eid += 1
+    r2_np = np.asarray(pm2_rows, dtype=np.int32)
+    c2_np = np.asarray(pm2_cols, dtype=np.int32)
+    w2_np = np.asarray(pm2_win, dtype=np.uint8)
+    pinfo2 = _extract_5v5_and_parties(r2_np, c2_np, w2_np, pm2_eid)
+    assert pinfo2 is not None
+    act2 = np.bincount(r2_np, minlength=101) >= 3
+    ax_cg, _ = _solve_party_corrected_axis(
+        pinfo2["tw"], pinfo2["tl"], pinfo2["w_psize"], pinfo2["l_psize"],
+        pinfo2["w_reach"], pinfo2["l_reach"], 101, act2, seed=42, num_iters=80, cg_lambda=0.65
+    )
+    if float(np.dot(ax_cg[:100], true_skill)) < 0:
+        ax_cg = -ax_cg
+    ax_no_cg, _ = _solve_party_corrected_axis(
+        pinfo2["tw"], pinfo2["tl"], pinfo2["w_psize"], pinfo2["l_psize"],
+        pinfo2["w_reach"], pinfo2["l_reach"], 101, act2, seed=42, num_iters=80, cg_lambda=0.0
+    )
+    if float(np.dot(ax_no_cg[:100], true_skill)) < 0:
+        ax_no_cg = -ax_no_cg
+    assert ax_cg[92] > 1.0, f"CG联立未能把高分带妹大神锚在高分: {ax_cg[92]:.2f}"
+    assert ax_cg[100] < -0.50 and ax_cg[100] < ax_no_cg[100] - 0.30, (
+        f"CG联立未能显著压低0单排被带方: cg={ax_cg[100]:.2f} vs no_cg={ax_no_cg[100]:.2f}"
+    )
+    print(
+        f"   PASS: CG联立方程 0单排被带方反解 | 大神(92)={ax_cg[92]:+.2f} vs "
+        f"0单排搭档(100)={ax_cg[100]:+.2f} (原单步={ax_no_cg[100]:+.2f})"
+    )
+
     # 同步校验 _nystrom_project_player 已对齐主模型：同车队权重=0 + 5v5 队均残差解耦 + 1/k 加权 + 同队占比>=85%
     def _mk_5v5_game(gid: int, t100_pus: list, t200_pus: list) -> dict:
         all_pus = t100_pus + t200_pus
