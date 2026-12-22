@@ -1509,6 +1509,28 @@ class VersionSyncWorker(QThread):
             self.finished_ok.emit(False, f"同步异常：{e}")
 
 
+class MatchReevalWorker(QThread):
+    finished_ok = pyqtSignal(int, object)
+    failed_err = pyqtSignal(str)
+
+    def __init__(self, lcu: LcuConnector, estimator: MmrEstimator, match_idx: int, rec: AnalyzedMatchRecord):
+        super().__init__()
+        self.lcu = lcu
+        self.estimator = estimator
+        self.match_idx = match_idx
+        self.rec = rec
+
+    def run(self) -> None:
+        try:
+            if not self.lcu.discover():
+                self.failed_err.emit("未检测到运行中的英雄联盟客户端，无法拉取实时战绩重算。")
+                return
+            updated = self.estimator.reevaluate_match_participants(self.rec)
+            self.finished_ok.emit(self.match_idx, updated)
+        except Exception as e:
+            self.failed_err.emit(f"重算异常：{e}")
+
+
 class ProfileQueryWorker(QThread):
     finished_ok = pyqtSignal(object)
     failed_err = pyqtSignal(str)
@@ -1603,6 +1625,7 @@ class MainControlWindow(QMainWindow):
         self._f8_was_down: bool = False
         self._snapshot_worker: Optional[SnapshotRebuildWorker] = None
         self._version_worker: Optional[VersionSyncWorker] = None
+        self._reeval_worker: Optional[MatchReevalWorker] = None
         self._crawler_resume_after_rebuild: bool = False
         self.daily_mgr = DailyUpdateManager()
 
@@ -2059,6 +2082,20 @@ class MainControlWindow(QMainWindow):
         self.lbl_team_avg.setTextFormat(Qt.RichText)
         self.lbl_team_avg.setStyleSheet("font-size: 9.8pt; font-weight: bold; color: #E5E7EB; border: none;")
         tb_lay.addWidget(self.lbl_team_avg, 1)
+
+        self.btn_reeval_match = QPushButton("精准重算本局10人")
+        self.btn_reeval_match.setObjectName("SecondaryBtn")
+        self.btn_reeval_match.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_reeval_match.setEnabled(False)
+        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗，对局内开黑车队运行隐空间联立反解并升级低样本分（约 2~3 秒）")
+        self.btn_reeval_match.setStyleSheet(
+            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
+            "border-radius: 5px; padding: 4px 10px; font-size: 8.6pt; }"
+            "QPushButton:hover { background-color: #2B313C; border-color: #4B7BEC; }"
+            "QPushButton:disabled { color: #6B7280; background-color: #181B21; }"
+        )
+        self.btn_reeval_match.clicked.connect(self._on_reeval_match_clicked)
+        tb_lay.addWidget(self.btn_reeval_match)
         rw_lay.addWidget(self.team_banner)
 
         self.detail_table = QTableWidget(0, 8)
@@ -2811,9 +2848,45 @@ class MainControlWindow(QMainWindow):
 
         if prof.matches:
             self.match_list.setCurrentRow(0)
+            self.btn_reeval_match.setEnabled(True)
         else:
             self.detail_table.setRowCount(0)
             self.lbl_team_avg.setText("暂无可展示的单场 10 人详单")
+            self.btn_reeval_match.setEnabled(False)
+
+    def _on_reeval_match_clicked(self) -> None:
+        if not self.current_analysis:
+            return
+        idx = self.match_list.currentRow()
+        if idx < 0 or idx >= len(self.current_analysis.matches):
+            return
+        if self._reeval_worker is not None and self._reeval_worker.isRunning():
+            return
+        rec = self.current_analysis.matches[idx]
+        self.btn_reeval_match.setEnabled(False)
+        self.btn_reeval_match.setText("重算中(10人)...")
+        self._reeval_worker = MatchReevalWorker(self.lcu, self.estimator, idx, rec)
+        self._reeval_worker.finished_ok.connect(self._on_match_reeval_done)
+        self._reeval_worker.failed_err.connect(self._on_match_reeval_failed)
+        self._reeval_worker.start()
+
+    def _on_match_reeval_done(self, idx: int, updated_rec: AnalyzedMatchRecord) -> None:
+        self.btn_reeval_match.setEnabled(True)
+        self.btn_reeval_match.setText("精准重算本局10人")
+        if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
+            return
+        self.current_analysis.matches[idx] = updated_rec
+        # 同步刷新左侧对应对局卡片的均分显示
+        item = self.match_list.item(idx)
+        if item is not None:
+            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store))
+        if self.match_list.currentRow() == idx:
+            self._on_match_selected(idx)
+
+    def _on_match_reeval_failed(self, err: str) -> None:
+        self.btn_reeval_match.setEnabled(True)
+        self.btn_reeval_match.setText("精准重算本局10人")
+        self._refresh_pool_status_label(err)
 
     def _on_match_selected(self, idx: int) -> None:
         if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
@@ -2905,18 +2978,29 @@ class MainControlWindow(QMainWindow):
             )
             hl.addWidget(h_lbl, 1)
 
-            # 第 3 列：醒目分级海斗分（加粗大字 + 段位色彩分层）
+            # 第 3 列：醒目分级海斗分（加粗大字 + 段位色彩分层 + 低样本静态快照浅标区分）
             if p.estimated_mmr is not None and p.has_direct_anchor:
-                c3 = QTableWidgetItem(str(p.estimated_mmr))
-                c3.setTextAlignment(Qt.AlignCenter)
-                c3.setFont(mmr_font)
-                if p.estimated_mmr >= 2600:
-                    c3.setForeground(QBrush(col_gold))
-                elif p.estimated_mmr >= 2000:
-                    c3.setForeground(QBrush(QColor("#8AC0FF")))
+                if p.is_low_sample:
+                    c3 = QTableWidgetItem(f"{p.estimated_mmr} ·少")
+                    c3.setTextAlignment(Qt.AlignCenter)
+                    c3.setFont(bold_font)
+                    c3.setForeground(QBrush(QColor("#A3B1C2")))
+                    c3.setToolTip(
+                        f"离线静态快照仅采到 {p.snapshot_games} 场（小样本，若开黑可能未拆开）。\n"
+                        f"双击该玩家或点击右上角「精准重算本局10人」拉取 40 场深度联立反解。"
+                    )
                 else:
-                    c3.setForeground(QBrush(col_main))
-                c3.setToolTip("已锁定正式分：未打新对局前在任何视图中保持不变")
+                    c3 = QTableWidgetItem(str(p.estimated_mmr))
+                    c3.setTextAlignment(Qt.AlignCenter)
+                    c3.setFont(mmr_font)
+                    if p.estimated_mmr >= 2600:
+                        c3.setForeground(QBrush(col_gold))
+                    elif p.estimated_mmr >= 2000:
+                        c3.setForeground(QBrush(QColor("#8AC0FF")))
+                    else:
+                        c3.setForeground(QBrush(col_main))
+                    g_hint = f"（{p.snapshot_games}场）" if p.snapshot_games > 0 else ""
+                    c3.setToolTip(f"已锁定正式分{g_hint}：未打新对局前在任何视图中保持不变")
             elif p.estimated_mmr is not None:
                 c3 = QTableWidgetItem(f"~{p.estimated_mmr}")
                 c3.setTextAlignment(Qt.AlignCenter)

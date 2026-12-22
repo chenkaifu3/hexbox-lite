@@ -1197,6 +1197,47 @@ def run_tests() -> None:
             print(f"   PASS: 只读二进制离线快照(28B/rec mmap)导出、空壳秒查、抖动过滤与新本地快照自动接管全绿!")
         finally:
             shutil.rmtree(bin_dir, ignore_errors=True)
+
+        # 8) v1.9.4 隐空间局部车队联立求解器：0单排三组合精确反解 & 100%死绑防秩亏爆飞
+        from mmr_estimator import solve_local_party_joint_z, score_to_latent_z, latent_z_to_score
+
+        z_cai = score_to_latent_z(3481)
+        z_xiao = score_to_latent_z(1866)
+        z_ying = score_to_latent_z(1675)
+        az_syn = {}
+        syn_games = []
+        gid_s = 1000
+        for party, z_mean, cnt in [
+            (["p_cai", "p_xiao"], (z_cai + z_xiao) / 2.0, 20),
+            (["p_cai", "p_xiao", "p_ying"], (z_cai + z_xiao + z_ying) / 3.0, 22),
+            (["p_cai", "p_ying"], (z_cai + z_ying) / 2.0, 12),
+        ]:
+            for _ in range(cnt):
+                opps = [f"o_{gid_s}_{j}" for j in range(5)]
+                pubs = [f"pb_{gid_s}_{j}" for j in range(5 - len(party))]
+                for u in opps + pubs:
+                    az_syn[u] = z_mean
+                syn_games.append((gid_s, list(party) + pubs, opps))
+                gid_s += 1
+
+        sol3 = solve_local_party_joint_z(["p_cai", "p_xiao", "p_ying"], syn_games, az_syn, lam_prior=0.25)
+        sc_cai = latent_z_to_score(sol3["p_cai"][0])
+        sc_xiao = latent_z_to_score(sol3["p_xiao"][0])
+        sc_ying = latent_z_to_score(sol3["p_ying"][0])
+        assert sc_cai > 2920 and sc_xiao < 2120 and sc_ying < 1920 and (sc_cai - sc_xiao) >= 800, (
+            f"0单排三组合局部联立未能拆开分差: cai={sc_cai:.0f}, xiao={sc_xiao:.0f}, ying={sc_ying:.0f}"
+        )
+
+        # 极端 100% 死绑铁双排（秩亏）防爆飞：两人必须稳稳收敛在均值附近（~2560），差值 < 5 分
+        lock_games = syn_games[:20]  # 仅含 (p_cai, p_xiao) 双排，无任何第三组合
+        sol_lock = solve_local_party_joint_z(["p_cai", "p_xiao"], lock_games, az_syn, lam_prior=0.25)
+        sc_l1 = latent_z_to_score(sol_lock["p_cai"][0])
+        sc_l2 = latent_z_to_score(sol_lock["p_xiao"][0])
+        assert abs(sc_l1 - sc_l2) < 5 and 2450 < sc_l1 < 2700, f"死绑铁双排防秩亏爆飞失败: {sc_l1:.0f} vs {sc_l2:.0f}"
+        print(
+            f"   PASS: 隐空间局部车队联立(0单排三组合反解 蔡={sc_cai:.0f}/霄={sc_xiao:.0f}/影={sc_ying:.0f}) | "
+            f"100%死绑秩亏稳在均值({sc_l1:.0f}/{sc_l2:.0f})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

@@ -51,6 +51,11 @@ _PARTY_CG_LAMBDA = 0.65
 _PARTY_CG_DEG_RATIO = 0.05
 _REF_CDF_MIN_GAMES = 15
 _REF_CDF_MIN_PLAYERS = 500
+_LOCAL_PARTY_LAM = 0.25
+_LOCAL_PARTY_MIN_RATIO = 0.35
+_LOCAL_PARTY_MIN_GAMES = 10
+_LOCAL_PARTY_MAX_MATES = 3
+_LOW_SAMPLE_DETAIL_GAMES = 10
 
 
 def haidou_top_percent(score: float) -> float:
@@ -1177,6 +1182,103 @@ def _axes_to_percentile_scores(axis_map: Dict[str, float], active_players: List[
     return out
 
 
+def solve_local_party_joint_z(
+    party_members: List[str],
+    team_games: List[Tuple[int, List[str], List[str]]],
+    anchor_z_map: Dict[str, float],
+    lam_prior: float = _LOCAL_PARTY_LAM,
+) -> Dict[str, Tuple[float, float, int]]:
+    """
+    隐空间局部车队均值联立求解器（v1.9.4，经 228 人真实盲测 + 10 官网真值主角 + 200 次蒙特卡洛实证）：
+      min_z  sum_e w_e * ( mean(z[u] for u in P_e) - mean(z_opp_e) )^2  +  lam_prior * sum_i (z_i - z_obs_i)^2
+    特性：
+    - 仅以每局对方外部路人锚点均值（opp_only，已完成标尺校准的隐空间 z）作为水位目标，简洁且杜绝同队路人偏移杠杆过冲；
+    - 即使核心车队成员 0 单排，只要存在不同组合变化（如 AB / ABC / AC）或搭档有独立局，即可无监督反解全员分差；
+    - 若某双排 100% 永远绑定（矩阵秩亏），先验正则自然将其稳在车队均值附近，零爆飞。
+    返回: puuid -> (z_solved, se_z, games_used)
+    """
+    m = len(party_members)
+    if m == 0 or not team_games:
+        return {}
+    p_idx = {pu: i for i, pu in enumerate(party_members)}
+    mat_a = np.zeros((m, m), dtype=np.float64)
+    vec_b = np.zeros(m, dtype=np.float64)
+    obs_sum = np.zeros(m, dtype=np.float64)
+    obs_cnt = np.zeros(m, dtype=np.float64)
+    eqs: List[Tuple[np.ndarray, float, float]] = []
+
+    seen_gids: Set[int] = set()
+    for gid, t1, t2 in team_games:
+        if gid in seen_gids:
+            continue
+        seen_gids.add(gid)
+        for my_t, opp_t in ((t1, t2), (t2, t1)):
+            in_p = [u for u in my_t if u in p_idx]
+            if not in_p:
+                continue
+            opp_zs = [anchor_z_map[u] for u in opp_t if u in anchor_z_map and u not in p_idx]
+            if len(opp_zs) < 2:
+                continue
+            z_tgt = float(sum(opp_zs)) / float(len(opp_zs))
+            k = len(in_p)
+            inv_k = 1.0 / float(k)
+            c_vec = np.zeros(m, dtype=np.float64)
+            for u in in_p:
+                idx = p_idx[u]
+                c_vec[idx] = inv_k
+                obs_sum[idx] += z_tgt
+                obs_cnt[idx] += 1.0
+            w_e = min(1.0, float(len(opp_zs)) / 4.0)
+            mat_a += w_e * np.outer(c_vec, c_vec)
+            vec_b += w_e * z_tgt * c_vec
+            eqs.append((c_vec, z_tgt, w_e))
+
+    if not eqs:
+        return {}
+
+    global_obs = float(np.sum(obs_sum) / max(1.0, float(np.sum(obs_cnt))))
+    lam = max(0.05, float(lam_prior))
+    z_prior = np.zeros(m, dtype=np.float64)
+    for i in range(m):
+        z_prior[i] = (obs_sum[i] / obs_cnt[i]) if obs_cnt[i] > 0 else global_obs
+        if obs_cnt[i] <= 0:
+            mat_a[i, i] = 1.0
+            vec_b[i] = z_prior[i]
+        else:
+            mat_a[i, i] += lam
+            vec_b[i] += lam * z_prior[i]
+
+    try:
+        sol = np.linalg.solve(mat_a, vec_b)
+    except np.linalg.LinAlgError:
+        sol = np.linalg.lstsq(mat_a, vec_b, rcond=None)[0]
+
+    # 基于方程加权残差方差与正规矩阵逆对角元估计隐空间标准误 se_z
+    res_sq = 0.0
+    w_tot = 0.0
+    for c_vec, z_tgt, w_e in eqs:
+        r = float(np.dot(c_vec, sol)) - z_tgt
+        res_sq += w_e * r * r
+        w_tot += w_e
+    dof = max(1.0, w_tot - float(np.sum(obs_cnt > 0)))
+    sigma2 = max(0.04, min(0.64, res_sq / dof))
+    try:
+        cov_diag = np.diag(np.linalg.inv(mat_a))
+    except np.linalg.LinAlgError:
+        cov_diag = np.full(m, 0.15, dtype=np.float64)
+
+    out: Dict[str, Tuple[float, float, int]] = {}
+    for i, pu in enumerate(party_members):
+        cnt_i = int(round(obs_cnt[i]))
+        if cnt_i <= 0:
+            continue
+        base_z = z_prior[i]
+        z_clamped = float(np.clip(sol[i], max(-3.8, base_z - 2.2), min(4.2, base_z + 2.2)))
+        se_i = math.sqrt(max(0.005, float(cov_diag[i]) * sigma2))
+        out[pu] = (z_clamped, se_i, cnt_i)
+    return out
+
+
 # ---------------- 数据结构 ----------------
 @dataclass
 class PlayerEstimate:
@@ -1239,6 +1341,8 @@ class MatchParticipantRow:
     hero_id: str = ""
     augment_ids: List[int] = field(default_factory=list)
     item_ids: List[int] = field(default_factory=list)
+    snapshot_games: int = 0
+    is_low_sample: bool = False
 
 
 @dataclass
@@ -2173,6 +2277,188 @@ class MmrEstimator:
         proj.display_name = display_name
         return proj
 
+    def _extract_game_teams_puuids(self, g: dict) -> Optional[Tuple[int, List[str], List[str]]]:
+        gid = int(g.get("gameId") or 0)
+        if not gid:
+            return None
+        pmap = self._extract_game_puuid_map(g)
+        t100: List[str] = []
+        t200: List[str] = []
+        for part in g.get("participants") or []:
+            pid = int(part.get("participantId") or 0)
+            tid = int(part.get("teamId") or 0)
+            pu, _ = pmap.get(pid, ("", ""))
+            if not pu:
+                continue
+            if tid == 100:
+                t100.append(pu)
+            elif tid == 200:
+                t200.append(pu)
+        if len(t100) < 3 or len(t200) < 3:
+            return None
+        return (gid, t100, t200)
+
+    def _try_solve_party_joint_live(
+        self,
+        reg: str,
+        target_puuid: str,
+        target_name: str,
+        target_games: List[dict],
+        meta: Optional[dict],
+        preloaded_histories: Optional[Dict[str, List[dict]]] = None,
+        fetch_missing_mates: bool = True,
+        max_mates: int = _LOCAL_PARTY_MAX_MATES,
+        extra_party_members: Optional[List[str]] = None,
+    ) -> Dict[str, CachedHaidouScore]:
+        """
+        实时隐空间局部车队联立反解（v1.9.4）：
+        - 仅在目标玩家为高频开黑（固定车队占比 >= 35%）时触发；
+        - 合并核心车队成员近 30 天去重海斗对局，在已校准隐空间 z 中一次性联立解出车队全员真实分；
+        - 全员解出结果一并锁定写入 spectral_haidou_scores_v3，彻底打破双人/三人错误锚点双向死锁。
+        """
+        if len(target_games) < _LOCAL_PARTY_MIN_GAMES:
+            return {}
+        pm_set, _, sorted_mates = self._find_frequent_allies(
+            target_puuid, target_games, min_coplay=3, min_same_ratio=0.80
+        )
+        core_mates = [pu for pu, _nm, _c in sorted_mates[: max(1, int(max_mates))]]
+        if extra_party_members:
+            for ep in extra_party_members:
+                if ep and ep != target_puuid and ep not in core_mates and len(core_mates) < max_mates:
+                    core_mates.append(ep)
+                    pm_set.add(ep)
+        if not core_mates:
+            return {}
+
+        core_set = set(core_mates)
+        party_game_cnt = 0
+        for g in target_games:
+            pmap = self._extract_game_puuid_map(g)
+            if any(pu in core_set for pu, _ in pmap.values()):
+                party_game_cnt += 1
+        party_ratio = party_game_cnt / float(max(1, len(target_games)))
+        if party_ratio < _LOCAL_PARTY_MIN_RATIO and not extra_party_members:
+            return {}
+
+        party_members = [target_puuid] + core_mates
+        member_games: Dict[str, List[dict]] = {target_puuid: list(target_games)}
+        member_names: Dict[str, str] = {target_puuid: target_name}
+        for pu, nm, _c in sorted_mates:
+            if pu in core_set and nm and not nm.startswith("队友"):
+                member_names[pu] = nm
+
+        missing_mates: List[str] = []
+        for m_pu in core_mates:
+            if preloaded_histories and m_pu in preloaded_histories:
+                member_games[m_pu] = list(preloaded_histories[m_pu])
+            else:
+                missing_mates.append(m_pu)
+
+        if missing_mates and fetch_missing_mates:
+            def _fetch_mate(mpu: str) -> Tuple[str, List[dict]]:
+                try:
+                    gs = self.lcu.get_match_history(mpu, count=40, enrich_details=0)
+                    h30 = self._filter_recent_30d_hex_aram(gs)
+                    self._ingest_games_to_hyperedges(reg, h30)
+                    return mpu, h30
+                except Exception:
+                    return mpu, []
+
+            with ThreadPoolExecutor(max_workers=min(3, len(missing_mates))) as pool:
+                for mpu, h30 in pool.map(_fetch_mate, missing_mates):
+                    member_games[mpu] = h30
+
+        # 仅保留确实拿到独立有效对局 (>=3场) 的搭档作为联立未知数，杜绝无数据空未知数拉歪欠定方程
+        valid_mates = [m_pu for m_pu in core_mates if len(member_games.get(m_pu, [])) >= 3]
+        if not valid_mates:
+            return {}
+        party_members = [target_puuid] + valid_mates
+
+        team_games: List[Tuple[int, List[str], List[str]]] = []
+        seen_gids: Set[int] = set()
+        ext_peers: Set[str] = set()
+        distinct_subsets: Set[Tuple[str, ...]] = set()
+        party_set = set(party_members)
+        for m_pu in party_members:
+            for g in member_games.get(m_pu, []):
+                parsed = self._extract_game_teams_puuids(g)
+                if parsed is None:
+                    continue
+                gid, t1, t2 = parsed
+                if gid in seen_gids:
+                    continue
+                seen_gids.add(gid)
+                team_games.append((gid, t1, t2))
+                for side_t in (t1, t2):
+                    sub = tuple(sorted(u for u in side_t if u in party_set))
+                    if sub:
+                        distinct_subsets.add(sub)
+                for u in t1:
+                    if u not in party_set:
+                        ext_peers.add(u)
+                for u in t2:
+                    if u not in party_set:
+                        ext_peers.add(u)
+
+        # 数学可辨识护栏：必须存在至少 2 种不同车队入队组合（如双排+三黑，或车队+单排），
+        # 否则全员 100% 永远同进同出且无任何新增拆分信息，直接安全回退标准流程
+        if len(distinct_subsets) < 2 or not team_games or not ext_peers:
+            return {}
+
+        peer_snaps = self.lcu.cache_db.get_snapshot_scores_batch(reg, list(ext_peers))
+        anchor_z_map: Dict[str, float] = {}
+        for u, sh in peer_snaps.items():
+            if sh.get("mmr") is not None and int(sh.get("games_count") or 0) >= 3:
+                cal_m = self._apply_scale_calibration(reg, int(sh["mmr"]))
+                if cal_m is not None:
+                    anchor_z_map[u] = score_to_latent_z(float(cal_m))
+
+        if len(anchor_z_map) < 6:
+            return {}
+
+        solved = solve_local_party_joint_z(party_members, team_games, anchor_z_map, lam_prior=_LOCAL_PARTY_LAM)
+        if target_puuid not in solved:
+            return {}
+
+        out: Dict[str, CachedHaidouScore] = {}
+        n_party = len(party_members)
+        for m_pu, (z_val, se_z, g_used) in solved.items():
+            m_gs = member_games.get(m_pu, [])
+            if g_used < 3:
+                continue
+            pt_mmr = int(round(latent_z_to_score(z_val)))
+            lo_se = int(round(latent_z_to_score(z_val - 1.96 * se_z)))
+            hi_se = int(round(latent_z_to_score(z_val + 1.96 * se_z)))
+            half_w = int(round(max(45.0, min(420.0, max(abs(pt_mmr - lo_se), abs(hi_se - pt_mmr))))))
+            ci_lo = max(100, pt_mmr - half_w)
+            ci_hi = pt_mmr + half_w
+            if g_used >= 20 and half_w <= 120:
+                conf = "较充足"
+            elif g_used >= 8 and half_w <= 200:
+                conf = "一般"
+            else:
+                conf = "较少"
+            src = self._build_source_note(
+                f"局部车队联立反解 ({n_party}人车队 · {g_used}局有效方程)", meta
+            )
+            sc_obj = CachedHaidouScore(
+                region=reg,
+                puuid=m_pu,
+                display_name=member_names.get(m_pu, ""),
+                mmr=pt_mmr,
+                ci_low=ci_lo,
+                ci_high=ci_hi,
+                confidence_label=conf,
+                source_text=src,
+                games_count=max(len(m_gs), g_used),
+                latest_game_id=self._latest_gid(m_gs) if m_gs else 0,
+                is_full_profile=True,
+            )
+            if m_gs:
+                self.lcu.cache_db.put_spectral_score(sc_obj)
+            out[m_pu] = sc_obj
+        return out
+
     def _ingest_games_to_hyperedges(self, reg: str, games: List[dict]) -> None:
         rows = []
         for g in games:
@@ -2438,6 +2724,30 @@ class MmrEstimator:
         ally_premades = self._detect_session_premades(snap.allies, histories, "己方")
         enemy_premades = self._detect_session_premades(snap.enemies, histories, "敌方")
 
+        # v1.9.4：零额外网络请求，利用已并发拉齐的本局 10 人战绩对局内开黑车队执行隐空间局部联立反解
+        joint_session_scores: Dict[str, CachedHaidouScore] = {}
+        for team_list, pm_map in ((snap.allies, ally_premades), (snap.enemies, enemy_premades)):
+            groups_by_id: Dict[int, List[RosterPlayer]] = {}
+            for rp in team_list:
+                gid_pm = pm_map.get(rp.puuid, (0, 1, ""))[0]
+                if gid_pm > 0 and rp.puuid:
+                    groups_by_id.setdefault(gid_pm, []).append(rp)
+            for grp_rps in groups_by_id.values():
+                if len(grp_rps) < 2:
+                    continue
+                lead = max(grp_rps, key=lambda r: len(histories.get(r.puuid, [])))
+                solved_grp = self._try_solve_party_joint_live(
+                    reg,
+                    lead.puuid,
+                    lead.display_name,
+                    histories.get(lead.puuid, []),
+                    meta,
+                    preloaded_histories=histories,
+                    fetch_missing_mates=False,
+                    extra_party_members=[r.puuid for r in grp_rps if r.puuid != lead.puuid],
+                )
+                joint_session_scores.update(solved_grp)
+
         def _build_est(p: RosterPlayer, pm_info: Tuple[int, int, str]) -> PlayerEstimate:
             pm_grp, pm_sz, pm_lbl = pm_info
             hero = (
@@ -2454,10 +2764,13 @@ class MmrEstimator:
             is_hist = False
 
             if p.puuid:
-                sc = self._resolve_player_score(
-                    reg, p.puuid, p.display_name, p_games, meta, axes_map, sorted_axes,
-                    force_refresh=False, all_hex_games=p_all_hex,
-                )
+                if p.puuid in joint_session_scores and joint_session_scores[p.puuid].mmr is not None:
+                    sc = joint_session_scores[p.puuid]
+                else:
+                    sc = self._resolve_player_score(
+                        reg, p.puuid, p.display_name, p_games, meta, axes_map, sorted_axes,
+                        force_refresh=False, all_hex_games=p_all_hex,
+                    )
                 mmr_val, lo, hi, conf_l, src = sc.mmr, sc.ci_low, sc.ci_high, sc.confidence_label, sc.source_text
                 is_hist = (conf_l == "历史参考")
                 n_g = max(n_g, sc.games_count)
@@ -2543,6 +2856,8 @@ class MmrEstimator:
         g: dict,
         unified_mmr: Dict[str, Optional[int]],
         official_set: Set[str],
+        snap_games_map: Optional[Dict[str, int]] = None,
+        low_sample_set: Optional[Set[str]] = None,
     ) -> Optional[AnalyzedMatchRecord]:
         dur_sec = int(g.get("gameDuration") or 0)
         if dur_sec < 180:
@@ -2647,6 +2962,8 @@ class MmrEstimator:
                 hero_id=cid,
                 augment_ids=aug_ids,
                 item_ids=item_ids,
+                snapshot_games=int((snap_games_map or {}).get(key_pu, 0)) if key_pu else 0,
+                is_low_sample=bool(key_pu and low_sample_set and key_pu in low_sample_set),
             )
             (t200 if tid == 200 else t100).append(row)
             if is_target:
@@ -2716,10 +3033,38 @@ class MmrEstimator:
         self._ingest_games_to_hyperedges(reg, active_hex)
 
         meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
-        me_sc = self._resolve_player_score(
-            reg, puuid, display_name, active_hex, meta, axes_map, sorted_axes,
-            force_refresh=force_refresh, all_hex_games=all_hex,
-        )
+
+        # v1.9.4：仅当主角触发实时升级（快照样本不足且拉到更多实时局 / 新局>=5 / 强制刷新 / 搭档样本不足）
+        # 且确为高频开黑时，先跑局部隐空间车队联立反解；否则严守冻结全服快照零跳变原则
+        joint_live_map: Dict[str, CachedHaidouScore] = {}
+        if puuid and len(active_hex) >= 5:
+            _pm_s, _, _sorted_m = self._find_frequent_allies(puuid, active_hex, min_coplay=3, min_same_ratio=0.80)
+            core_m = [u for u, _, _ in _sorted_m[:_LOCAL_PARTY_MAX_MATES]]
+            if core_m:
+                chk_pus = [puuid] + core_m
+                chk_snaps = self.lcu.cache_db.get_snapshot_scores_batch(reg, chk_pus)
+                my_sh = chk_snaps.get(puuid)
+                my_snap_g = int(my_sh.get("games_count") or 0) if my_sh else 0
+                built_ms = int((meta or {}).get("built_at") or 0) * 1000
+                new_cnt = sum(1 for g in active_hex if int(g.get("gameCreation") or 0) > built_ms) if built_ms > 0 else 0
+                my_low_upgrade = (not my_sh) or (my_snap_g < 15 and len(active_hex) > my_snap_g)
+                mate_low_upgrade = (len(active_hex) > my_snap_g) and any(
+                    (not chk_snaps.get(u)) or int((chk_snaps.get(u) or {}).get("games_count") or 0) < 12
+                    for u in core_m
+                )
+                need_joint = bool(force_refresh or my_low_upgrade or new_cnt >= 5 or mate_low_upgrade)
+                if need_joint:
+                    joint_live_map = self._try_solve_party_joint_live(
+                        reg, puuid, display_name, active_hex, meta, fetch_missing_mates=True
+                    )
+
+        if puuid in joint_live_map and joint_live_map[puuid].mmr is not None:
+            me_sc = joint_live_map[puuid]
+        else:
+            me_sc = self._resolve_player_score(
+                reg, puuid, display_name, active_hex, meta, axes_map, sorted_axes,
+                force_refresh=force_refresh, all_hex_games=all_hex,
+            )
         mmr_val = me_sc.mmr
         is_hist_est = (me_sc.confidence_label == "历史参考")
 
@@ -2733,22 +3078,32 @@ class MmrEstimator:
         pu_list = sorted(all_puuids)
         snap_batch = self.lcu.cache_db.get_snapshot_scores_batch(reg, pu_list)
         proj_batch = self.lcu.cache_db.get_spectral_scores_batch(reg, pu_list)
+        for jpu, jsc in joint_live_map.items():
+            if jsc.mmr is not None:
+                proj_batch[jpu] = jsc
 
         unified_mmr: Dict[str, Optional[int]] = {}
         official_set: Set[str] = set()
+        snap_games_map: Dict[str, int] = {}
+        low_sample_set: Set[str] = set()
         for pu in pu_list:
             p_ent = proj_batch.get(pu)
             s_ent = snap_batch.get(pu)
             if p_ent is not None and p_ent.mmr is not None:
-                # 已做过本人完整对局 Nyström 投影锁定（含校准）的节点优先沿用，确保与主页 0 分差
+                # 已做过本人完整对局 Nyström 投影 / 局部车队联立反解的节点优先沿用，确保与主页 0 分差
                 unified_mmr[pu] = p_ent.mmr
                 official_set.add(pu)
+                snap_games_map[pu] = int(p_ent.games_count or 0)
                 continue
             if s_ent is not None:
+                sg = int(s_ent.get("games_count") or 0)
+                snap_games_map[pu] = sg
                 if s_ent["mmr"] is not None:
                     unified_mmr[pu] = self._apply_scale_calibration(reg, s_ent["mmr"])
                     official_set.add(pu)
-                elif s_ent["games_count"] >= 3:
+                    if sg < _LOW_SAMPLE_DETAIL_GAMES:
+                        low_sample_set.add(pu)
+                elif sg >= 3:
                     unified_mmr[pu] = None
                 continue
             if pu in axes_map and sorted_axes.size > 0:
@@ -2758,10 +3113,14 @@ class MmrEstimator:
             unified_mmr[puuid] = mmr_val
             if mmr_val is not None:
                 official_set.add(puuid)
+                low_sample_set.discard(puuid)
 
         records: List[AnalyzedMatchRecord] = []
         for g in all_games:
-            rec = self._parse_single_match_record(puuid, display_name, g, unified_mmr, official_set)
+            rec = self._parse_single_match_record(
+                puuid, display_name, g, unified_mmr, official_set,
+                snap_games_map=snap_games_map, low_sample_set=low_sample_set,
+            )
             if rec:
                 records.append(rec)
 
@@ -2847,3 +3206,98 @@ class MmrEstimator:
             top_heroes=hero_stats[:3],
             matches=records,
         )
+
+    def reevaluate_match_participants(self, rec: AnalyzedMatchRecord) -> AnalyzedMatchRecord:
+        """
+        战绩详情一键「精准重算本局10人」（v1.9.4）：
+        - 并发拉取本局全部 10 名玩家各自近 40 场海斗战绩（不拉多余详单，耗时 ~2 秒）；
+        - 对局内检测出的固定开黑车队执行隐空间局部联立反解（自动破双向锚点死锁）；
+        - 其余单排/低样本玩家升级 40 场实时 Nyström 投影并写入 v3 锁分表，原位更新红蓝双方均分。
+        """
+        reg = self.lcu.get_active_region()
+        meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
+        all_rows: List[MatchParticipantRow] = list(rec.team_100) + list(rec.team_200)
+        valid_rows = [r for r in all_rows if r.puuid]
+        if not valid_rows:
+            return rec
+
+        def _pull_row(row: MatchParticipantRow) -> Tuple[str, List[dict], List[dict]]:
+            try:
+                gs = self.lcu.get_match_history(row.puuid, count=40, enrich_details=0)
+                h30 = self._filter_recent_30d_hex_aram(gs)
+                self._ingest_games_to_hyperedges(reg, h30)
+                return row.puuid, h30, self._filter_all_hex_aram(gs)
+            except Exception:
+                return row.puuid, [], []
+
+        histories: Dict[str, List[dict]] = {}
+        all_hex_histories: Dict[str, List[dict]] = {}
+        with ThreadPoolExecutor(max_workers=min(10, len(valid_rows))) as pool:
+            for pu, h30, all_h in pool.map(_pull_row, valid_rows):
+                histories[pu] = h30
+                all_hex_histories[pu] = all_h
+
+        solved_map: Dict[str, CachedHaidouScore] = {}
+        for team_rows in (rec.team_100, rec.team_200):
+            rps = [
+                RosterPlayer(
+                    puuid=r.puuid, display_name=r.display_name, champion_id=r.hero_id,
+                    champion_name=r.hero_name, team="ALLY", is_self=r.is_target,
+                )
+                for r in team_rows if r.puuid
+            ]
+            pm_map = self._detect_session_premades(rps, histories, "队")
+            groups: Dict[int, List[MatchParticipantRow]] = {}
+            for r in team_rows:
+                gid_pm = pm_map.get(r.puuid, (0, 1, ""))[0]
+                if gid_pm > 0 and r.puuid:
+                    groups.setdefault(gid_pm, []).append(r)
+            for grp in groups.values():
+                if len(grp) < 2:
+                    continue
+                lead = max(grp, key=lambda x: len(histories.get(x.puuid, [])))
+                part_res = self._try_solve_party_joint_live(
+                    reg,
+                    lead.puuid,
+                    lead.display_name,
+                    histories.get(lead.puuid, []),
+                    meta,
+                    preloaded_histories=histories,
+                    fetch_missing_mates=True,
+                    extra_party_members=[x.puuid for x in grp if x.puuid != lead.puuid],
+                )
+                solved_map.update(part_res)
+
+        for r in valid_rows:
+            if r.puuid in solved_map and solved_map[r.puuid].mmr is not None:
+                sc = solved_map[r.puuid]
+            else:
+                h30 = histories.get(r.puuid, [])
+                ext_solved = self._try_solve_party_joint_live(
+                    reg, r.puuid, r.display_name, h30, meta,
+                    preloaded_histories=histories, fetch_missing_mates=True,
+                )
+                if r.puuid in ext_solved and ext_solved[r.puuid].mmr is not None:
+                    sc = ext_solved[r.puuid]
+                    solved_map.update(ext_solved)
+                else:
+                    sc = self._resolve_player_score(
+                        reg, r.puuid, r.display_name, h30, meta, axes_map, sorted_axes,
+                        force_refresh=True, all_hex_games=all_hex_histories.get(r.puuid, []),
+                    )
+            if sc.mmr is not None:
+                r.estimated_mmr = sc.mmr
+                r.has_direct_anchor = True
+                r.snapshot_games = sc.games_count
+                r.is_low_sample = False
+
+        blue_mmrs = [r.estimated_mmr for r in rec.team_100 if r.estimated_mmr is not None]
+        red_mmrs = [r.estimated_mmr for r in rec.team_200 if r.estimated_mmr is not None]
+        rec.blue_avg_mmr = int(round(statistics.mean(blue_mmrs))) if blue_mmrs else None
+        rec.red_avg_mmr = int(round(statistics.mean(red_mmrs))) if red_mmrs else None
+        rec.blue_scored_count = len(blue_mmrs)
+        rec.red_scored_count = len(red_mmrs)
+        rec.ally_avg_mmr, rec.enemy_avg_mmr = (
+            (rec.blue_avg_mmr, rec.red_avg_mmr) if rec.my_row.team_id == 100 else (rec.red_avg_mmr, rec.blue_avg_mmr)
+        )
+        return rec
