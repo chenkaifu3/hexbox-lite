@@ -1306,6 +1306,52 @@ def run_tests() -> None:
         print(
             f"   PASS: 肝帝30天对称扩窗(触发160场捞回15天前拆分局 -> 大神A={res_exp['p_grinder_a'].mmr} vs 被带B={res_exp['p_grinder_b'].mmr})"
         )
+
+        # 10) 端到端校验 reevaluate_match_participants (防 RosterPlayer 字段缺失等重算异常)
+        from mmr_estimator import AnalyzedMatchRecord, MatchParticipantRow
+        t100_rows = [
+            MatchParticipantRow(
+                puuid=pu_r, display_name=f"{pu_r}#1", hero_name="寒冰射手", team_id=100, win=True,
+                kills=5, deaths=5, assists=10, kda_ratio=3.0, damage=20000, damage_per_min=1500,
+                damage_share=0.2, kill_participation=0.6, taken=15000, heal=2000, hex_score=70.0,
+                estimated_mmr=2200, has_direct_anchor=True, is_target=(idx_m == 0), hero_id="22",
+                snapshot_games=4, is_low_sample=True,
+            )
+            for idx_m, pu_r in enumerate(["p_grinder_a", "p_grinder_b", "o_mid_1", "o_mid_2", "o_mid_3"])
+        ]
+        t200_rows = [
+            MatchParticipantRow(
+                puuid=pu_r, display_name=f"{pu_r}#1", hero_name="探险家", team_id=200, win=False,
+                kills=4, deaths=6, assists=8, kda_ratio=2.0, damage=18000, damage_per_min=1300,
+                damage_share=0.2, kill_participation=0.5, taken=14000, heal=1000, hex_score=60.0,
+                estimated_mmr=2200, has_direct_anchor=True, is_target=False, hero_id="81",
+                snapshot_games=30, is_low_sample=False,
+            )
+            for pu_r in ["o_mid_4", "o_mid_5", "o_mid_6", "o_mid_7", "o_mid_8"]
+        ]
+        rec_mock = AnalyzedMatchRecord(
+            game_id=991000, mode_label="海克斯乱斗", time_str="12-23 01:00", duration_str="15分00秒",
+            my_row=t100_rows[0], team_100=t100_rows, team_200=t200_rows,
+        )
+        # 确保有有效快照 meta 供 _ensure_region_snapshot_ready 读取
+        daily_db.save_spectral_snapshot(
+            "HN1",
+            {
+                "region": "HN1", "built_at": int(time.time()), "total_edges": 5000, "total_players": 100,
+                "scored_players": 48, "lambda2": 0.94, "win_t_stat": 40.0, "lcc_ratio": 1.0,
+                "axis_agreement": 0.996, "sorted_axes": [-1.0, 0.0, 1.0, 1.5],
+            },
+            [(u, 0.0, 2200, 2100, 2300, "较充足", 30) for u in mid_pool]
+            + [(u, 1.5, 3300, 3200, 3400, "较充足", 30) for u in hi_pool],
+        )
+        rec_done = est_exp.reevaluate_match_participants(rec_mock)
+        assert rec_done.blue_avg_mmr is not None and rec_done.red_avg_mmr is not None
+        assert rec_done.team_100[0].estimated_mmr > 2900 and rec_done.team_100[1].estimated_mmr < 1750
+        assert not rec_done.team_100[0].is_low_sample
+        print(
+            f"   PASS: 精准重算本局10人端到端验证(蓝均={rec_done.blue_avg_mmr} 红均={rec_done.red_avg_mmr} | "
+            f"A={rec_done.team_100[0].estimated_mmr} vs B={rec_done.team_100[1].estimated_mmr})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

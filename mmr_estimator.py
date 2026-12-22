@@ -3275,8 +3275,13 @@ class MmrEstimator:
         for team_rows in (rec.team_100, rec.team_200):
             rps = [
                 RosterPlayer(
-                    puuid=r.puuid, display_name=r.display_name, champion_id=r.hero_id,
-                    champion_name=r.hero_name, team="ALLY", is_self=r.is_target,
+                    team="ALLY" if r.team_id == 100 else "ENEMY",
+                    puuid=r.puuid,
+                    summoner_id="",
+                    display_name=r.display_name,
+                    champion_id=r.hero_id,
+                    champion_name=r.hero_name,
+                    is_self=r.is_target,
                 )
                 for r in team_rows if r.puuid
             ]
