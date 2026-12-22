@@ -1627,6 +1627,8 @@ class MainControlWindow(QMainWindow):
         self._version_worker: Optional[VersionSyncWorker] = None
         self._reeval_worker: Optional[MatchReevalWorker] = None
         self._crawler_resume_after_rebuild: bool = False
+        self._ui_snap_meta_cache: Optional[dict] = None
+        self._ui_snap_meta_ts: float = 0.0
         self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
@@ -2225,14 +2227,27 @@ class MainControlWindow(QMainWindow):
         except Exception:
             pass
 
-    def _refresh_pool_status_label(self, extra_msg: str = "") -> None:
+    def _get_ui_snap_meta(self, force: bool = False) -> Optional[dict]:
+        """UI 主线程极速元数据读取：跳过 20,000 点数组解析 + 30 秒内存缓存 + WAL 无锁"""
+        now_m = time.monotonic()
+        if not force and self._ui_snap_meta_cache is not None and (now_m - self._ui_snap_meta_ts) < 30.0:
+            return self._ui_snap_meta_cache
+        try:
+            meta = self.lcu.cache_db.get_snapshot_meta("HN1", include_axes=False)
+            self._ui_snap_meta_cache = meta
+            self._ui_snap_meta_ts = now_m
+            return meta
+        except Exception:
+            return self._ui_snap_meta_cache
+
+    def _refresh_pool_status_label(self, extra_msg: str = "", force_meta: bool = False) -> None:
         cutoff_ms = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
         try:
             st = self.lcu.cache_db.get_hyperedge_stats_fast("HN1", cutoff_ms)
-            meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+            meta = self._get_ui_snap_meta(force=force_meta)
         except Exception:
             st = {"total_edges": 0, "active_players_ge3": 0}
-            meta = None
+            meta = self._ui_snap_meta_cache
 
         if meta:
             ts_str = datetime.fromtimestamp(meta["built_at"]).strftime("%m-%d %H:%M")
@@ -2266,7 +2281,7 @@ class MainControlWindow(QMainWindow):
         if not hasattr(self, "btn_daily_auto"):
             return
         cfg = self.daily_mgr.get_config()
-        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        meta = self._get_ui_snap_meta()
         snap_ts = int(meta["built_at"]) if meta else 0
         eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
         if cfg.enabled:
@@ -2320,7 +2335,7 @@ class MainControlWindow(QMainWindow):
     def _daily_update_tick(self) -> None:
         if not self.daily_mgr.get_config().enabled:
             return
-        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        meta = self._get_ui_snap_meta()
         snap_ts = int(meta["built_at"]) if meta else 0
         st_c = self.crawler.get_status()
         rb_run = bool(self._snapshot_worker is not None and self._snapshot_worker.isRunning())
@@ -2364,7 +2379,7 @@ class MainControlWindow(QMainWindow):
             self.btn_crawl.setText("继续采集")
         else:
             self.btn_crawl.setText("开始采集")
-        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        meta = self._get_ui_snap_meta()
         snap_txt = (
             f"快照 {meta['scored_players']} 人 "
             f"(LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
@@ -2406,7 +2421,8 @@ class MainControlWindow(QMainWindow):
         self._refresh_pool_status_label(
             f"快照已更新：{meta.get('total_edges', 0)} 场 / {meta.get('scored_players', 0)} 人 | "
             f"LCC {meta.get('lcc_ratio', 1.0):.0%} · win_t={meta.get('win_t_stat', 0.0):.2f} · "
-            f"收敛 {meta.get('axis_agreement', 0.0):.2f}{warn_txt}"
+            f"收敛 {meta.get('axis_agreement', 0.0):.2f}{warn_txt}",
+            force_meta=True,
         )
         if self._crawler_resume_after_rebuild:
             self._crawler_resume_after_rebuild = False
@@ -2423,7 +2439,7 @@ class MainControlWindow(QMainWindow):
     def _on_open_daily_dialog(self) -> None:
         """极简每日自动更新配置弹窗"""
         cfg = self.daily_mgr.get_config()
-        meta = self.lcu.cache_db.get_snapshot_meta("HN1")
+        meta = self._get_ui_snap_meta(force=True)
         snap_ts = int(meta["built_at"]) if meta else 0
         eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
 

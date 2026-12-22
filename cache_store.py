@@ -86,6 +86,7 @@ class HaidouCacheDB:
         self.db_path = db_path
         self._db_dir = os.path.dirname(os.path.abspath(self.db_path))
         self._lock = threading.Lock()
+        self._bin_lock = threading.Lock()
         self._bin_readers: Dict[str, Tuple[float, BinarySnapshotReader]] = {}
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._init_schema()
@@ -244,13 +245,14 @@ class HaidouCacheDB:
             self._conn.commit()
 
     def close(self) -> None:
-        with self._lock:
+        with self._bin_lock:
             for _mt, rd in list(self._bin_readers.values()):
                 try:
                     rd.close()
                 except Exception:
                     pass
             self._bin_readers.clear()
+        with self._lock:
             try:
                 self._conn.close()
             except Exception:
@@ -259,6 +261,7 @@ class HaidouCacheDB:
     def _get_bin_reader_if_preferred(self, region: str) -> Optional[BinarySnapshotReader]:
         """
         优先使用同目录紧凑只读二进制快照 (snapshot_<region>.bin, mmap 零内存二分秒查)：
+        - 全程脱离主写锁 self._lock（改用 _bin_lock + WAL 只读连接），绝不被后台重建写库阻塞；
         - 若本地 SQLite 尚无快照，或二进制快照比本地 SQLite 更新，则透明走只读二进制；
         - 若本机已自行重建更新的本地 SQLite 快照，则自动优先使用本地最新 SQLite。
         """
@@ -271,7 +274,7 @@ class HaidouCacheDB:
         except OSError:
             return None
 
-        with self._lock:
+        with self._bin_lock:
             cached = self._bin_readers.get(reg)
             if cached is None or abs(cached[0] - mtime) > 1e-6:
                 if cached is not None:
@@ -287,10 +290,18 @@ class HaidouCacheDB:
                 self._bin_readers[reg] = (mtime, rd)
             else:
                 rd = cached[1]
-            row = self._conn.execute(
+
+        sql_built_at = 0
+        conn_ro = self._open_readonly_conn()
+        try:
+            row = conn_ro.execute(
                 "SELECT built_at FROM spectral_snapshot_meta WHERE region = ?", (reg,)
             ).fetchone()
             sql_built_at = int(row[0]) if row and row[0] is not None else 0
+        except Exception:
+            sql_built_at = 0
+        finally:
+            conn_ro.close()
 
         if sql_built_at >= rd.built_at and sql_built_at > 0:
             return None
@@ -984,14 +995,17 @@ class HaidouCacheDB:
         return max(0, new_cnt)
 
     def get_recently_crawled(self, region: str, recrawl_sec: int = 259200) -> Set[str]:
-        """默认 3 天内已采玩家暂不重复请求，3 天后自动进入复采池保持数据更新"""
+        """默认 3 天内已采玩家暂不重复请求，3 天后自动进入复采池保持数据更新（WAL 只读无锁）"""
         reg = (region or "HN1").upper()
         cutoff = int(time.time()) - int(recrawl_sec)
-        with self._lock:
-            rows = self._conn.execute(
+        conn_ro = self._open_readonly_conn()
+        try:
+            rows = conn_ro.execute(
                 "SELECT puuid FROM crawled_players_v1 WHERE region = ? AND last_crawled_at >= ?",
                 (reg, cutoff),
             ).fetchall()
+        finally:
+            conn_ro.close()
         return {str(r[0]) for r in rows}
 
     def get_due_recrawl_puuids(
@@ -1002,13 +1016,14 @@ class HaidouCacheDB:
         limit: int = 800,
     ) -> List[str]:
         """
-        捞出满复采周期（默认 3 天）且此前活跃（上次抓到 >=5 场海斗）的到期复采玩家，
+        捞出满复采周期（默认 3 天）且此前活跃（上次抓到 >=5 场海斗）的到期复采玩家（WAL 只读无锁），
         按最早爬取时间升序返回，供日更模式精准收割最近 1~3 天全服最新对局。
         """
         reg = (region or "HN1").upper()
         cutoff = int(time.time()) - int(recrawl_sec)
-        with self._lock:
-            rows = self._conn.execute(
+        conn_ro = self._open_readonly_conn()
+        try:
+            rows = conn_ro.execute(
                 """
                 SELECT puuid FROM crawled_players_v1
                 WHERE region = ? AND last_crawled_at < ? AND games_found >= ?
@@ -1017,6 +1032,8 @@ class HaidouCacheDB:
                 """,
                 (reg, cutoff, int(min_games_found), int(max(1, limit))),
             ).fetchall()
+        finally:
+            conn_ro.close()
         return [str(r[0]) for r in rows if r and r[0]]
 
     # ---------------- 全服冻结谱快照 ----------------
@@ -1085,26 +1102,44 @@ class HaidouCacheDB:
             except Exception:
                 pass
 
-    def get_snapshot_meta(self, region: str) -> Optional[dict]:
+    def get_snapshot_meta(self, region: str, include_axes: bool = True) -> Optional[dict]:
+        """WAL 无锁并发读取快照元信息，后台落盘 270 万行快照期间绝不阻塞 UI 主线程与查分"""
         reg = (region or "HN1").upper()
         br = self._get_bin_reader_if_preferred(reg)
         if br is not None:
-            return dict(br.meta)
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT built_at, total_edges, total_players, scored_players,
-                       lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement
-                FROM spectral_snapshot_meta WHERE region = ?
-                """,
-                (reg,),
-            ).fetchone()
+            if include_axes:
+                return dict(br.meta)
+            return {k: v for k, v in br.meta.items() if k != "sorted_axes"}
+        conn_ro = self._open_readonly_conn()
+        try:
+            if include_axes:
+                row = conn_ro.execute(
+                    """
+                    SELECT built_at, total_edges, total_players, scored_players,
+                           lambda2, win_t_stat, sorted_axes_json, lcc_ratio, axis_agreement
+                    FROM spectral_snapshot_meta WHERE region = ?
+                    """,
+                    (reg,),
+                ).fetchone()
+            else:
+                row = conn_ro.execute(
+                    """
+                    SELECT built_at, total_edges, total_players, scored_players,
+                           lambda2, win_t_stat, NULL, lcc_ratio, axis_agreement
+                    FROM spectral_snapshot_meta WHERE region = ?
+                    """,
+                    (reg,),
+                ).fetchone()
+        finally:
+            conn_ro.close()
         if not row:
             return None
-        try:
-            sorted_axes = json.loads(row[6]) if row[6] else []
-        except Exception:
-            sorted_axes = []
+        sorted_axes: List[float] = []
+        if include_axes and row[6]:
+            try:
+                sorted_axes = json.loads(row[6])
+            except Exception:
+                sorted_axes = []
         return {
             "region": reg,
             "built_at": int(row[0]),
@@ -1126,11 +1161,12 @@ class HaidouCacheDB:
         if br is not None:
             return br.lookup_scores_batch(puuids)
         out: Dict[str, dict] = {}
-        with self._lock:
+        conn_ro = self._open_readonly_conn()
+        try:
             for i in range(0, len(puuids), 200):
                 chunk = puuids[i : i + 200]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
+                rows = conn_ro.execute(
                     f"""
                     SELECT puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count
                     FROM spectral_snapshot_v1 WHERE region = ? AND puuid IN ({placeholders})
@@ -1146,6 +1182,8 @@ class HaidouCacheDB:
                         "confidence_label": str(conf),
                         "games_count": int(gcnt),
                     }
+        finally:
+            conn_ro.close()
         return out
 
     def get_snapshot_anchors_batch(
@@ -1230,7 +1268,8 @@ class HaidouCacheDB:
         reg = (region or "HN1").upper()
         cutoff = int(time.time()) - ttl_sec
         out: Dict[str, CachedHaidouScore] = {}
-        with self._lock:
+        conn_ro = self._open_readonly_conn()
+        try:
             for i in range(0, len(puuids), 200):
                 chunk = puuids[i : i + 200]
                 placeholders = ",".join("?" for _ in chunk)
@@ -1239,7 +1278,7 @@ class HaidouCacheDB:
                     "source_text, games_count, latest_game_id, is_full_profile "
                     f"FROM spectral_haidou_scores_v3 WHERE region = ? AND updated_at >= ? AND puuid IN ({placeholders})"
                 )
-                rows = self._conn.execute(sql, [reg, cutoff] + chunk).fetchall()
+                rows = conn_ro.execute(sql, [reg, cutoff] + chunk).fetchall()
                 for pu, dname, mmr, lo, hi, conf_lbl, src, gcnt, lgid, is_full in rows:
                     out[str(pu)] = CachedHaidouScore(
                         region=reg,
@@ -1254,6 +1293,8 @@ class HaidouCacheDB:
                         latest_game_id=int(lgid or 0),
                         is_full_profile=bool(is_full),
                     )
+        finally:
+            conn_ro.close()
         return out
 
     def put_spectral_score(self, entry: CachedHaidouScore) -> None:
