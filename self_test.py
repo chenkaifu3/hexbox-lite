@@ -1352,6 +1352,30 @@ def run_tests() -> None:
             f"   PASS: 精准重算本局10人端到端验证(蓝均={rec_done.blue_avg_mmr} 红均={rec_done.red_avg_mmr} | "
             f"A={rec_done.team_100[0].estimated_mmr} vs B={rec_done.team_100[1].estimated_mmr})"
         )
+
+        # 11) v1.9.6 全搭档精确扣除校验：第4号固定低分搭档(known_extra_mates)绝不被误判成单排拉低大神分
+        z_god = score_to_latent_z(3481)
+        z_m4 = score_to_latent_z(1650)
+        az_kpm = dict(az_syn)
+        az_kpm["p_mate4"] = z_m4
+        games_with_m4 = list(syn_games)
+        for j4 in range(15):
+            opps4 = [f"o4_{j4}_{k}" for k in range(5)]
+            pubs4 = [f"p4_{j4}_{k}" for k in range(3)]
+            z_pair4 = (z_god + z_m4) / 2.0
+            for u in opps4 + pubs4:
+                az_kpm[u] = z_pair4
+            games_with_m4.append((5000 + j4, ["p_cai", "p_mate4"] + pubs4, opps4))
+        sol_no_kpm = solve_local_party_joint_z(["p_cai", "p_xiao", "p_ying"], games_with_m4, az_kpm, lam_prior=0.25)
+        sol_with_kpm = solve_local_party_joint_z(
+            ["p_cai", "p_xiao", "p_ying"], games_with_m4, az_kpm, lam_prior=0.25, known_extra_mates={"p_mate4"}
+        )
+        sc_no = latent_z_to_score(sol_no_kpm["p_cai"][0])
+        sc_yes = latent_z_to_score(sol_with_kpm["p_cai"][0])
+        assert sc_yes > sc_no + 300 and sc_yes > 3150, (
+            f"次级固定搭档未精确扣除(误当单排): without={sc_no:.0f} vs with={sc_yes:.0f}"
+        )
+        print(f"   PASS: 全搭档次级扣除防假单排(误当单排={sc_no:.0f} -> 精确扣除={sc_yes:.0f})")
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

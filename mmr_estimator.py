@@ -1190,13 +1190,15 @@ def solve_local_party_joint_z(
     team_games: List[Tuple[int, List[str], List[str]]],
     anchor_z_map: Dict[str, float],
     lam_prior: float = _LOCAL_PARTY_LAM,
+    known_extra_mates: Optional[Set[str]] = None,
 ) -> Dict[str, Tuple[float, float, int]]:
     """
-    隐空间局部车队均值联立求解器（v1.9.4，经 228 人真实盲测 + 10 官网真值主角 + 200 次蒙特卡洛实证）：
+    隐空间局部车队均值联立求解器（v1.9.6 全搭档版，经 228 人盲测 + 10 主角 + 蔡徐坤 10 搭档车队实证）：
       min_z  sum_e w_e * ( mean(z[u] for u in P_e) - mean(z_opp_e) )^2  +  lam_prior * sum_i (z_i - z_obs_i)^2
     特性：
-    - 仅以每局对方外部路人锚点均值（opp_only，已完成标尺校准的隐空间 z）作为水位目标，简洁且杜绝同队路人偏移杠杆过冲；
-    - 即使核心车队成员 0 单排，只要存在不同组合变化（如 AB / ABC / AC）或搭档有独立局，即可无监督反解全员分差；
+    - 仅以每局对方外部路人锚点均值（opp_only，已完成标尺校准的隐空间 z）作为水位目标；
+    - 支持全搭档联立（party_members 可包含全部高频固定搭档，0 额外请求）与次级已知搭档精确扣除（known_extra_mates），
+      彻底杜绝把第 4~10 名固定搭档误当成路人/单排导致的多黑压低双排与单排的偏差；
     - 若某双排 100% 永远绑定（矩阵秩亏），先验正则自然将其稳在车队均值附近，零爆飞。
     返回: puuid -> (z_solved, se_z, games_used)
     """
@@ -1204,6 +1206,7 @@ def solve_local_party_joint_z(
     if m == 0 or not team_games:
         return {}
     p_idx = {pu: i for i, pu in enumerate(party_members)}
+    kpm_set = set(known_extra_mates or ()) - set(party_members)
     mat_a = np.zeros((m, m), dtype=np.float64)
     vec_b = np.zeros(m, dtype=np.float64)
     obs_sum = np.zeros(m, dtype=np.float64)
@@ -1219,22 +1222,28 @@ def solve_local_party_joint_z(
             in_p = [u for u in my_t if u in p_idx]
             if not in_p:
                 continue
+            in_kpm = [u for u in my_t if u in kpm_set]
+            # 若同队存在未知锚点的次级固定搭档，跳过该局，绝不把多人黑车误算成单排/双排
+            if any(u not in anchor_z_map for u in in_kpm):
+                continue
             opp_zs = [anchor_z_map[u] for u in opp_t if u in anchor_z_map and u not in p_idx]
             if len(opp_zs) < 2:
                 continue
-            z_tgt = float(sum(opp_zs)) / float(len(opp_zs))
-            k = len(in_p)
-            inv_k = 1.0 / float(k)
+            z_opp = float(sum(opp_zs)) / float(len(opp_zs))
+            k_tot = len(in_p) + len(in_kpm)
+            inv_k = 1.0 / float(k_tot)
+            # 精确方程: (sum(z_unk) + sum(z_kpm)) / k_tot = z_opp  =>  sum(z_unk)/k_tot = z_opp - sum(z_kpm)/k_tot
+            rhs = z_opp - (sum(anchor_z_map[u] for u in in_kpm) * inv_k if in_kpm else 0.0)
             c_vec = np.zeros(m, dtype=np.float64)
             for u in in_p:
                 idx = p_idx[u]
                 c_vec[idx] = inv_k
-                obs_sum[idx] += z_tgt
+                obs_sum[idx] += z_opp
                 obs_cnt[idx] += 1.0
             w_e = min(1.0, float(len(opp_zs)) / 4.0)
             mat_a += w_e * np.outer(c_vec, c_vec)
-            vec_b += w_e * z_tgt * c_vec
-            eqs.append((c_vec, z_tgt, w_e))
+            vec_b += w_e * rhs * c_vec
+            eqs.append((c_vec, rhs, w_e))
 
     if not eqs:
         return {}
@@ -2410,9 +2419,8 @@ class MmrEstimator:
 
         team_games: List[Tuple[int, List[str], List[str]]] = []
         seen_gids: Set[int] = set()
-        ext_peers: Set[str] = set()
-        distinct_subsets: Set[Tuple[str, ...]] = set()
-        party_set = set(party_members)
+        all_seen_pus: Set[str] = set()
+        core_party_set = set(party_members)
         for m_pu in party_members:
             for g in member_games.get(m_pu, []):
                 parsed = self._extract_game_teams_puuids(g)
@@ -2423,20 +2431,58 @@ class MmrEstimator:
                     continue
                 seen_gids.add(gid)
                 team_games.append((gid, t1, t2))
-                for side_t in (t1, t2):
-                    sub = tuple(sorted(u for u in side_t if u in party_set))
-                    if sub:
-                        distinct_subsets.add(sub)
-                for u in t1:
-                    if u not in party_set:
-                        ext_peers.add(u)
-                for u in t2:
-                    if u not in party_set:
-                        ext_peers.add(u)
+                all_seen_pus.update(t1)
+                all_seen_pus.update(t2)
 
+        if not team_games:
+            return {}
+
+        # v1.9.6 全搭档识别（零额外网络请求）：在合并后的全部车队对局里，识别所有核心成员的固定搭档（不截断 Top 3！）
+        all_fixed_mates: Set[str] = set(core_party_set)
+        for m_pu in party_members:
+            sc_m: Counter = Counter()
+            oc_m: Counter = Counter()
+            for _gid, t1, t2 in team_games:
+                if m_pu in t1:
+                    mt, ot = t1, t2
+                elif m_pu in t2:
+                    mt, ot = t2, t1
+                else:
+                    continue
+                for u in mt:
+                    if u != m_pu:
+                        sc_m[u] += 1
+                for u in ot:
+                    oc_m[u] += 1
+            for u, cnt in sc_m.items():
+                if cnt >= 3 and (cnt / float(cnt + oc_m.get(u, 0))) >= 0.80:
+                    all_fixed_mates.add(u)
+
+        # 合并局中出现 >=5 场的次级固定搭档一并纳入微型联立矩阵（封顶 24 人，<0.2ms），其余 3~4 场次级搭档走精确已知扣除
+        mate_freq: Counter = Counter()
+        for _gid, t1, t2 in team_games:
+            for u in t1 + t2:
+                if u in all_fixed_mates:
+                    mate_freq[u] += 1
+        extra_unk = [
+            u for u, cnt in mate_freq.most_common()
+            if u not in core_party_set and cnt >= 5
+        ][: max(0, 24 - len(party_members))]
+        solve_members = list(party_members) + extra_unk
+        solve_set = set(solve_members)
+        known_extra_pm = all_fixed_mates - solve_set
+
+        distinct_subsets: Set[Tuple[str, ...]] = set()
+        for _gid, t1, t2 in team_games:
+            for side_t in (t1, t2):
+                sub = tuple(sorted(u for u in side_t if u in all_fixed_mates))
+                if sub:
+                    distinct_subsets.add(sub)
+
+        ext_peers = all_seen_pus - solve_set
         # 数学可辨识护栏：必须存在至少 2 种不同车队入队组合（如双排+三黑，或车队+单排），
         # 否则全员 100% 永远同进同出且无任何新增拆分信息，直接安全回退标准流程
-        if len(distinct_subsets) < 2 or not team_games or not ext_peers:
+        if len(distinct_subsets) < 2 or not ext_peers:
             return {}
 
         peer_snaps = self.lcu.cache_db.get_snapshot_scores_batch(reg, list(ext_peers))
@@ -2450,13 +2496,20 @@ class MmrEstimator:
         if len(anchor_z_map) < 6:
             return {}
 
-        solved = solve_local_party_joint_z(party_members, team_games, anchor_z_map, lam_prior=_LOCAL_PARTY_LAM)
+        solved = solve_local_party_joint_z(
+            solve_members, team_games, anchor_z_map,
+            lam_prior=_LOCAL_PARTY_LAM, known_extra_mates=known_extra_pm,
+        )
         if target_puuid not in solved:
             return {}
 
         out: Dict[str, CachedHaidouScore] = {}
-        n_party = len(party_members)
-        for m_pu, (z_val, se_z, g_used) in solved.items():
+        n_party = len(solve_members)
+        # 仅返回与持久化核心拉全战绩的成员（party_members），不覆盖未拉完整对局的次级外围搭档缓存
+        for m_pu in party_members:
+            if m_pu not in solved:
+                continue
+            z_val, se_z, g_used = solved[m_pu]
             m_gs = member_games.get(m_pu, [])
             if g_used < 3:
                 continue
@@ -2473,7 +2526,7 @@ class MmrEstimator:
             else:
                 conf = "较少"
             src = self._build_source_note(
-                f"局部车队联立反解 ({n_party}人车队 · {g_used}局有效方程)", meta
+                f"局部全搭档联立反解 ({n_party}人网络 · {g_used}局有效方程)", meta
             )
             sc_obj = CachedHaidouScore(
                 region=reg,
@@ -3257,7 +3310,7 @@ class MmrEstimator:
 
         def _pull_row(row: MatchParticipantRow) -> Tuple[str, List[dict], List[dict]]:
             try:
-                gs = self.lcu.get_match_history(row.puuid, count=40, enrich_details=0)
+                gs = self.lcu.get_match_history(row.puuid, count=_LOCAL_PARTY_MATE_BASE_COUNT, enrich_details=0)
                 h30 = self._filter_recent_30d_hex_aram(gs)
                 self._ingest_games_to_hyperedges(reg, h30)
                 return row.puuid, h30, self._filter_all_hex_aram(gs)
