@@ -1376,6 +1376,28 @@ def run_tests() -> None:
             f"次级固定搭档未精确扣除(误当单排): without={sc_no:.0f} vs with={sc_yes:.0f}"
         )
         print(f"   PASS: 全搭档次级扣除防假单排(误当单排={sc_no:.0f} -> 精确扣除={sc_yes:.0f})")
+
+        # 12) v1.9.7 全局隐空间高斯化奇对称性与半格越界修复校验
+        from mmr_estimator import _axis_to_normal_z
+        skew_x = np.concatenate([np.linspace(-4.0, 0.3, 500), np.linspace(0.3, 1.5, 500), np.array([0.3, 0.3, 2.5, -5.0])])
+        ref_m = np.arange(skew_x.size) < 1000
+        z_pos = _axis_to_normal_z(skew_x, ref_m)
+        z_neg = _axis_to_normal_z(-skew_x, ref_m)
+        max_asym = float(np.max(np.abs(z_pos + z_neg)))
+        assert max_asym < 1e-10, f"高斯化变换破坏奇对称性: max|z(x)+z(-x)|={max_asym}"
+        # 高斯化后 P99 压缩比应恢复到 ~1.0（接近标准正态 +2.326）
+        p99_z = float(np.percentile(z_pos[:1000], 99))
+        p01_z = float(np.percentile(z_pos[:1000], 1))
+        assert 2.15 < p99_z < 2.50 and -2.50 < p01_z < -2.15, f"高斯化尾部未拉直: P1={p01_z}, P99={p99_z}"
+        # 溢出 ref 最大值的节点严格落在自然最高半格 0.5/n_ref，不得撞死 1e-4% 虚假平台
+        sc_ov = _scores_from_axis_subset(skew_x, np.array([999, 1002]), ref_idx=np.arange(1000))
+        assert abs(sc_ov[0] - sc_ov[1]) < 1e-6 and sc_ov[1] < 4300.0, (
+            f"参照CDF溢出节点未对齐自然半格: top_ref={sc_ov[0]:.1f} vs overflow={sc_ov[1]:.1f}"
+        )
+        print(
+            f"   PASS: v1.9.7隐空间高斯化奇对称(asym={max_asym:.1e}, P1={p01_z:+.2f}, P99={p99_z:+.2f}) "
+            f"& 溢出自然半格封顶({sc_ov[1]:.0f})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):
