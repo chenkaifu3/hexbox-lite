@@ -7,6 +7,7 @@ HexBox-Lite 海克斯大乱斗轻量助手启动入口 (main.py)
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import urllib3
@@ -62,11 +63,30 @@ def main() -> int:
     return app.exec_()
 
 
+class _NullStream(io.TextIOBase):
+    """纯内存无副作用空输出流，彻底避免 --windowed 模式下打开 Windows 'nul' 设备报 FileNotFoundError。"""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, s: str) -> int:
+        return len(s) if s else 0
+
+    def writelines(self, lines) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+
 if __name__ == "__main__":
     if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        sys.stdout = _NullStream()
     if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        sys.stderr = _NullStream()
     try:
         sys.exit(main())
     except Exception:
