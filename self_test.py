@@ -1238,6 +1238,74 @@ def run_tests() -> None:
             f"   PASS: 隐空间局部车队联立(0单排三组合反解 蔡={sc_cai:.0f}/霄={sc_xiao:.0f}/影={sc_ying:.0f}) | "
             f"100%死绑秩亏稳在均值({sc_l1:.0f}/{sc_l2:.0f})"
         )
+
+        # 9) v1.9.5 肝帝车队 30 天对称扩窗测试：前 40 场挤在近 5 天全是死绑双排，自动扩拉 160 场捞回 15 天前单排拆分局
+        now_ms_e = int(time.time() * 1000)
+        recent_40 = []
+        mid_pool = [f"o_mid_{i}" for i in range(1, 25)]
+        hi_pool = [f"o_hi_{i}" for i in range(1, 25)]
+        for idx_r in range(40):
+            rot = [(idx_r * 3 + j) % len(mid_pool) for j in range(8)]
+            g_r = _mk_5v5_game(
+                991000 + idx_r,
+                ["p_grinder_a", "p_grinder_b", mid_pool[rot[0]], mid_pool[rot[1]], mid_pool[rot[2]]],
+                [mid_pool[rot[3]], mid_pool[rot[4]], mid_pool[rot[5]], mid_pool[rot[6]], mid_pool[rot[7]]],
+            )
+            g_r["gameCreation"] = now_ms_e - (idx_r + 1) * 3600 * 1000  # 全部在近 2 天内
+            recent_40.append(g_r)
+        older_25_a = []
+        for idx_o in range(25):
+            rot = [(idx_o * 3 + j) % len(hi_pool) for j in range(9)]
+            g_o = _mk_5v5_game(
+                992000 + idx_o,
+                ["p_grinder_a", hi_pool[rot[0]], hi_pool[rot[1]], hi_pool[rot[2]], hi_pool[rot[3]]],
+                [hi_pool[rot[4]], hi_pool[rot[5]], hi_pool[rot[6]], hi_pool[rot[7]], hi_pool[rot[8]]],
+            )
+            g_o["gameCreation"] = now_ms_e - (15 * 86400 + idx_o * 3600) * 1000  # 15 天前大神单排局
+            older_25_a.append(g_o)
+
+        with daily_db._lock:
+            snap_seed_rows = (
+                [(u, 0.0, 2200, 2100, 2300, "较充足", 30) for u in mid_pool]
+                + [(u, 1.5, 3300, 3200, 3400, "较充足", 30) for u in hi_pool]
+            )
+            for pu_s, ax_s, m_s, lo_s, hi_s, cf_s, g_s in snap_seed_rows:
+                daily_db._conn.execute(
+                    "INSERT OR REPLACE INTO spectral_snapshot_v1 (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("HN1", pu_s, ax_s, m_s, lo_s, hi_s, cf_s, g_s, int(time.time())),
+                )
+            daily_db._conn.commit()
+
+        exp_calls = []
+
+        def _fake_hist_expand(pu, count=60, enrich_details=0):
+            exp_calls.append((pu, count))
+            if pu == "p_grinder_a":
+                return recent_40 + older_25_a if count >= 120 else recent_40
+            if pu == "p_grinder_b":
+                return recent_40
+            return []
+
+        mock_lcu_exp = MagicMock()
+        mock_lcu_exp.cache_db = daily_db
+        mock_lcu_exp.get_active_region = MagicMock(return_value="HN1")
+        mock_lcu_exp.get_match_history = MagicMock(side_effect=_fake_hist_expand)
+        est_exp = MmrEstimator(store, mock_lcu_exp)
+        est_exp._calib_cache["HN1"] = est._calib_cache.get("HN1") or est.get_scale_calibration("HN1")
+        from mmr_estimator import ScaleCalibration
+        est_exp._calib_cache["HN1"] = ScaleCalibration(anchors=[], slope=1.0, intercept=0.0, matched_count=0, active=False)
+
+        res_exp = est_exp._try_solve_party_joint_live(
+            "HN1", "p_grinder_a", "肝帝A#1", recent_40, {"region": "HN1", "lambda2": 0.94}, fetch_missing_mates=True
+        )
+        assert any(cnt >= 160 for _p, cnt in exp_calls), f"未触发肝帝 160 场对称扩窗: {exp_calls}"
+        assert "p_grinder_a" in res_exp and "p_grinder_b" in res_exp
+        assert res_exp["p_grinder_a"].mmr > 2900 and res_exp["p_grinder_b"].mmr < 1750, (
+            f"扩窗捞回15天前拆分局后未正确拉开: A={res_exp['p_grinder_a'].mmr}, B={res_exp['p_grinder_b'].mmr}"
+        )
+        print(
+            f"   PASS: 肝帝30天对称扩窗(触发160场捞回15天前拆分局 -> 大神A={res_exp['p_grinder_a'].mmr} vs 被带B={res_exp['p_grinder_b'].mmr})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

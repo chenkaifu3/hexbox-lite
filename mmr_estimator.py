@@ -55,6 +55,9 @@ _LOCAL_PARTY_LAM = 0.25
 _LOCAL_PARTY_MIN_RATIO = 0.35
 _LOCAL_PARTY_MIN_GAMES = 10
 _LOCAL_PARTY_MAX_MATES = 3
+_LOCAL_PARTY_MATE_BASE_COUNT = 60
+_LOCAL_PARTY_EXPAND_COUNT = 160
+_LOCAL_PARTY_EXPAND_SPAN_DAYS = 20
 _LOW_SAMPLE_DETAIL_GAMES = 10
 
 
@@ -2357,7 +2360,7 @@ class MmrEstimator:
         if missing_mates and fetch_missing_mates:
             def _fetch_mate(mpu: str) -> Tuple[str, List[dict]]:
                 try:
-                    gs = self.lcu.get_match_history(mpu, count=40, enrich_details=0)
+                    gs = self.lcu.get_match_history(mpu, count=_LOCAL_PARTY_MATE_BASE_COUNT, enrich_details=0)
                     h30 = self._filter_recent_30d_hex_aram(gs)
                     self._ingest_games_to_hyperedges(reg, h30)
                     return mpu, h30
@@ -2373,6 +2376,37 @@ class MmrEstimator:
         if not valid_mates:
             return {}
         party_members = [target_puuid] + valid_mates
+
+        # v1.9.5 肝帝车队 30 天对称扩窗：若高频车队成员已拉的 ~60 场全挤在近 20 天内（说明 7~30 天前还有大量拆分局未捞到），
+        # 统一复用前缀增量扩拉至最多 160 场，补齐 30 天内所有组合方程并消除“先查谁”的不对称差异
+        if fetch_missing_mates:
+            now_ms_exp = int(time.time() * 1000)
+            span_cutoff_ms = now_ms_exp - _LOCAL_PARTY_EXPAND_SPAN_DAYS * 86400 * 1000
+            need_expand: List[str] = []
+            for m_pu in party_members:
+                m_gs = member_games.get(m_pu, [])
+                if len(m_gs) < 35:
+                    continue
+                oldest_ms = min(
+                    (int(g.get("gameCreation") or 0) for g in m_gs if int(g.get("gameCreation") or 0) >= MIN_VALID_TS_MS),
+                    default=0,
+                )
+                if oldest_ms > span_cutoff_ms:
+                    need_expand.append(m_pu)
+            if need_expand:
+                def _expand_member(mpu: str) -> Tuple[str, List[dict]]:
+                    try:
+                        gs_big = self.lcu.get_match_history(mpu, count=_LOCAL_PARTY_EXPAND_COUNT, enrich_details=0)
+                        h30_big = self._filter_recent_30d_hex_aram(gs_big)
+                        self._ingest_games_to_hyperedges(reg, h30_big)
+                        return mpu, h30_big
+                    except Exception:
+                        return mpu, member_games.get(mpu, [])
+
+                with ThreadPoolExecutor(max_workers=min(3, len(need_expand))) as pool:
+                    for mpu, h30_big in pool.map(_expand_member, need_expand):
+                        if len(h30_big) > len(member_games.get(mpu, [])):
+                            member_games[mpu] = h30_big
 
         team_games: List[Tuple[int, List[str], List[str]]] = []
         seen_gids: Set[int] = set()

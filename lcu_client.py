@@ -594,7 +594,7 @@ class LcuConnector:
                 off = offsets[0]
                 all_games.extend(self._fetch_sgp_page(base_url, puuid, off, min(20, total_count - off), headers))
             else:
-                with ThreadPoolExecutor(max_workers=len(offsets)) as pool:
+                with ThreadPoolExecutor(max_workers=min(4, len(offsets))) as pool:
                     futures = [
                         pool.submit(self._fetch_sgp_page, base_url, puuid, off, min(20, total_count - off), headers)
                         for off in offsets
@@ -801,9 +801,9 @@ class LcuConnector:
             if (now - ts) < self._history_cache_ttl:
                 if prev_cnt >= count or len(prev_games) < prev_cnt:
                     return prev_games[:count]
-                if prev_cnt == 20 and len(prev_games) >= 15:
+                if prev_cnt >= 20 and len(prev_games) >= max(15, prev_cnt - 5):
                     ext = self._fetch_sgp_history_single_region(
-                        puuid, total_count=count, reuse_prefix=prev_games, start_offset=20
+                        puuid, total_count=count, reuse_prefix=prev_games, start_offset=prev_cnt
                     )
                     if ext:
                         with self._state_lock:
