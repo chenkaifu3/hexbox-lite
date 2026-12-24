@@ -23,7 +23,7 @@ import time
 import zipfile
 
 
-APP_VERSION = "v1.9.5"
+APP_VERSION = "v1.9.8"
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 HEXBOX_SRC = r"D:\HexBox"
 DIST_DIR = os.path.join(ROOT_DIR, "dist", "HexBox-Lite")
@@ -294,17 +294,20 @@ def copy_assets() -> None:
     pruned_mb = prune_unneeded_binaries()
     print(f"      Pruned unneeded runtime binaries: -{pruned_mb:.1f} MB")
 
+
+def write_readme(bin_mb: float, rec_cnt: int, sc_cnt: int, edges_m: int) -> None:
     readme_txt = (
         f"HexBox-Lite 海克斯大乱斗助手 {APP_VERSION} — 最精简只读二进制绿色版\n"
         "====================================================================\n"
         "1. 使用方式：解压整个文件夹后，直接双击 HexBox-Lite.exe 即可运行（无需安装 Python）。\n"
         "2. 只读二进制离线快照（snapshot_hn1.bin）：\n"
-        "   - 内置艾欧尼亚 (HN1) 100 万场全图车队 CG + 高场次参照 CDF 重建的 111 万+ 有效活跃玩家离线快照\n"
-        "     及 9 点纯单排官网标尺校准，采用 28 字节定长排序 + mmap 零内存秒查（仅 ~31 MB）。\n"
+        f"   - 内置艾欧尼亚 (HN1) {edges_m:,} 场稀疏对称 Lanczos + 正态隐空间全局车队 CG 重建的\n"
+        f"     {rec_cnt:,} 名有效活跃玩家离线快照（含 {sc_cnt:,} 名正式有分玩家）及 9 点纯单排官网标尺校准，\n"
+        f"     采用 28 字节定长排序 + mmap 零内存秒查（仅 {bin_mb:.1f} MB，单局查分 < 0.5 ms）。\n"
         "   - 首次启动自动创建轻量级本地缓存库，默认关闭后台挂机采集（如需在本机自动滚动更新，点击主界面\n"
         "     「自动日更：关」即可一键开启）。\n"
         "3. 后续极速更新离线快照：\n"
-        "   - 主电脑重建新快照后，执行 python build_portable.py --snapshot-only 导出新的 ~31 MB\n"
+        "   - 主电脑重建新快照后，执行 python build_portable.py --snapshot-only 导出最新只读二进制\n"
         "     snapshot_hn1.bin，直接覆盖本目录同名文件即可零重启/秒级生效。\n"
         "4. 局内浮窗与快捷键：\n"
         "   - 隐藏分面板默认停靠游戏左上角偏下、选牌面板居中偏上，两面板均可按住拖动位置与点 × 关闭且不抢焦点；\n"
@@ -363,6 +366,7 @@ def main() -> None:
     rec_cnt, sc_cnt, edges_m = export_binary_snapshot(src_db, dst_bin, region="HN1", min_games=3)
     bin_mb = os.path.getsize(dst_bin) / (1024 * 1024)
     print(f"      Exported binary snapshot: {bin_mb:.2f} MB | {rec_cnt:,} active records ({sc_cnt:,} scored, from {edges_m:,} edges)")
+    write_readme(bin_mb, rec_cnt, sc_cnt, edges_m)
 
     zip_name = f"HexBox-Lite_{APP_VERSION}_HN1_Portable.zip"
     zip_path = os.path.join(RELEASE_DIR, zip_name)
