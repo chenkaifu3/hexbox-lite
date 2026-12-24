@@ -31,6 +31,23 @@ NORM_CARD_RECTS_16_9: List[Tuple[float, float, float, float]] = [
     (1199 / 1920.0, 433 / 1080.0, 260 / 1920.0, 47 / 1080.0),  # 右卡标题
 ]
 
+# 16:9 「烬奇遇 / 四选一」4 张海克斯卡片标题框归一化比例（偶数张居中对称排布）
+# 主模板中心 22.19% / 40.73% / 59.27% / 77.81%（步距 18.54%），单框放宽至 15.0% x 5.19% 以包容 ±22px 间距偏移且框间留足 >68px 净缝
+NORM_CARD_RECTS_4_16_9: List[Tuple[float, float, float, float]] = [
+    (282 / 1920.0, 428 / 1080.0, 288 / 1920.0, 56 / 1080.0),   # 卡 1 标题
+    (638 / 1920.0, 428 / 1080.0, 288 / 1920.0, 56 / 1080.0),   # 卡 2 标题
+    (994 / 1920.0, 428 / 1080.0, 288 / 1920.0, 56 / 1080.0),   # 卡 3 标题
+    (1350 / 1920.0, 428 / 1080.0, 288 / 1920.0, 56 / 1080.0),  # 卡 4 标题
+]
+
+# 4 张卡紧凑缩放兜底模板（仅在 4 卡主模板部分命中或手动 F9 时启用）
+NORM_CARD_RECTS_4_COMPACT_16_9: List[Tuple[float, float, float, float]] = [
+    (343 / 1920.0, 425 / 1080.0, 266 / 1920.0, 62 / 1080.0),
+    (666 / 1920.0, 425 / 1080.0, 266 / 1920.0, 62 / 1080.0),
+    (988 / 1920.0, 425 / 1080.0, 266 / 1920.0, 62 / 1080.0),
+    (1311 / 1920.0, 425 / 1080.0, 266 / 1920.0, 62 / 1080.0),
+]
+
 _CLEAN_RE = re.compile(r"[\s·•:：!！?？\-—_,.，。'\"“”‘’()（）\[\]]+")
 
 
@@ -53,6 +70,7 @@ class AugmentScanResult:
     slots: List[SlotOcrResult]
     elapsed_ms: float
     window_rect: Optional[Tuple[int, int, int, int]] = None
+    card_count: int = 3
 
 
 class LocalAugmentOcr:
@@ -205,23 +223,34 @@ class LocalAugmentOcr:
             rois.append((rx, ry, rw, rh))
         return rois
 
-    def recognize_from_bgr_frame(
+    def compute_card_rois_4(
+        self, width: int, height: int, compact: bool = False
+    ) -> List[Tuple[int, int, int, int]]:
+        """计算给定游戏画面尺寸下的 4 张海克斯卡片标题框 (x, y, w, h)（适配烬模式四选一）"""
+        eff_w = min(float(width), float(height) * (16.0 / 9.0))
+        x_offset = (float(width) - eff_w) * 0.5
+        tpl = NORM_CARD_RECTS_4_COMPACT_16_9 if compact else NORM_CARD_RECTS_4_16_9
+        rois: List[Tuple[int, int, int, int]] = []
+        for nx, ny, nw, nh in tpl:
+            rx = int(round(x_offset + nx * eff_w))
+            ry = int(round(ny * height))
+            rw = int(round(nw * eff_w))
+            rh = int(round(nh * height))
+            rois.append((rx, ry, rw, rh))
+        return rois
+
+    def _run_rois_ocr(
         self,
         frame_bgr: np.ndarray,
-        window_rect: Optional[Tuple[int, int, int, int]] = None,
-        rois_override: Optional[List[Tuple[int, int, int, int]]] = None,
-    ) -> AugmentScanResult:
-        """从游戏画面（或局部标题条带）BGR 数组裁剪 3 个标题框并识别"""
-        t0 = time.perf_counter()
+        rois: List[Tuple[int, int, int, int]],
+    ) -> Tuple[bool, List[SlotOcrResult], int]:
+        """对一组标题框执行批推理 + 局部 CLAHE 增强补救，返回 (is_offer, slots, unique_valid_count)"""
         h, w = frame_bgr.shape[:2]
-        rois = rois_override if rois_override is not None else self.compute_card_rois(w, h)
-
         crops: List[np.ndarray] = []
         enh_crops: List[np.ndarray] = []
         clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 4))
 
         for rx, ry, rw, rh in rois:
-            # 适度上下微扩 4px 容忍轻微窗口边框偏移
             y1 = max(0, ry - 4)
             y2 = min(h, ry + rh + 4)
             x1 = max(0, rx - 4)
@@ -229,7 +258,6 @@ class LocalAugmentOcr:
             crop = frame_bgr[y1:y2, x1:x2]
             crops.append(crop)
 
-            # 准备灰度高对比增强变体作为兜底
             if crop.size > 0:
                 gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
                 eq = clahe.apply(gray)
@@ -259,7 +287,7 @@ class LocalAugmentOcr:
                 need_rescue_indices.append(i)
 
         # 若有部分卡槽未看清（例如鼠标流光遮挡），对未看清槽位跑一次对比度增强重试
-        if 0 < len(need_rescue_indices) <= 3:
+        if 0 < len(need_rescue_indices) <= len(rois):
             sub_crops = [enh_crops[i] for i in need_rescue_indices]
             r_batch = self._preprocess_batch(sub_crops)
             r_probs = self.session.run(None, {self.input_name: r_batch})[0]
@@ -277,15 +305,81 @@ class LocalAugmentOcr:
                     )
 
         valid_names = [s.matched_name for s in slots if s.matched_name is not None]
-        # 防误触门控: 至少识别出 2 张不重复的有效海克斯卡，才认定当前处于三选一抽卡界面
-        is_offer = len(set(valid_names)) >= 2
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        uniq_cnt = len(set(valid_names))
+        return uniq_cnt >= 2, slots, uniq_cnt
 
+    def recognize_from_bgr_frame(
+        self,
+        frame_bgr: np.ndarray,
+        window_rect: Optional[Tuple[int, int, int, int]] = None,
+        rois_override: Optional[List[Tuple[int, int, int, int]]] = None,
+        rois_4_override: Optional[List[Tuple[int, int, int, int]]] = None,
+        rois_4_compact_override: Optional[List[Tuple[int, int, int, int]]] = None,
+        allow_compact_fallback: bool = False,
+    ) -> AugmentScanResult:
+        """
+        从游戏画面（或局部标题条带）BGR 数组自适应识别海克斯卡片：
+        - 优先识别常规 3 卡布局（95% 对局零额外耗时）；
+        - 若 3 卡未达标，自动检测「烬模式 / 四选一」4 卡布局（含紧凑缩放兜底）。
+        """
+        t0 = time.perf_counter()
+        h, w = frame_bgr.shape[:2]
+        rois_3 = rois_override if rois_override is not None else self.compute_card_rois(w, h)
+        is_offer_3, slots_3, cnt_3 = self._run_rois_ocr(frame_bgr, rois_3)
+        if is_offer_3:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return AugmentScanResult(
+                is_offer_screen=True,
+                slots=slots_3,
+                elapsed_ms=elapsed_ms,
+                window_rect=window_rect,
+                card_count=len(slots_3),
+            )
+
+        # 若外部显式只传了 rois_override 且未传 rois_4_override，按整帧尺寸才回落 4 卡
+        rois_4 = rois_4_override if rois_4_override is not None else (
+            self.compute_card_rois_4(w, h, compact=False) if rois_override is None else None
+        )
+        best_slots, best_cnt, best_offer = slots_3, cnt_3, False
+        if rois_4:
+            is_offer_4, slots_4, cnt_4 = self._run_rois_ocr(frame_bgr, rois_4)
+            if is_offer_4:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                return AugmentScanResult(
+                    is_offer_screen=True,
+                    slots=slots_4,
+                    elapsed_ms=elapsed_ms,
+                    window_rect=window_rect,
+                    card_count=len(slots_4),
+                )
+            if cnt_4 > best_cnt:
+                best_slots, best_cnt = slots_4, cnt_4
+            # 仅在主 4 卡已有疑似命中(>=1张)或手动按 F9 时，追加试一次紧凑 4 卡布局
+            if cnt_4 >= 1 or allow_compact_fallback:
+                rois_4c = rois_4_compact_override if rois_4_compact_override is not None else (
+                    self.compute_card_rois_4(w, h, compact=True) if rois_override is None else None
+                )
+                if rois_4c:
+                    is_offer_4c, slots_4c, cnt_4c = self._run_rois_ocr(frame_bgr, rois_4c)
+                    if is_offer_4c:
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        return AugmentScanResult(
+                            is_offer_screen=True,
+                            slots=slots_4c,
+                            elapsed_ms=elapsed_ms,
+                            window_rect=window_rect,
+                            card_count=len(slots_4c),
+                        )
+                    if cnt_4c > best_cnt:
+                        best_slots, best_cnt = slots_4c, cnt_4c
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return AugmentScanResult(
-            is_offer_screen=is_offer,
-            slots=slots,
+            is_offer_screen=best_offer,
+            slots=best_slots,
             elapsed_ms=elapsed_ms,
             window_rect=window_rect,
+            card_count=len(best_slots),
         )
 
     def recognize_image_file(self, image_path: str) -> AugmentScanResult:
@@ -315,27 +409,34 @@ class LocalAugmentOcr:
             return None
 
     def capture_and_scan_game(self, allow_fullscreen_fallback: bool = False) -> Optional[AugmentScanResult]:
-        """仅截取包含 3 个海克斯标题框的最小横向条带并识别（相比全屏截图减少 >90% 内存分配与拷贝）"""
+        """仅截取包含 3 卡 / 4 卡（烬模式）全部海克斯标题框的最小横向条带并自适应识别"""
         win_info = self.find_lol_game_window()
+        rel_rois_3 = None
+        rel_rois_4 = None
+        rel_rois_4c = None
         if win_info:
             _hwnd, (sx, sy, w, h) = win_info
             rect = (sx, sy, w, h)
-            rois = self.compute_card_rois(w, h)
+            rois_3 = self.compute_card_rois(w, h)
+            rois_4 = self.compute_card_rois_4(w, h, compact=False)
+            rois_4c = self.compute_card_rois_4(w, h, compact=True)
+            all_rois = rois_3 + rois_4 + rois_4c
             pad = 8
-            min_x = max(0, min(r[0] for r in rois) - pad)
-            min_y = max(0, min(r[1] for r in rois) - pad)
-            max_x = min(w, max(r[0] + r[2] for r in rois) + pad)
-            max_y = min(h, max(r[1] + r[3] for r in rois) + pad)
+            min_x = max(0, min(r[0] for r in all_rois) - pad)
+            min_y = max(0, min(r[1] for r in all_rois) - pad)
+            max_x = min(w, max(r[0] + r[2] for r in all_rois) + pad)
+            max_y = min(h, max(r[1] + r[3] for r in all_rois) + pad)
             if max_x > min_x and max_y > min_y:
                 strip_bbox = (sx + min_x, sy + min_y, sx + max_x, sy + max_y)
-                rel_rois = [(r[0] - min_x, r[1] - min_y, r[2], r[3]) for r in rois]
+                rel_rois_3 = [(r[0] - min_x, r[1] - min_y, r[2], r[3]) for r in rois_3]
+                rel_rois_4 = [(r[0] - min_x, r[1] - min_y, r[2], r[3]) for r in rois_4]
+                rel_rois_4c = [(r[0] - min_x, r[1] - min_y, r[2], r[3]) for r in rois_4c]
             else:
                 strip_bbox = (sx, sy, sx + w, sy + h)
-                rel_rois = rois
+                rel_rois_3, rel_rois_4, rel_rois_4c = rois_3, rois_4, rois_4c
         elif allow_fullscreen_fallback:
             strip_bbox = None
             rect = None
-            rel_rois = None
         else:
             return None
 
@@ -345,6 +446,13 @@ class LocalAugmentOcr:
             if rect is None:
                 rect = (0, 0, arr.shape[1], arr.shape[0])
             bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-            return self.recognize_from_bgr_frame(bgr, window_rect=rect, rois_override=rel_rois)
+            return self.recognize_from_bgr_frame(
+                bgr,
+                window_rect=rect,
+                rois_override=rel_rois_3,
+                rois_4_override=rel_rois_4,
+                rois_4_compact_override=rel_rois_4c,
+                allow_compact_fallback=allow_fullscreen_fallback,
+            )
         except Exception:
             return None

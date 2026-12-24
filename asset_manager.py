@@ -298,7 +298,11 @@ class GameAssetManager(QObject):
                 self.ensure_manifest_async()
                 return
             self._inflight.add(tk)
-        self._pool.submit(self._download_worker, category, key)
+        try:
+            self._pool.submit(self._download_worker, category, key)
+        except RuntimeError:
+            with self._lock:
+                self._inflight.discard(tk)
 
     def _download_worker(self, category: str, key: str) -> None:
         tk = (category, key)

@@ -71,6 +71,8 @@ from ocr_watcher import AugmentScanResult, LocalAugmentOcr
 from reco_engine import AugmentRecoEngine, CardEvaluation
 
 
+APP_VERSION = "v2.0"
+
 WM_HOTKEY = 0x0312
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
@@ -81,12 +83,14 @@ HOTKEY_ID_F9 = 8802
 HOTKEY_ID_ALT1 = 8811
 HOTKEY_ID_ALT2 = 8812
 HOTKEY_ID_ALT3 = 8813
+HOTKEY_ID_ALT4 = 8814
 MOD_ALT = 0x0001
 VK_F8 = 0x77
 VK_F9 = 0x78
 VK_1 = 0x31
 VK_2 = 0x32
 VK_3 = 0x33
+VK_4 = 0x34
 VK_LBUTTON = 0x01
 
 # 清理底层引擎理由字符串中的花哨符号，保持极简纯文字阅读感
@@ -268,7 +272,7 @@ class WinHotkeyFilter(QAbstractNativeEventFilter):
                 if wp == HOTKEY_ID_F9:
                     self.on_f9()
                     return True, 0
-                if wp in (HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3):
+                if wp in (HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3, HOTKEY_ID_ALT4):
                     self.on_alt_slot(int(wp - HOTKEY_ID_ALT1))
                     return True, 0
         return False, 0
@@ -928,22 +932,26 @@ class AugmentOverlayWindow(InteractiveHudBase):
 
     def align_above_game_cards(self, phys_win_rect: Optional[Tuple[int, int, int, int]]) -> None:
         """
-        将三张评分卡片的宽度、间距与中心横坐标 1:1 严格对齐游戏内左/中/右三张海克斯卡：
-        - 16:9 基准下游戏三卡中心位于 30.83% / 50.00% / 69.22% (中心距 19.19%)；
-        - 单卡视觉宽 16.50% eff_w、透明卡缝 2.69% eff_w、外包总宽 54.88% eff_w；
-        - 垂直紧贴游戏卡片上缘正上方，绝不遮挡卡面且三张卡一目了然不串位。
+        将评分卡片的宽度、间距与中心横坐标 1:1 自适应对齐下方 3 张（常规）或 4 张（烬模式）海克斯卡：
+        - 3 卡 (16:9)：单卡宽 16.50% eff_w、透明卡缝 2.69% eff_w、外包总宽 54.88% eff_w；
+        - 4 卡 (16:9)：单卡宽 16.20% eff_w、透明卡缝 2.34% eff_w、外包总宽 71.82% eff_w；
+        - 垂直紧贴游戏卡片上缘正上方，绝不遮挡卡面且每张卡上下一一对应不串位。
         """
+        n_cards = max(1, self.cards_layout.count())
+        is_four = n_cards >= 4
+        w_ratio = 0.162 if is_four else 0.165
+        gap_ratio = 0.0234 if is_four else 0.0269
+
         if phys_win_rect:
             lx, ly, lw, lh = phys_to_logical_rect(*phys_win_rect)
             eff_w = min(float(lw), float(lh) * (16.0 / 9.0))
             x_off = (float(lw) - eff_w) * 0.5
-            card_w = max(175, int(round(eff_w * 0.165)))
-            card_gap = max(12, int(round(eff_w * 0.0269)))
-            n_cards = max(1, self.cards_layout.count())
-            hud_w = min(max(560, lw - 40), card_w * n_cards + card_gap * max(0, n_cards - 1))
-            if n_cards == 3:
-                # 若窗口极窄触发 hud_w 限幅，同比微缩间距保对称居中
-                eff_gap = max(10, (hud_w - card_w * 3) // 2) if hud_w < card_w * 3 + card_gap * 2 else card_gap
+            card_w = max(155 if is_four else 175, int(round(eff_w * w_ratio)))
+            card_gap = max(10, int(round(eff_w * gap_ratio)))
+            ideal_w = card_w * n_cards + card_gap * max(0, n_cards - 1)
+            hud_w = min(max(560, lw - 28), ideal_w)
+            if n_cards >= 2 and hud_w < ideal_w:
+                eff_gap = max(8, (hud_w - card_w * n_cards) // (n_cards - 1))
                 self.cards_layout.setSpacing(eff_gap)
             else:
                 self.cards_layout.setSpacing(card_gap)
@@ -954,16 +962,16 @@ class AugmentOverlayWindow(InteractiveHudBase):
                 cx = lx + int(round(x_off + eff_w * 0.5))
                 card_top_y = ly + int(round(lh * 0.248))
                 target_y = max(ly + 6, card_top_y - hud_h - 4)
-                self.move(cx - self.width() // 2, target_y)
+                self.move(max(lx + 6, cx - self.width() // 2), target_y)
         else:
             scr = QApplication.primaryScreen()
             if scr:
                 geo = scr.availableGeometry()
                 eff_w = min(float(geo.width()), float(geo.height()) * (16.0 / 9.0))
-                card_w = max(190, int(round(eff_w * 0.165)))
-                card_gap = max(16, int(round(eff_w * 0.0269)))
+                card_w = max(165 if is_four else 190, int(round(eff_w * w_ratio)))
+                card_gap = max(12, int(round(eff_w * gap_ratio)))
                 self.cards_layout.setSpacing(card_gap)
-                self.setFixedWidth(min(geo.width() - 40, card_w * 3 + card_gap * 2))
+                self.setFixedWidth(min(geo.width() - 32, card_w * n_cards + card_gap * max(0, n_cards - 1)))
                 self.adjustSize()
                 if not self._user_dragged:
                     self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 24)
@@ -992,8 +1000,10 @@ class AugmentOverlayWindow(InteractiveHudBase):
         style_str = f" [{style_tag}]" if style_tag else ""
         lv_str = f"Lv.{live_level} " if live_level else ""
         picked_str = " / ".join(picked_augments) if picked_augments else "无"
+        mode_4_str = " [四选一]" if len(evals) >= 4 else ""
+        keys_str = "/".join(str(i + 1) for i in range(max(3, len(evals))))
         self.header_lbl.setText(
-            f"{hname}{style_str} · {lv_str}第{stage}轮选牌  |  已选：{picked_str}  (Alt+1/2/3)"
+            f"{hname}{style_str} · {lv_str}第{stage}轮{mode_4_str}  |  已选：{picked_str}  (Alt+{keys_str})"
         )
 
         # 顶栏紧凑展示本英雄推荐核心出装真实图标（女神泪三系已合并）
@@ -1749,7 +1759,7 @@ class MainControlWindow(QMainWindow):
         self.lcu = lcu
         self.estimator = estimator
 
-        self.setWindowTitle("HexBox-Lite 海克斯大乱斗助手")
+        self.setWindowTitle(f"HexBox-Lite {APP_VERSION}")
         self._apply_responsive_window_geometry()
 
         self.current_my_hero: Optional[HeroInfo] = None
@@ -1851,6 +1861,7 @@ class MainControlWindow(QMainWindow):
         user32.RegisterHotKey(None, HOTKEY_ID_ALT1, MOD_ALT, VK_1)
         user32.RegisterHotKey(None, HOTKEY_ID_ALT2, MOD_ALT, VK_2)
         user32.RegisterHotKey(None, HOTKEY_ID_ALT3, MOD_ALT, VK_3)
+        user32.RegisterHotKey(None, HOTKEY_ID_ALT4, MOD_ALT, VK_4)
         self._hk_filter = WinHotkeyFilter(
             self.toggle_roster_overlay, self.manual_ocr_scan, self._on_alt_pick_slot
         )
@@ -1860,7 +1871,7 @@ class MainControlWindow(QMainWindow):
 
     def closeEvent(self, event):
         user32 = ctypes.windll.user32
-        for hk_id in (HOTKEY_ID_F8, HOTKEY_ID_F9, HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3):
+        for hk_id in (HOTKEY_ID_F8, HOTKEY_ID_F9, HOTKEY_ID_ALT1, HOTKEY_ID_ALT2, HOTKEY_ID_ALT3, HOTKEY_ID_ALT4):
             user32.UnregisterHotKey(None, hk_id)
         self.ocr_timer.stop()
         self.click_watch_timer.stop()
@@ -1937,8 +1948,16 @@ class MainControlWindow(QMainWindow):
         root.setContentsMargins(18, 15, 18, 15)
         root.setSpacing(13)
 
-        # 1. 顶部客户端状态条
+        # 1. 顶部软件版本标识与客户端状态条
         top_status_row = QHBoxLayout()
+        top_status_row.setSpacing(8)
+        self.app_ver_badge = QLabel(f"HexBox-Lite {APP_VERSION}")
+        self.app_ver_badge.setStyleSheet(
+            "background: rgba(59, 110, 168, 38); color: #93C5FD; border: 1px solid rgba(59, 110, 168, 115); "
+            "border-radius: 4px; padding: 1px 7px; font-size: 8.6pt; font-weight: bold;"
+        )
+        top_status_row.addWidget(self.app_ver_badge)
+
         self.lcu_status_lbl = QLabel("未连接客户端")
         self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #8B949E;")
         top_status_row.addWidget(self.lcu_status_lbl, 1)
@@ -2340,12 +2359,22 @@ class MainControlWindow(QMainWindow):
             eff_w = min(float(ww), float(wh) * (16.0 / 9.0))
             x_off = (float(ww) - eff_w) * 0.5
             norm_x = (cx - wx - x_off) / max(1.0, eff_w)
-            if 0.19 <= norm_x < 0.405:
-                self._pending_clicked_slot = 0
-            elif 0.405 <= norm_x < 0.595:
-                self._pending_clicked_slot = 1
-            elif 0.595 <= norm_x <= 0.81:
-                self._pending_clicked_slot = 2
+            if len(self._active_offer_names) >= 4:
+                if 0.12 <= norm_x < 0.315:
+                    self._pending_clicked_slot = 0
+                elif 0.315 <= norm_x < 0.500:
+                    self._pending_clicked_slot = 1
+                elif 0.500 <= norm_x < 0.685:
+                    self._pending_clicked_slot = 2
+                elif 0.685 <= norm_x <= 0.88:
+                    self._pending_clicked_slot = 3
+            else:
+                if 0.19 <= norm_x < 0.405:
+                    self._pending_clicked_slot = 0
+                elif 0.405 <= norm_x < 0.595:
+                    self._pending_clicked_slot = 1
+                elif 0.595 <= norm_x <= 0.81:
+                    self._pending_clicked_slot = 2
         except Exception:
             pass
 
@@ -3533,10 +3562,11 @@ class MainControlWindow(QMainWindow):
                 return
             sig = "|".join(names)
             if sig != self._last_ocr_sig:
-                # 区分单卡刷新 (Reroll) 与选牌：若与上一帧有 2 张卡相同、仅 1 张变动，说明玩家点了刷新而非选卡
+                # 区分单卡刷新 (Reroll) 与选牌：3 卡剩 2 张同、4 卡剩 3 张同即为单卡刷新
                 prev_set = {x for x in self._active_offer_names if x and x != "未识别"}
                 overlap = len(prev_set & new_set)
-                if overlap >= 2:
+                reroll_thr = max(2, len(new_set) - 1)
+                if overlap >= reroll_thr:
                     # 明确属于单卡刷新，清空待确认点击槽位防误记
                     self._pending_clicked_slot = None
                 self._dismissed_offer_names.clear()

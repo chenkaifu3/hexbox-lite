@@ -1624,6 +1624,59 @@ def run_tests() -> None:
             f"   PASS: v2.0.2精简UI与双方组队标识(短版本={_fmt_short_patch(store.game_version)} | "
             f"左卡组队段=三排/单排 | 右表蓝={blue_labels[:3]} 红={red_labels[:4]})"
         )
+
+        # 17) v2.0 软件大版本号 + 烬模式 4 张选牌真实 ONNX OCR 端到端识别与 4 卡 HUD/Alt+4 验证
+        from PIL import Image, ImageDraw, ImageFont
+        import cv2
+        from overlay_ui import APP_VERSION
+        assert APP_VERSION == "v2.0" and APP_VERSION in win.windowTitle()
+        assert hasattr(win, "app_ver_badge") and APP_VERSION in win.app_ver_badge.text()
+
+        rois_4 = ocr.compute_card_rois_4(1920, 1080)
+        assert len(rois_4) == 4 and all(rois_4[i][0] + rois_4[i][2] < rois_4[i + 1][0] for i in range(3)), (
+            f"4卡ROI存在重叠: {rois_4}"
+        )
+        # 合成 1920x1080 烬模式 4 张卡标题画面（故意按等宽 368px 步距绘制在 408/776/1144/1512 中心，验证 ±22px 横向容错）
+        syn_img = Image.new("RGB", (1920, 1080), (14, 18, 26))
+        draw = ImageDraw.Draw(syn_img)
+        font_path = r"C:\Windows\Fonts\msyhbd.ttc"
+        if not os.path.exists(font_path):
+            font_path = r"C:\Windows\Fonts\msyh.ttc"
+        fnt = ImageFont.truetype(font_path, 26)
+        four_names = ["炼狱导管", "量子计算", "双刀流", "台风"]
+        four_centers = [408, 776, 1144, 1512]
+        for cx_4, txt_4 in zip(four_centers, four_names):
+            draw.rectangle([cx_4 - 140, 426, cx_4 + 140, 482], fill=(22, 28, 42))
+            bbox = draw.textbbox((0, 0), txt_4, font=fnt)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            draw.text((cx_4 - tw // 2, 454 - th // 2 - 2), txt_4, fill=(242, 245, 250), font=fnt)
+        bgr_4 = cv2.cvtColor(np.array(syn_img), cv2.COLOR_RGB2BGR)
+        scan_4 = ocr.recognize_from_bgr_frame(bgr_4, window_rect=(0, 0, 1920, 1080))
+        assert scan_4.is_offer_screen and scan_4.card_count == 4 and len(scan_4.slots) == 4, (
+            f"烬模式4卡真实OCR未识别: {scan_4}"
+        )
+        matched_4 = [s.matched_name for s in scan_4.slots]
+        assert matched_4 == four_names, f"4卡OCR匹配结果偏差: got={matched_4} vs want={four_names}"
+
+        # 验证 4 卡推荐评估、4 卡 HUD 渲染与 Alt+4 选牌快捷键
+        evals_4 = reco_t.evaluate_cards(matched_4, my_hero=mf, stage=2)
+        assert len(evals_4) == 4
+        win._active_offer_names = list(matched_4)
+        win.augment_overlay.update_evaluations(
+            evals_4, my_hero=mf, picked_augments=[], stage=2, phys_win_rect=(0, 0, 1920, 1080)
+        )
+        assert win.augment_overlay.cards_layout.count() == 4
+        assert "[四选一]" in win.augment_overlay.header_lbl.text()
+        assert "Alt+1/2/3/4" in win.augment_overlay.header_lbl.text()
+        win._clear_picked_augments()
+        win._active_offer_names = list(matched_4)
+        win._on_alt_pick_slot(3)
+        assert win.picked_augments == ["台风"], f"Alt+4 选牌未记录第4张卡: {win.picked_augments}"
+        print(
+            f"   PASS: v2.0版本号与烬模式4卡全链路(真实PP-OCRv5 4/4命中={matched_4} {scan_4.elapsed_ms}ms | "
+            f"4卡HUD宽度={win.augment_overlay.width()}px | Alt+4选牌OK)"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

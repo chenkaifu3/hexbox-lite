@@ -23,7 +23,7 @@ import time
 import zipfile
 
 
-APP_VERSION = "v1.9.8"
+APP_VERSION = "v2.0"
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 HEXBOX_SRC = r"D:\HexBox"
 DIST_DIR = os.path.join(ROOT_DIR, "dist", "HexBox-Lite")
