@@ -350,14 +350,15 @@ class Hn1HexCrawler:
                 self._status.session_added_edges = 0
                 self._status.session_crawled = 0
                 self._status.message = (
-                    f"正在初始化艾欧尼亚日更保鲜队列 (目标 +{self._goal_edges:,} 场)..."
+                    f"初始化日更队列 (目标+{self._goal_edges:,}场)..."
                     if self._goal_edges > 0
-                    else "正在初始化艾欧尼亚海斗超图池..."
+                    else "初始化队列中..."
                 )
+                snap = CrawlerStatus(**self._status.__dict__)
                 t = threading.Thread(target=self._run_loop, name="Hn1HexCrawler", daemon=True)
                 self._thread = t
                 t.start()
-        if t_alive and self.on_status:
+        if self.on_status:
             try:
                 self.on_status(snap)
             except Exception:
@@ -399,16 +400,23 @@ class Hn1HexCrawler:
         try:
             migrated = self.cache_db.migrate_legacy_games_to_hyperedges(self.region)
             pruned = self.cache_db.prune_expired_hyperedges(self.region, cutoff_ms)
-            total_e, init_deg = self.cache_db.count_recent_hyperedges_and_degrees(self.region, cutoff_ms)
+
+            def _on_init_prog(scanned: int) -> None:
+                self._emit_status(f"初始化索引 {scanned / 10000:.0f}万场...")
+
+            total_e, init_deg = self.cache_db.count_recent_hyperedges_and_degrees(
+                self.region, cutoff_ms, on_progress=_on_init_prog
+            )
+            self._emit_status(f"构建抽样桶 ({total_e / 10000:.1f}万场)...")
             rec_crawled = self.cache_db.get_recently_crawled(self.region, _RECRAWL_SEC)
             frontier.load_baseline(total_e, init_deg, rec_crawled, len(rec_crawled))
             init_deg.clear()
             rec_crawled.clear()
-            init_msg = "采集中（O(1) 增量均衡抽样）"
+            init_msg = "采集中..."
             if migrated > 0:
-                init_msg = f"已迁移历史海斗 {migrated} 场，开始采集中"
+                init_msg = f"已迁移 {migrated} 场，采集中"
             elif pruned > 0:
-                init_msg = f"已清理过期 {pruned} 场，开始采集中"
+                init_msg = f"清理过期 {pruned} 场，采集中"
             self._emit_status(init_msg, frontier=frontier)
         except Exception as e:
             self._emit_status(f"初始化异常: {e}")
@@ -416,6 +424,8 @@ class Hn1HexCrawler:
         seed_queue: List[str] = []
         since_last_refresh = 0
         since_last_prune = 0
+        session_patch_added = 0
+        last_emit_ts = time.monotonic()
         backoff_steps = [5.0, 15.0, 30.0]
         backoff_idx = 0
 
@@ -533,11 +543,15 @@ class Hn1HexCrawler:
                     frontier.add_edge(members)
             # 零额外请求三合一旁路沉淀国服当季补丁「英雄+成装+海克斯」真实胜率
             # 表内自带 (region, game_id) 主键去重，送入本批全部有效局可显著加快新补丁样本累积
+            patch_added_batch = 0
             if gid_to_game:
                 try:
-                    self.cache_db.accumulate_meta_stats_batch(self.region, list(gid_to_game.values()))
+                    patch_added_batch = int(
+                        self.cache_db.accumulate_meta_stats_batch(self.region, list(gid_to_game.values())) or 0
+                    )
                 except Exception:
-                    pass
+                    patch_added_batch = 0
+            session_patch_added += patch_added_batch
             if crawled_marks:
                 new_crawled_cnt = self.cache_db.mark_crawled_players(self.region, crawled_marks)
                 frontier.crawled_players += new_crawled_cnt
@@ -596,12 +610,15 @@ class Hn1HexCrawler:
                 elif del_edges > 0:
                     frontier.total_edges = max(0, frontier.total_edges - del_edges)
 
-            if since_last_refresh >= 20 or (self._status.session_crawled % 6 == 0):
+            now_emit = time.monotonic()
+            if since_last_refresh >= 10 or (now_emit - last_emit_ts) >= 2.0:
                 since_last_refresh = 0
+                last_emit_ts = now_emit
                 goal_txt = f"/{self._goal_edges:,}" if self._goal_edges > 0 else ""
                 prefix = "日更" if self._auto_mode else "采集"
+                patch_part = f" · 补丁+{session_patch_added:,}" if session_patch_added > 0 else ""
                 self._emit_status(
-                    f"{prefix} +{self._status.session_added_edges:,}{goal_txt}场 ({self._status.session_crawled}人)",
+                    f"{prefix} +{self._status.session_added_edges:,}{goal_txt}场{patch_part} ({self._status.session_crawled}人)",
                     frontier=frontier,
                 )
 

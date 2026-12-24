@@ -1322,12 +1322,17 @@ class HaidouCacheDB:
             conn.close()
 
     def count_recent_hyperedges_and_degrees(
-        self, region: str, cutoff_ms: int, batch_size: int = 5000
+        self,
+        region: str,
+        cutoff_ms: int,
+        batch_size: int = 5000,
+        on_progress=None,
     ) -> Tuple[int, Counter]:
-        """独立只读连接流式统计近 30 天全部海克斯大乱斗场次与每位玩家的出现度数（不持主锁）"""
+        """独立只读连接流式统计近 30 天全部海克斯大乱斗场次与每位玩家的出现度数（不持主锁，支持进度回调）"""
         reg = (region or "HN1").upper()
         deg: Counter = Counter()
         total = 0
+        next_cb = 200_000
         conn = self._open_readonly_conn()
         try:
             cur = conn.execute(
@@ -1348,6 +1353,12 @@ class HaidouCacheDB:
                     total += 1
                     for pu in parts:
                         deg[pu] += 1
+                if on_progress is not None and total >= next_cb:
+                    next_cb = total + 200_000
+                    try:
+                        on_progress(total)
+                    except Exception:
+                        pass
         finally:
             conn.close()
         return total, deg

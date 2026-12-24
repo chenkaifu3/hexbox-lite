@@ -1792,6 +1792,8 @@ class MainControlWindow(QMainWindow):
         self._ui_snap_meta_ts: float = 0.0
         self._ui_patch_prog_cache: Optional[dict] = None
         self._ui_patch_prog_ts: float = 0.0
+        self._ui_last_known_edges: int = 0
+        self._ui_last_known_active: int = 0
         self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
@@ -2508,9 +2510,15 @@ class MainControlWindow(QMainWindow):
             phase=phase,
         )
         tail = extra_msg if extra_msg else daily_badge
+        tot_e = int(st.get("total_edges") or 0)
+        act_p = int(st.get("active_players_ge3") or 0)
+        if tot_e > 0:
+            self._ui_last_known_edges = tot_e
+        if act_p > 0:
+            self._ui_last_known_active = act_p
         line, tip = self._format_pool_summary_and_tip(
-            int(st.get("total_edges") or 0),
-            int(st.get("active_players_ge3") or 0),
+            tot_e,
+            act_p,
             meta,
             tail,
             force_patch=force_meta,
@@ -2626,9 +2634,15 @@ class MainControlWindow(QMainWindow):
         else:
             self.btn_crawl.setText("开始采集")
         meta = self._get_ui_snap_meta()
+        tot_e = int(st.total_edges or 0) or self._ui_last_known_edges
+        act_p = int(st.active_players_ge3 or 0) or self._ui_last_known_active
+        if st.total_edges > 0:
+            self._ui_last_known_edges = int(st.total_edges)
+        if st.active_players_ge3 > 0:
+            self._ui_last_known_active = int(st.active_players_ge3)
         line, tip = self._format_pool_summary_and_tip(
-            int(st.total_edges or 0),
-            int(st.active_players_ge3 or 0),
+            tot_e,
+            act_p,
             meta,
             st.message,
         )
