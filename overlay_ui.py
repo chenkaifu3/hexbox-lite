@@ -2211,11 +2211,11 @@ class MainControlWindow(QMainWindow):
         self.lbl_team_avg.setTextFormat(Qt.RichText)
         tb_lay.addWidget(self.lbl_team_avg, 1)
 
-        self.btn_reeval_match = QPushButton("重算本局")
+        self.btn_reeval_match = QPushButton("补全本局")
         self.btn_reeval_match.setObjectName("CompactBtn")
         self.btn_reeval_match.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_reeval_match.setEnabled(False)
-        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗，联立反解车队并升级低样本分（约 2~3 秒）")
+        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗：精准补齐双方车队并估算未入快照新面孔（不覆写稳定全局快照）")
         self.btn_reeval_match.clicked.connect(self._on_reeval_match_clicked)
         tb_lay.addWidget(self.btn_reeval_match)
         rw_lay.addWidget(self.team_banner)
@@ -2893,7 +2893,7 @@ class MainControlWindow(QMainWindow):
         )
         lay.addWidget(QLabel(
             "输入 2~5 个在 hexdata.com.cn 官网查到的艾欧尼亚(HN1)玩家名与海斗分，每行一条。\n"
-            "格式：游戏名#编号 2350（或 玩家名 2350，绝不使用任何排位段位分）。\n" + st_txt
+            "注：当本区已采集达数百万场时，纯无监督全员等权原生分已自然对齐（建议保持未校准免受日内波动干扰）。\n" + st_txt
         ))
 
         editor = QPlainTextEdit()
@@ -3211,7 +3211,7 @@ class MainControlWindow(QMainWindow):
 
     def _on_match_reeval_done(self, idx: int, updated_rec: AnalyzedMatchRecord) -> None:
         self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("重算本局")
+        self.btn_reeval_match.setText("补全本局")
         if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
             return
         self.current_analysis.matches[idx] = updated_rec
@@ -3224,7 +3224,7 @@ class MainControlWindow(QMainWindow):
 
     def _on_match_reeval_failed(self, err: str) -> None:
         self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("重算本局")
+        self.btn_reeval_match.setText("补全本局")
         self._refresh_pool_status_label(err)
 
     def _on_match_selected(self, idx: int) -> None:

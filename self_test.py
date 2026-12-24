@@ -425,7 +425,7 @@ def run_tests() -> None:
     except Exception:
         pass
 
-    # (g) Nyström 阻尼 1/λ2 补偿验证：λ2=0.80 时高分新面孔投影坐标应比 λ2=1.0 更远离均值 0
+    # (g) 净化版 Nyström 投影校验：已移除违背高斯化/CG 坐标前提的 1/λ2 强制拉伸，不同 λ2 下同批锚点投影严格一致
     fake_axes = {f"p_{70+i:02d}": 1.5 for i in range(10)}
     fake_sorted = np.linspace(-2.5, 2.5, 500)
     proj_games = []
@@ -438,13 +438,13 @@ def run_tests() -> None:
         proj_games.append(gg)
     sc_lam1 = est._nystrom_project_player("HN1", "p_nys", proj_games, fake_axes, fake_sorted, {"lambda2": 1.0, "total_edges": 5000})
     sc_lam08 = est._nystrom_project_player("HN1", "p_nys", proj_games, fake_axes, fake_sorted, {"lambda2": 0.80, "total_edges": 5000})
-    assert sc_lam08.mmr is not None and sc_lam1.mmr is not None and sc_lam08.mmr > sc_lam1.mmr, (
-        f"Nyström 1/λ2 阻尼补偿未生效: lam0.8={sc_lam08.mmr}, lam1.0={sc_lam1.mmr}"
+    assert sc_lam08.mmr is not None and sc_lam1.mmr is not None and sc_lam08.mmr == sc_lam1.mmr, (
+        f"净化版 Nyström 不应再做过期 1/λ2 拉伸: lam0.8={sc_lam08.mmr}, lam1.0={sc_lam1.mmr}"
     )
 
     print(
         f"   PASS: WAL无锁并发 | 复采不虚增 | 严格2-Core与scipy LCC | 5折缺席不跳0({e3_snap['mmr']}) | "
-        f"Nyström补偿({sc_lam1.mmr}->{sc_lam08.mmr}) | 起步({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
+        f"净化Nyström无拉伸({sc_lam1.mmr}) | 起步({e_hi:.0%}/{e_mid:.0%}/{e_lo:.0%}) | 长跑({l_hi:.0%}/{l_mid:.0%}/{l_lo:.0%})"
     )
 
     print("5. [v1.4 Sample Tier (837 / 3,347), Scheme A Official Calibration & Live-Proj Upgrade Check]")
@@ -631,6 +631,11 @@ def run_tests() -> None:
     s_sup_no = est._calc_single_hex_score(ashe.id, 15.0, 1, 3, 18, 9000, 14000, 3000, kp=0.75, shielded=0, cc_time=0)
     s_sup_yes = est._calc_single_hex_score(ashe.id, 15.0, 1, 3, 18, 9000, 14000, 3000, kp=0.75, shielded=10000, cc_time=55)
     assert s_sup_yes > s_sup_no + 5.0, f"护盾/控制时长未纳入辅助评估: yes={s_sup_yes}, no={s_sup_no}"
+    # 校验新版防骗分单局评分：ADC 靠高吸血回血绝不能骗出 85+ 虚高主分
+    s_adc_vamp = est._calc_single_hex_score(
+        ashe.id, 15.0, 8, 10, 14, 18000, 20000, 15000, kp=0.65, dmg_share=0.14, tkn_share=0.15, win=False
+    )
+    assert s_adc_vamp < 66.0, f"低伤占 ADC 不应靠吸血回血骗出高分: {s_adc_vamp}"
     # (5) 稳健校准斜率限幅 [0.70, 1.35] 与离群点抗干扰
     try:
         cal_rob = est.save_calibration_anchors("HN1", [
@@ -815,6 +820,7 @@ def run_tests() -> None:
             nys_axes[f"hi_{i}_{j}"] = 1.5
 
     mid_mmr_ref = est._axis_val_to_mmr(nys_sorted, 0.0)
+    # 校验净化版 Nyström：同车队好友权重=0（绝不直接照搬大神分，也不做易爆炸的 k 倍单步减法外推），稳定贴近同局非车队水位
     boosted_games = [
         _mk_5v5_game(
             91000 + i,
@@ -823,20 +829,10 @@ def run_tests() -> None:
         )
         for i in range(6)
     ]
-    booster_games = [
-        _mk_5v5_game(
-            92000 + i,
-            ["p_hi_new", "low_mate", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2"],
-            [f"opp_lo_{i}_{j}" for j in range(5)],
-        )
-        for i in range(6)
-    ]
     sc_boosted = est._nystrom_project_player("HN1", "p_low_new", boosted_games, nys_axes, nys_sorted, {"lambda2": 1.0})
-    sc_booster = est._nystrom_project_player("HN1", "p_hi_new", booster_games, nys_axes, nys_sorted, {"lambda2": 1.0})
-    assert sc_boosted.mmr is not None and sc_booster.mmr is not None
-    assert sc_boosted.mmr < mid_mmr_ref - 80, f"低分抱大神新面孔未被队均解耦拉低: {sc_boosted.mmr} vs mid={mid_mmr_ref}"
-    assert sc_booster.mmr > mid_mmr_ref + 80, f"高分带低分友新面孔未被队均解耦拉高: {sc_booster.mmr} vs mid={mid_mmr_ref}"
-    assert sc_booster.mmr - sc_boosted.mmr > 180, f"带妹与抱大腿双向拆解幅度不足: {sc_booster.mmr} vs {sc_boosted.mmr}"
+    assert sc_boosted.mmr is not None and abs(sc_boosted.mmr - mid_mmr_ref) <= 120, (
+        f"净化版 Nyström 应剔除同车队大神锚点并稳健贴近同局路人/对手水位: {sc_boosted.mmr} vs mid={mid_mmr_ref}"
+    )
 
     # 校验 1/k 单局加权：3场高分单排(w=1.0) + 3场低分五黑(w=0.2) 应显著偏向单排高分
     mix_games = [
@@ -876,13 +872,14 @@ def run_tests() -> None:
     pm_clash, _, _ = est._find_frequent_allies("p_clash", clash_games, min_coplay=3, min_same_ratio=0.85)
     assert "stranger_x" not in pm_clash, f"同队3/对面3偶遇路人被误判为开黑: {pm_clash}"
     print(
-        f"   PASS: Nyström 组队对齐 | 抱大腿拆解={sc_boosted.mmr} (<{mid_mmr_ref}) | "
-        f"带妹拆解={sc_booster.mmr} (>{mid_mmr_ref}) | 1/k混合加权={sc_mix.mmr} | 撞车防误判OK"
+        f"   PASS: 净化版 Nyström | 同车队权重=0({sc_boosted.mmr}≈{mid_mmr_ref}) | "
+        f"1/k混合加权={sc_mix.mmr} | 撞车防误判OK"
     )
 
-    # 校验 v1.8.1 快照老玩家 (games_count>=15) 新打 >=5 场海斗自动增量实时刷新 + <5 场保持冻结不变
+    # 校验纯无监督稳定快照护栏：新鲜快照老玩家 (games_count>=8) 严守全局 CG 解不被新打 5 场降级覆写；超期 >=7 天快照才允许刷新
     snap_built_s = int(time.time()) - 3600
-    fake_meta_inc = {"region": "HN1", "built_at": snap_built_s, "total_edges": 10000, "lambda2": 0.94}
+    fake_meta_fresh = {"region": "HN1", "built_at": snap_built_s, "total_edges": 10000, "lambda2": 0.94}
+    fake_meta_stale = {"region": "HN1", "built_at": int(time.time()) - 8 * 86400, "total_edges": 10000, "lambda2": 0.94}
     with cache_db._lock:
         cache_db._conn.execute(
             """
@@ -893,27 +890,19 @@ def run_tests() -> None:
             ("HN1", "p_vet_inc", 0.0, 1367, 1300, 1430, "较充足", 25, snap_built_s),
         )
         cache_db._conn.commit()
-    old_ts_ms = (snap_built_s - 7200) * 1000
     new_ts_ms = (snap_built_s + 1800) * 1000
-    vet_games_few_new = []
-    for i in range(4):
+    vet_games_5new = []
+    for i in range(5):
         gg = _mk_5v5_game(95000 + i, ["p_vet_inc", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"], [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"])
         gg["gameCreation"] = new_ts_ms + i * 1000
-        vet_games_few_new.append(gg)
-    for i in range(2):
-        gg = _mk_5v5_game(95100 + i, ["p_vet_inc", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"], [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"])
-        gg["gameCreation"] = old_ts_ms + i * 1000
-        vet_games_few_new.append(gg)
-    sc_vet_stay = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_few_new, fake_meta_inc, nys_axes, nys_sorted)
-    assert sc_vet_stay.mmr == 1367, f"仅新打4场时老玩家不应跳过冻结快照: {sc_vet_stay}"
+        vet_games_5new.append(gg)
+    sc_vet_stay = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_fresh, nys_axes, nys_sorted)
+    assert sc_vet_stay.mmr == 1367, f"新鲜全局快照老玩家不应被单人投影降级覆写: {sc_vet_stay}"
 
-    gg5 = _mk_5v5_game(95005, ["p_vet_inc", "hi_4_0", "hi_4_1", "hi_4_2", "hi_4_3"], ["hi_4_4", "hi_4_5", "hi_4_6", "hi_4_7", "hi_4_8"])
-    gg5["gameCreation"] = new_ts_ms + 5000
-    vet_games_5new = vet_games_few_new + [gg5]
-    sc_vet_upd = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_inc, nys_axes, nys_sorted)
-    assert sc_vet_upd.mmr is not None and sc_vet_upd.mmr > 1800, f"新打>=5场未触发实时增量刷新: {sc_vet_upd}"
-    assert "新局实时刷新" in sc_vet_upd.source_text, f"来源说明未标注增量刷新: {sc_vet_upd.source_text}"
-    print(f"   PASS: 快照老玩家增量刷新 | +4场保持冻结({sc_vet_stay.mmr}) -> +5场自动实时刷新({sc_vet_upd.mmr})")
+    sc_vet_stale = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_stale, nys_axes, nys_sorted)
+    assert sc_vet_stale.mmr is not None and sc_vet_stale.mmr > 1800, f"超期>=7天快照未触发实时刷新: {sc_vet_stale}"
+    assert "新局实时刷新" in sc_vet_stale.source_text
+    print(f"   PASS: 全局快照防降级护栏 | 新鲜快照+5场严守全局解({sc_vet_stay.mmr}) -> 超期7天才刷新({sc_vet_stale.mmr})")
 
     print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
@@ -1231,187 +1220,79 @@ def run_tests() -> None:
         finally:
             shutil.rmtree(bin_dir, ignore_errors=True)
 
-        # 8) v1.9.4 隐空间局部车队联立求解器：0单排三组合精确反解 & 100%死绑防秩亏爆飞
-        from mmr_estimator import solve_local_party_joint_z, score_to_latent_z, latent_z_to_score
-
-        z_cai = score_to_latent_z(3481)
-        z_xiao = score_to_latent_z(1866)
-        z_ying = score_to_latent_z(1675)
-        az_syn = {}
-        syn_games = []
-        gid_s = 1000
-        for party, z_mean, cnt in [
-            (["p_cai", "p_xiao"], (z_cai + z_xiao) / 2.0, 20),
-            (["p_cai", "p_xiao", "p_ying"], (z_cai + z_xiao + z_ying) / 3.0, 22),
-            (["p_cai", "p_ying"], (z_cai + z_ying) / 2.0, 12),
-        ]:
-            for _ in range(cnt):
-                opps = [f"o_{gid_s}_{j}" for j in range(5)]
-                pubs = [f"pb_{gid_s}_{j}" for j in range(5 - len(party))]
-                for u in opps + pubs:
-                    az_syn[u] = z_mean
-                syn_games.append((gid_s, list(party) + pubs, opps))
-                gid_s += 1
-
-        sol3 = solve_local_party_joint_z(["p_cai", "p_xiao", "p_ying"], syn_games, az_syn, lam_prior=0.25)
-        sc_cai = latent_z_to_score(sol3["p_cai"][0])
-        sc_xiao = latent_z_to_score(sol3["p_xiao"][0])
-        sc_ying = latent_z_to_score(sol3["p_ying"][0])
-        assert sc_cai > 2920 and sc_xiao < 2120 and sc_ying < 1920 and (sc_cai - sc_xiao) >= 800, (
-            f"0单排三组合局部联立未能拆开分差: cai={sc_cai:.0f}, xiao={sc_xiao:.0f}, ying={sc_ying:.0f}"
-        )
-
-        # 极端 100% 死绑铁双排（秩亏）防爆飞：两人必须稳稳收敛在均值附近（~2560），差值 < 5 分
-        lock_games = syn_games[:20]  # 仅含 (p_cai, p_xiao) 双排，无任何第三组合
-        sol_lock = solve_local_party_joint_z(["p_cai", "p_xiao"], lock_games, az_syn, lam_prior=0.25)
-        sc_l1 = latent_z_to_score(sol_lock["p_cai"][0])
-        sc_l2 = latent_z_to_score(sol_lock["p_xiao"][0])
-        assert abs(sc_l1 - sc_l2) < 5 and 2450 < sc_l1 < 2700, f"死绑铁双排防秩亏爆飞失败: {sc_l1:.0f} vs {sc_l2:.0f}"
-        print(
-            f"   PASS: 隐空间局部车队联立(0单排三组合反解 蔡={sc_cai:.0f}/霄={sc_xiao:.0f}/影={sc_ying:.0f}) | "
-            f"100%死绑秩亏稳在均值({sc_l1:.0f}/{sc_l2:.0f})"
-        )
-
-        # 9) v1.9.5 肝帝车队 30 天对称扩窗测试：前 40 场挤在近 5 天全是死绑双排，自动扩拉 160 场捞回 15 天前单排拆分局
+        # 8) 精简版「补全本局」端到端校验：不覆写稳定全局快照老玩家(games>=8)，仅补全未入快照新面孔并精准标注双方车队
+        from mmr_estimator import AnalyzedMatchRecord, MatchParticipantRow, ScaleCalibration
         now_ms_e = int(time.time() * 1000)
-        recent_40 = []
-        mid_pool = [f"o_mid_{i}" for i in range(1, 25)]
-        hi_pool = [f"o_hi_{i}" for i in range(1, 25)]
-        for idx_r in range(40):
-            rot = [(idx_r * 3 + j) % len(mid_pool) for j in range(8)]
+        mid_pool = [f"o_mid_{i}" for i in range(1, 15)]
+        hi_pool = [f"o_hi_{i}" for i in range(1, 15)]
+        newcomer_games = []
+        for idx_r in range(12):
+            rot = [(idx_r * 2 + j) % len(hi_pool) for j in range(8)]
             g_r = _mk_5v5_game(
                 991000 + idx_r,
-                ["p_grinder_a", "p_grinder_b", mid_pool[rot[0]], mid_pool[rot[1]], mid_pool[rot[2]]],
-                [mid_pool[rot[3]], mid_pool[rot[4]], mid_pool[rot[5]], mid_pool[rot[6]], mid_pool[rot[7]]],
+                ["p_newbie_a", "o_mid_1", hi_pool[rot[0]], hi_pool[rot[1]], hi_pool[rot[2]]],
+                [hi_pool[rot[3]], hi_pool[rot[4]], hi_pool[rot[5]], hi_pool[rot[6]], hi_pool[rot[7]]],
             )
-            g_r["gameCreation"] = now_ms_e - (idx_r + 1) * 3600 * 1000  # 全部在近 2 天内
-            recent_40.append(g_r)
-        older_25_a = []
-        for idx_o in range(25):
-            rot = [(idx_o * 3 + j) % len(hi_pool) for j in range(9)]
-            g_o = _mk_5v5_game(
-                992000 + idx_o,
-                ["p_grinder_a", hi_pool[rot[0]], hi_pool[rot[1]], hi_pool[rot[2]], hi_pool[rot[3]]],
-                [hi_pool[rot[4]], hi_pool[rot[5]], hi_pool[rot[6]], hi_pool[rot[7]], hi_pool[rot[8]]],
-            )
-            g_o["gameCreation"] = now_ms_e - (15 * 86400 + idx_o * 3600) * 1000  # 15 天前大神单排局
-            older_25_a.append(g_o)
+            g_r["gameCreation"] = now_ms_e - (idx_r + 1) * 3600 * 1000
+            newcomer_games.append(g_r)
 
-        with daily_db._lock:
-            snap_seed_rows = (
-                [(u, 0.0, 2200, 2100, 2300, "较充足", 30) for u in mid_pool]
-                + [(u, 1.5, 3300, 3200, 3400, "较充足", 30) for u in hi_pool]
-            )
-            for pu_s, ax_s, m_s, lo_s, hi_s, cf_s, g_s in snap_seed_rows:
-                daily_db._conn.execute(
-                    "INSERT OR REPLACE INTO spectral_snapshot_v1 (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ("HN1", pu_s, ax_s, m_s, lo_s, hi_s, cf_s, g_s, int(time.time())),
-                )
-            daily_db._conn.commit()
+        daily_db.save_spectral_snapshot(
+            "HN1",
+            {
+                "region": "HN1", "built_at": int(time.time()), "total_edges": 5000, "total_players": 100,
+                "scored_players": 28, "lambda2": 0.94, "win_t_stat": 40.0, "lcc_ratio": 1.0,
+                "axis_agreement": 0.996, "sorted_axes": np.linspace(-2.0, 2.0, 200).tolist(),
+            },
+            [(u, 0.0, 1400, 1300, 1500, "较充足", 30) for u in mid_pool]
+            + [(u, 1.5, 2400, 2300, 2500, "较充足", 30) for u in hi_pool],
+        )
 
-        exp_calls = []
-
-        def _fake_hist_expand(pu, count=60, enrich_details=0):
-            exp_calls.append((pu, count))
-            if pu == "p_grinder_a":
-                return recent_40 + older_25_a if count >= 120 else recent_40
-            if pu == "p_grinder_b":
-                return recent_40
+        def _fake_hist_clean(pu, count=40, enrich_details=0):
+            if pu in ("p_newbie_a", "o_mid_1"):
+                return newcomer_games
             return []
 
         mock_lcu_exp = MagicMock()
         mock_lcu_exp.cache_db = daily_db
         mock_lcu_exp.get_active_region = MagicMock(return_value="HN1")
-        mock_lcu_exp.get_match_history = MagicMock(side_effect=_fake_hist_expand)
+        mock_lcu_exp.get_match_history = MagicMock(side_effect=_fake_hist_clean)
         est_exp = MmrEstimator(store, mock_lcu_exp)
-        est_exp._calib_cache["HN1"] = est._calib_cache.get("HN1") or est.get_scale_calibration("HN1")
-        from mmr_estimator import ScaleCalibration
         est_exp._calib_cache["HN1"] = ScaleCalibration(anchors=[], slope=1.0, intercept=0.0, matched_count=0, active=False)
 
-        res_exp = est_exp._try_solve_party_joint_live(
-            "HN1", "p_grinder_a", "肝帝A#1", recent_40, {"region": "HN1", "lambda2": 0.94}, fetch_missing_mates=True
-        )
-        assert any(cnt >= 160 for _p, cnt in exp_calls), f"未触发肝帝 160 场对称扩窗: {exp_calls}"
-        assert "p_grinder_a" in res_exp and "p_grinder_b" in res_exp
-        assert res_exp["p_grinder_a"].mmr > 2900 and res_exp["p_grinder_b"].mmr < 1750, (
-            f"扩窗捞回15天前拆分局后未正确拉开: A={res_exp['p_grinder_a'].mmr}, B={res_exp['p_grinder_b'].mmr}"
-        )
-        print(
-            f"   PASS: 肝帝30天对称扩窗(触发160场捞回15天前拆分局 -> 大神A={res_exp['p_grinder_a'].mmr} vs 被带B={res_exp['p_grinder_b'].mmr})"
-        )
-
-        # 10) 端到端校验 reevaluate_match_participants (防 RosterPlayer 字段缺失等重算异常)
-        from mmr_estimator import AnalyzedMatchRecord, MatchParticipantRow
         t100_rows = [
             MatchParticipantRow(
                 puuid=pu_r, display_name=f"{pu_r}#1", hero_name="寒冰射手", team_id=100, win=True,
                 kills=5, deaths=5, assists=10, kda_ratio=3.0, damage=20000, damage_per_min=1500,
                 damage_share=0.2, kill_participation=0.6, taken=15000, heal=2000, hex_score=70.0,
-                estimated_mmr=2200, has_direct_anchor=True, is_target=(idx_m == 0), hero_id="22",
-                snapshot_games=4, is_low_sample=True,
+                estimated_mmr=(None if idx_m == 0 else 1400), has_direct_anchor=(idx_m > 0), is_target=(idx_m == 0), hero_id="22",
+                snapshot_games=(0 if idx_m == 0 else 30), is_low_sample=(idx_m == 0),
             )
-            for idx_m, pu_r in enumerate(["p_grinder_a", "p_grinder_b", "o_mid_1", "o_mid_2", "o_mid_3"])
+            for idx_m, pu_r in enumerate(["p_newbie_a", "o_mid_1", "o_mid_2", "o_mid_3", "o_mid_4"])
         ]
         t200_rows = [
             MatchParticipantRow(
                 puuid=pu_r, display_name=f"{pu_r}#1", hero_name="探险家", team_id=200, win=False,
                 kills=4, deaths=6, assists=8, kda_ratio=2.0, damage=18000, damage_per_min=1300,
                 damage_share=0.2, kill_participation=0.5, taken=14000, heal=1000, hex_score=60.0,
-                estimated_mmr=2200, has_direct_anchor=True, is_target=False, hero_id="81",
+                estimated_mmr=2400, has_direct_anchor=True, is_target=False, hero_id="81",
                 snapshot_games=30, is_low_sample=False,
             )
-            for pu_r in ["o_mid_4", "o_mid_5", "o_mid_6", "o_mid_7", "o_mid_8"]
+            for pu_r in ["o_hi_1", "o_hi_2", "o_hi_3", "o_hi_4", "o_hi_5"]
         ]
         rec_mock = AnalyzedMatchRecord(
             game_id=991000, mode_label="海克斯乱斗", time_str="12-23 01:00", duration_str="15分00秒",
             my_row=t100_rows[0], team_100=t100_rows, team_200=t200_rows,
         )
-        # 确保有有效快照 meta 供 _ensure_region_snapshot_ready 读取
-        daily_db.save_spectral_snapshot(
-            "HN1",
-            {
-                "region": "HN1", "built_at": int(time.time()), "total_edges": 5000, "total_players": 100,
-                "scored_players": 48, "lambda2": 0.94, "win_t_stat": 40.0, "lcc_ratio": 1.0,
-                "axis_agreement": 0.996, "sorted_axes": [-1.0, 0.0, 1.0, 1.5],
-            },
-            [(u, 0.0, 2200, 2100, 2300, "较充足", 30) for u in mid_pool]
-            + [(u, 1.5, 3300, 3200, 3400, "较充足", 30) for u in hi_pool],
-        )
         rec_done = est_exp.reevaluate_match_participants(rec_mock)
         assert rec_done.blue_avg_mmr is not None and rec_done.red_avg_mmr is not None
         t100_by_pu = {r.puuid: r for r in rec_done.team_100}
-        ra_done, rb_done = t100_by_pu["p_grinder_a"], t100_by_pu["p_grinder_b"]
-        assert ra_done.estimated_mmr > 2900 and rb_done.estimated_mmr < 1750
-        assert not ra_done.is_low_sample
-        assert ra_done.party_group_id > 0 and ra_done.party_group_id == rb_done.party_group_id
+        r_new, r_vet = t100_by_pu["p_newbie_a"], t100_by_pu["o_mid_1"]
+        assert r_new.estimated_mmr is not None and r_new.estimated_mmr > 2000, f"未入快照新面孔应补齐高分投影: {r_new.estimated_mmr}"
+        assert r_vet.estimated_mmr == 1400, f"稳定全局快照老玩家(30场)绝不应被覆写: {r_vet.estimated_mmr}"
+        assert r_new.party_group_id > 0 and r_new.party_group_id == r_vet.party_group_id
         print(
-            f"   PASS: 精准重算本局10人端到端验证(蓝均={rec_done.blue_avg_mmr} 红均={rec_done.red_avg_mmr} | "
-            f"A={ra_done.estimated_mmr} vs B={rb_done.estimated_mmr} | 同车队={ra_done.party_label})"
+            f"   PASS: 精简补全本局验证(新面孔补齐={r_new.estimated_mmr} | 30场老快照稳守={r_vet.estimated_mmr} | 同车队={r_new.party_label})"
         )
-
-        # 11) v1.9.6 全搭档精确扣除校验：第4号固定低分搭档(known_extra_mates)绝不被误判成单排拉低大神分
-        z_god = score_to_latent_z(3481)
-        z_m4 = score_to_latent_z(1650)
-        az_kpm = dict(az_syn)
-        az_kpm["p_mate4"] = z_m4
-        games_with_m4 = list(syn_games)
-        for j4 in range(15):
-            opps4 = [f"o4_{j4}_{k}" for k in range(5)]
-            pubs4 = [f"p4_{j4}_{k}" for k in range(3)]
-            z_pair4 = (z_god + z_m4) / 2.0
-            for u in opps4 + pubs4:
-                az_kpm[u] = z_pair4
-            games_with_m4.append((5000 + j4, ["p_cai", "p_mate4"] + pubs4, opps4))
-        sol_no_kpm = solve_local_party_joint_z(["p_cai", "p_xiao", "p_ying"], games_with_m4, az_kpm, lam_prior=0.25)
-        sol_with_kpm = solve_local_party_joint_z(
-            ["p_cai", "p_xiao", "p_ying"], games_with_m4, az_kpm, lam_prior=0.25, known_extra_mates={"p_mate4"}
-        )
-        sc_no = latent_z_to_score(sol_no_kpm["p_cai"][0])
-        sc_yes = latent_z_to_score(sol_with_kpm["p_cai"][0])
-        assert sc_yes > sc_no + 300 and sc_yes > 3150, (
-            f"次级固定搭档未精确扣除(误当单排): without={sc_no:.0f} vs with={sc_yes:.0f}"
-        )
-        print(f"   PASS: 全搭档次级扣除防假单排(误当单排={sc_no:.0f} -> 精确扣除={sc_yes:.0f})")
 
         # 12) v1.9.7 全局隐空间高斯化奇对称性与半格越界修复校验
         from mmr_estimator import _axis_to_normal_z
