@@ -765,33 +765,33 @@ class AugmentOverlayWindow(InteractiveHudBase):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
+        # 外壳全透明，让三张独立评分卡片之间的空隙透出游戏画面，与下方三张海克斯牌 1:1 严格对齐
         self.shell = QFrame()
         self.shell.setObjectName("AugShell")
         self.shell.setStyleSheet(
             "QFrame#AugShell {"
             "  font-family: 'Microsoft YaHei UI';"
-            "  background-color: rgba(14, 18, 25, 212);"
-            "  border: 1px solid rgba(148, 163, 184, 68);"
-            "  border-radius: 9px;"
+            "  background-color: transparent;"
+            "  border: none;"
             "}"
             "QLabel { font-family: 'Microsoft YaHei UI'; }"
         )
         shell_lay = QVBoxLayout(self.shell)
-        shell_lay.setContentsMargins(0, 0, 0, 8)
-        shell_lay.setSpacing(7)
+        shell_lay.setContentsMargins(0, 0, 0, 0)
+        shell_lay.setSpacing(5)
 
-        # 顶部拖拽标题栏 + 核心装图标 + 关闭按钮
+        # 顶部纤细半透明拖拽标题栏 + 动态流派标签 + 核心装图标 + 关闭按钮
         header_bar = QFrame()
         header_bar.setObjectName("AugHeader")
         header_bar.setStyleSheet(
             "QFrame#AugHeader {"
-            "  background-color: rgba(10, 13, 20, 228);"
-            "  border-bottom: 1px solid rgba(148, 163, 184, 42);"
-            "  border-top-left-radius: 8px; border-top-right-radius: 8px;"
+            "  background-color: rgba(12, 16, 24, 218);"
+            "  border: 1px solid rgba(148, 163, 184, 62);"
+            "  border-radius: 7px;"
             "}"
         )
         top_row = QHBoxLayout(header_bar)
-        top_row.setContentsMargins(10, 5, 8, 5)
+        top_row.setContentsMargins(10, 4, 8, 4)
         top_row.setSpacing(7)
 
         grip = QLabel("⋮⋮")
@@ -822,31 +822,50 @@ class AugmentOverlayWindow(InteractiveHudBase):
         cards_wrap = QWidget()
         cards_wrap.setStyleSheet("background: transparent;")
         self.cards_layout = QHBoxLayout(cards_wrap)
-        self.cards_layout.setContentsMargins(9, 0, 9, 0)
-        self.cards_layout.setSpacing(10)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(48)
         shell_lay.addWidget(cards_wrap)
 
         outer.addWidget(self.shell)
 
     def align_above_game_cards(self, phys_win_rect: Optional[Tuple[int, int, int, int]]) -> None:
+        """
+        将三张评分卡片的宽度、间距与中心横坐标 1:1 严格对齐游戏内左/中/右三张海克斯卡：
+        - 16:9 基准下游戏三卡中心位于 30.83% / 50.00% / 69.22% (中心距 19.19%)；
+        - 单卡视觉宽 16.50% eff_w、透明卡缝 2.69% eff_w、外包总宽 54.88% eff_w；
+        - 垂直紧贴游戏卡片上缘正上方，绝不遮挡卡面且三张卡一目了然不串位。
+        """
         if phys_win_rect:
             lx, ly, lw, lh = phys_to_logical_rect(*phys_win_rect)
             eff_w = min(float(lw), float(lh) * (16.0 / 9.0))
             x_off = (float(lw) - eff_w) * 0.5
-            hud_w = max(560, min(1060, int(round(eff_w * 0.54)), max(560, lw - 40)))
+            card_w = max(175, int(round(eff_w * 0.165)))
+            card_gap = max(12, int(round(eff_w * 0.0269)))
+            n_cards = max(1, self.cards_layout.count())
+            hud_w = min(max(560, lw - 40), card_w * n_cards + card_gap * max(0, n_cards - 1))
+            if n_cards == 3:
+                # 若窗口极窄触发 hud_w 限幅，同比微缩间距保对称居中
+                eff_gap = max(10, (hud_w - card_w * 3) // 2) if hud_w < card_w * 3 + card_gap * 2 else card_gap
+                self.cards_layout.setSpacing(eff_gap)
+            else:
+                self.cards_layout.setSpacing(card_gap)
             self.setFixedWidth(hud_w)
             self.adjustSize()
             if not self._user_dragged:
                 hud_h = self.height()
                 cx = lx + int(round(x_off + eff_w * 0.5))
-                card_top_y = ly + int(round(lh * 0.245))
-                target_y = max(ly + 8, card_top_y - hud_h + 4)
+                card_top_y = ly + int(round(lh * 0.248))
+                target_y = max(ly + 6, card_top_y - hud_h - 4)
                 self.move(cx - self.width() // 2, target_y)
         else:
             scr = QApplication.primaryScreen()
             if scr:
                 geo = scr.availableGeometry()
-                self.setFixedWidth(max(680, min(1060, int(geo.width() * 0.52))))
+                eff_w = min(float(geo.width()), float(geo.height()) * (16.0 / 9.0))
+                card_w = max(190, int(round(eff_w * 0.165)))
+                card_gap = max(16, int(round(eff_w * 0.0269)))
+                self.cards_layout.setSpacing(card_gap)
+                self.setFixedWidth(min(geo.width() - 40, card_w * 3 + card_gap * 2))
                 self.adjustSize()
                 if not self._user_dragged:
                     self.move(geo.x() + (geo.width() - self.width()) // 2, geo.y() + 24)
@@ -859,6 +878,7 @@ class AugmentOverlayWindow(InteractiveHudBase):
         stage: int,
         ocr_ms: Optional[float] = None,
         phys_win_rect: Optional[Tuple[int, int, int, int]] = None,
+        live_level: Optional[int] = None,
     ) -> None:
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
@@ -870,9 +890,12 @@ class AugmentOverlayWindow(InteractiveHudBase):
                 item.widget().deleteLater()
 
         hname = my_hero.name if my_hero else "当前英雄"
+        style_tag = next((e.build_style_tag for e in evals if e.build_style_tag), "")
+        style_str = f" [{style_tag}]" if style_tag else ""
+        lv_str = f"Lv.{live_level} " if live_level else ""
         picked_str = " / ".join(picked_augments) if picked_augments else "无"
         self.header_lbl.setText(
-            f"{hname} · 第{stage}轮选牌  |  已选：{picked_str}  (Alt+1/2/3)"
+            f"{hname}{style_str} · {lv_str}第{stage}轮选牌  |  已选：{picked_str}  (Alt+1/2/3)"
         )
 
         # 顶栏紧凑展示本英雄推荐核心出装真实图标（女神泪三系已合并）
@@ -947,13 +970,15 @@ class AugmentOverlayWindow(InteractiveHudBase):
             top_line.addLayout(title_col, 1)
             cl.addLayout(top_line)
 
-            # 四维分解 + Wilson95 相对基准摘要
+            # 五维分解 + 经济/属性修正 + Wilson95 相对基准摘要
             meta_parts = [
                 f"英雄{ev.hero_delta:+.0f}",
                 f"轮次{ev.stage_delta:+.0f}",
                 f"联动{ev.synergy_delta:+.0f}",
                 f"克制{ev.matchup_delta:+.0f}",
             ]
+            if abs(ev.econ_bonus_delta) >= 0.5:
+                meta_parts.append(f"经/属{ev.econ_bonus_delta:+.1f}")
             if ev.vs_base_lift is not None:
                 meta_parts.insert(0, f"基准{ev.vs_base_lift:+.1f}%")
             meta_lbl = QLabel(" · ".join(meta_parts))
@@ -2226,6 +2251,10 @@ class MainControlWindow(QMainWindow):
             self.store.aggregate_local_item_rankings(self.lcu.cache_db, "HN1")
         except Exception:
             pass
+        try:
+            self.store.aggregate_local_augment_rankings(self.lcu.cache_db, "HN1")
+        except Exception:
+            pass
 
     def _get_ui_snap_meta(self, force: bool = False) -> Optional[dict]:
         """UI 主线程极速元数据读取：跳过 20,000 点数组解析 + 30 秒内存缓存 + WAL 无锁"""
@@ -3266,13 +3295,23 @@ class MainControlWindow(QMainWindow):
         cand_names = [s.matched_name or (s.raw_text or "未识别") for s in res.slots]
         self._active_offer_names = list(cand_names)
         self._last_offer_phys_rect = res.window_rect
-        stage = min(4, len(self.picked_augments) + 1)
+        # 官方只读 2999 实时读取等级/装备/面板，精确判断轮次与识别特殊流派（非局内自动返回 None）
+        live_state = None
+        try:
+            live_state = self.lcu.get_live_active_player_state(item_prices=self.store.item_prices)
+        except Exception:
+            live_state = None
+        if live_state is not None:
+            stage = live_state.stage_from_level()
+        else:
+            stage = min(4, len(self.picked_augments) + 1)
         evals = self.reco.evaluate_cards(
             cand_names,
             my_hero=self.current_my_hero,
             selected_augments=self.picked_augments,
             enemy_heroes=self.current_enemies,
             stage=stage,
+            live_state=live_state,
         )
         self.augment_overlay.update_evaluations(
             evals,
@@ -3281,6 +3320,7 @@ class MainControlWindow(QMainWindow):
             stage=stage,
             ocr_ms=res.elapsed_ms,
             phys_win_rect=res.window_rect,
+            live_level=(live_state.level if live_state is not None else None),
         )
         if self.roster_overlay.isVisible() and not self.roster_overlay._user_dragged:
             self.roster_overlay._position_left_hud(res.window_rect)

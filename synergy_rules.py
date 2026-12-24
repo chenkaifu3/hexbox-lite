@@ -6,7 +6,8 @@
 """
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+import math
 from data_loader import HeroInfo
 
 
@@ -209,7 +210,363 @@ AUGMENT_HERO_RULES: Dict[str, Tuple[Dict[str, float], str]] = {
     "老练狙神": ({"ranged": 16.0, "ap_burst": 10.0, "ad_caster": 8.0, "hp_tank": -14.0}, "远距离非指向技能命中返还高额冷却"),
     "狙神飞星": ({"ranged": 14.0, "ap_burst": 8.0, "ad_caster": 8.0, "hp_tank": -12.0}, "远距离Poke附带范围流星追击"),
     "玻璃大炮": ({"ranged": 12.0, "crit": 10.0, "ap_burst": 10.0, "hp_tank": -24.0, "cc_engage": -16.0}, "牺牲生存换极致输出，仅适合后排长手"),
+    # 国服 26.x 热门经济 / 升级 / 属性锻造 / 转化 / 特殊机制补齐
+    "夺金": ({"ranged": 12.0, "ap_dot": 10.0, "ah_spam": 10.0, "ad_caster": 8.0, "hp_tank": -6.0}, "远程高频消耗持续产金，前期滚雪球神卡"),
+    "升级：收集者": ({"crit": 15.0, "ad_caster": 14.0, "ap_burst": -12.0, "hp_tank": -12.0}, "提升斩杀线并附带金币滚雪球，收割射手/穿甲核心"),
+    "升级：耀光": ({"ad_caster": 15.0, "ah_spam": 12.0, "on_hit": 10.0, "ap_burst": 6.0}, "高频技能接普攻触发强化咒刃，EZ/船长/武器等质变"),
+    "升级：焚天": ({"hp_tank": 13.0, "ad_caster": 13.0, "cc_engage": 8.0, "ranged": -8.0}, "近战战士团战暴击回血翻倍，续航极强"),
+    "升级：贪欲九头蛇": ({"ad_caster": 14.0, "on_hit": 10.0, "hp_tank": 6.0, "ranged": -6.0}, "强化范围吸血与贴身清线团战爆发"),
+    "升级：死亡之舞": ({"ad_caster": 15.0, "hp_tank": 10.0, "on_hit": 8.0, "ap_burst": -10.0}, "高额延迟减伤与击杀回血，重装战士神卡"),
+    "升级：风暴狂涌": ({"ap_burst": 17.0, "ap_dot": 8.0, "ad_caster": -14.0, "crit": -14.0}, "大幅强化法术瞬时爆发与移速拉扯，附带产金"),
+    "升级：中娅": ({"ap_burst": 14.0, "ap_dot": 10.0, "channel": 10.0, "ult_weight": 8.0}, "极短冷却保命金身，开团法师与刺客容错拉满"),
+    "属性！": ({"on_hit": 5.0, "crit": 5.0, "ap_burst": 5.0, "hp_tank": 5.0, "ad_caster": 5.0}, "直接获取属性锻造器，泛用面板补强"),
+    "属性叠属性！": ({"on_hit": 7.0, "crit": 7.0, "ap_burst": 7.0, "hp_tank": 7.0, "ad_caster": 7.0}, "批量获取多枚属性锻造器，中后期面板爆发"),
+    "属性叠属性叠属性！": ({"on_hit": 9.0, "crit": 9.0, "ap_burst": 9.0, "hp_tank": 9.0, "ad_caster": 9.0}, "海量高阶属性锻造器，成型后数值碾压"),
+    "物理转魔法": ({"ap_burst": 10.0, "ap_dot": 8.0, "on_hit": 8.0, "crit": -8.0}, "将攻击力转化为高额法强，混伤与特殊AP流神器"),
+    "魔法转物理": ({"ad_caster": 12.0, "on_hit": 10.0, "crit": 8.0, "ap_burst": -8.0}, "将法强转化为高额攻击力，双修战士/AD套路神器"),
+    "叠角龙": ({"ap_burst": 10.0, "ah_spam": 10.0, "hp_tank": 8.0, "ranged": 6.0}, "永久叠层获取效率大幅提升，叠层大核质变"),
+    "质变：棱彩阶": ({"ah_spam": 4.0, "ranged": 4.0, "hp_tank": 4.0}, "跨阶跃升随机棱彩海克斯，上限极高"),
+    "灵魂虹吸": ({"crit": 15.0, "on_hit": 10.0, "ap_burst": -10.0}, "高额暴击率与暴击吸血，大幅解放吸血装格子"),
+    "利刃华尔兹": ({"ad_caster": 16.0, "on_hit": 14.0, "crit": 10.0, "ranged": -10.0}, "无敌多段斩击附带特效，近战战士/刺客开团核弹"),
+    "踢踏舞": ({"on_hit": 15.0, "crit": 12.0, "ranged": 8.0, "ap_burst": -8.0}, "高频普攻叠移速与攻速，走A拉扯拉满"),
+    "连拨击锤": ({"on_hit": 18.0, "crit": 12.0, "ranged": 8.0, "ap_burst": -12.0}, "攻击触发多重分裂箭与特效，特效射手神卡"),
 }
+
+
+# 国服 26.x 强化符文套装 / 流派羁绊表：
+# set_name -> (成员卡集合, 2件套加分, 3+件套加分, 说明)
+AUGMENT_SET_BONUSES: Dict[str, Tuple[set, float, float, str]] = {
+    "金币雨套装": (
+        {"夺金", "升级：收集者", "升级：献祭", "升级：风暴狂涌", "升级：无尽之刃", "升级：花晓之剑"},
+        8.0, 11.0, "触发经济滚雪球联动，提前成装压制",
+    ),
+    "属性锻造流": (
+        {"属性！", "属性叠属性！", "属性叠属性叠属性！"},
+        10.0, 14.0, "锻体羁绊叠加，高阶面板与帽子被动滚雪球",
+    ),
+    "大法师急速系": (
+        {"大法师", "沃格勒特的巫师帽", "尤里卡", "超凡邪恶", "炼狱导管", "无限循环往复", "巫师式思考"},
+        7.0, 9.0, "法强/急速乘区共振，技能真空期大幅压缩",
+    ),
+    "钢门巨兽系": (
+        {"钢化你心", "歌利亚巨人", "坦克引擎", "狂徒豪气", "巨像的勇气", "高压锅", "重量级打击手", "升级：献祭"},
+        7.5, 10.0, "叠血/体型/护盾正向共振，团战不可阻挡",
+    ),
+    "暴击神射系": (
+        {"升级：无尽之刃", "关键暴击", "暴击律动", "灵魂虹吸", "珠光护手", "易损", "会心治疗"},
+        7.0, 9.5, "共享暴击率乘区，单属性触发多卡联动",
+    ),
+    "软辅永动系": (
+        {"全心为你", "风语者的祝福", "会心治疗", "急救用具", "死亡之环", "升级：花晓之剑", "蛋白粉奶昔"},
+        8.0, 10.5, "护盾与治疗量乘算放大，团队续航质变",
+    ),
+}
+
+
+# 卡片本体自带固定经济 / 属性锻造画像（场景 A：仅做轮次时间折现与英雄吃经济系数残差修正，绝不与大样本胜率重复计分）
+# key -> {"flat_gold": 直接送金币, "scaling_gold": 持续产金潜力(等效整局), "anvils": 赠送属性锻造器数, "ap_hat_synergy": 吃帽上加帽}
+CARD_INTRINSIC_ECON: Dict[str, Dict[str, float]] = {
+    "升级：无尽之刃": {"flat_gold": 500.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：献祭": {"flat_gold": 250.0, "scaling_gold": 750.0, "anvils": 0.0},
+    "升级：收集者": {"flat_gold": 250.0, "scaling_gold": 650.0, "anvils": 0.0},
+    "升级：风暴狂涌": {"flat_gold": 250.0, "scaling_gold": 500.0, "anvils": 0.0},
+    "升级：花晓之剑": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：耀光": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：焚天": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：死亡之舞": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：贪欲九头蛇": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "升级：中娅": {"flat_gold": 250.0, "scaling_gold": 0.0, "anvils": 0.0},
+    "夺金": {"flat_gold": 0.0, "scaling_gold": 1400.0, "anvils": 0.0},
+    "属性！": {"flat_gold": 0.0, "scaling_gold": 0.0, "anvils": 2.0, "ap_hat_synergy": 1.0},
+    "属性叠属性！": {"flat_gold": 0.0, "scaling_gold": 0.0, "anvils": 3.0, "ap_hat_synergy": 1.0},
+    "属性叠属性叠属性！": {"flat_gold": 0.0, "scaling_gold": 0.0, "anvils": 4.0, "ap_hat_synergy": 1.0},
+}
+
+
+# 统一属性等效金币基准（LOL 经典单价，供动态额外属性/金币词条折算）
+_STAT_GOLD_PRICES: Dict[str, float] = {
+    "ad": 35.0,
+    "ap": 20.0,
+    "adaptive": 27.0,
+    "hp": 2.67,
+    "armor": 20.0,
+    "mr": 18.0,
+    "ah": 50.0,
+    "as_pct": 25.0,       # 每 1% 攻速
+    "crit_pct": 40.0,     # 每 1% 暴击率
+    "ms": 12.0,           # 每 1 移速
+    "omnivamp_pct": 38.0,
+    "lifesteal_pct": 35.0,
+    "pen_pct": 32.0,
+}
+
+# 各选牌轮次海斗平均总身价参考（用于未读到实时身价时的对数边际效用分母）
+_STAGE_REF_NETWORTH: Dict[int, float] = {
+    1: 1800.0,
+    2: 4800.0,
+    3: 8500.0,
+    4: 13000.0,
+}
+
+# 经济/产金类收益的轮次折现系数（相对第 2 轮基准 1.0：第 1 轮吃满全场滚雪球，第 4 轮六神装大幅贬值）
+_STAGE_ECON_FACTOR: Dict[int, float] = {
+    1: 1.35,
+    2: 1.00,
+    3: 0.65,
+    4: 0.30,
+}
+
+
+def infer_live_hero_traits(
+    hero: HeroInfo,
+    live_state: Optional[Any] = None,
+    selected_augments: Optional[List[str]] = None,
+) -> Tuple[Dict[str, float], str]:
+    """
+    结合「英雄静态基础画像 + 局内实时已买装备与面板属性 + 已选海克斯锁流派」，
+    动态推导当前对局真实生效的 14 维机制向量，支持 AP 女枪 / AP 卡莎 / 钢门卡特 / 穿甲流等特殊玩法！
+    返回: (动态 14 维向量, 流派中文短标签)
+    """
+    base = build_hero_traits(hero)
+    live = dict(base)
+    picked = list(selected_augments or [])
+
+    # 1. 根据实时已买装备与实时面板属性推导“本局真实出装流派”
+    has_live_build = False
+    if live_state is not None:
+        item_names = list(getattr(live_state, "item_names", None) or [])
+        items_str = " ".join(item_names)
+        ap = float(getattr(live_state, "ability_power", 0.0) or 0.0)
+        ad = float(getattr(live_state, "attack_damage", 0.0) or 0.0)
+        crit = float(getattr(live_state, "crit_chance", 0.0) or 0.0)
+        atk_spd = float(getattr(live_state, "attack_speed", 0.0) or 0.0)
+        max_hp = float(getattr(live_state, "max_health", 0.0) or 0.0)
+        armor = float(getattr(live_state, "armor", 0.0) or 0.0)
+        mr = float(getattr(live_state, "magic_resist", 0.0) or 0.0)
+        ah = float(getattr(live_state, "ability_haste", 0.0) or 0.0)
+        lv = int(getattr(live_state, "level", 3) or 3)
+        items_gold = float(getattr(live_state, "items_gold", 0.0) or 0.0)
+
+        # 只要买出超过出门装（>=1400G）或出现明显面板倾向即激活实时流派信号
+        if items_gold >= 1400.0 or ap >= 55.0 or crit >= 0.25 or len(item_names) >= 2:
+            has_live_build = True
+            sig: Dict[str, float] = {k: 0.0 for k in base}
+
+            # 装备名关键词检测（准确识别特殊非主流出装）
+            if any(k in items_str for k in ["兰德里", "黯炎火炬", "瑞莱", "冰杖", "恶魔之拥", "裂隙制造者", "黑火把"]):
+                sig["ap_dot"] = max(sig["ap_dot"], 0.95)
+                sig["ah_spam"] = max(sig["ah_spam"], 0.75)
+            if any(k in items_str for k in ["卢登", "灭世者", "死亡之帽", "影焰", "风暴狂涌", "视界专注", "遗失的章节", "残疫", "巫妖", "中娅", "大天使", "炽天使"]):
+                sig["ap_burst"] = max(sig["ap_burst"], 0.92)
+                sig["ah_spam"] = max(sig["ah_spam"], 0.65)
+            if any(k in items_str for k in ["心之钢", "狂徒", "霸王血铠", "兰顿", "贾修", "败魔", "日炎", "璀璨回响", "璀璨虚空", "凛冬", "末日寒冬", "荆棘之甲"]):
+                sig["hp_tank"] = max(sig["hp_tank"], 0.95)
+                sig["cc_engage"] = max(sig["cc_engage"], max(0.55, base.get("cc_engage", 0.2)))
+            if any(k in items_str for k in ["鬼索", "破败", "海妖", "纳什之牙", "界弓", "卢安娜", "智慧末刃"]):
+                sig["on_hit"] = max(sig["on_hit"], 0.92)
+            if any(k in items_str for k in ["无尽之刃", "收集者", "育恩塔尔", "夺萃之镰", "疾射火炮", "幻影之舞", "多米尼克", "凡性的提醒"]):
+                sig["crit"] = max(sig["crit"], 0.92)
+            if any(k in items_str for k in ["狂妄", "公理圆弧", "赛瑞尔达", "朔极之矛", "黑色切割者", "三相", "魔宗", "魔切", "幽梦", "夜之锋刃", "禁忌时机"]):
+                sig["ad_caster"] = max(sig["ad_caster"], 0.90)
+                sig["ah_spam"] = max(sig["ah_spam"], 0.75)
+            if any(k in items_str for k in ["月石", "香炉", "黎明核心", "流水法杖", "米凯尔", "花晓之剑", "救赎", "海力亚"]):
+                sig["heal_shield"] = max(sig["heal_shield"], 0.95)
+                sig["ah_spam"] = max(sig["ah_spam"], 0.75)
+
+            # 实时面板数值补强（捕获无中文名匹配或锻体面板偏斜）
+            if ap >= 110.0 and ap >= ad * 0.85:
+                sig["ap_burst"] = max(sig["ap_burst"], min(1.0, ap / 220.0))
+                if sig["ap_dot"] > 0.2 or base.get("ap_dot", 0.0) >= 0.35:
+                    sig["ap_dot"] = max(sig["ap_dot"], min(1.0, ap / 240.0))
+            if crit >= 0.25:
+                sig["crit"] = max(sig["crit"], min(1.0, crit * 1.35))
+            if atk_spd >= 1.35 and ap < 140.0:
+                sig["on_hit"] = max(sig["on_hit"], min(1.0, (atk_spd - 0.9) / 1.1))
+            if max_hp >= 2200.0 + lv * 115.0 and (armor >= 105.0 or mr >= 85.0 or sig["hp_tank"] >= 0.5):
+                sig["hp_tank"] = max(sig["hp_tank"], 0.90)
+            if ah >= 45.0:
+                sig["ah_spam"] = max(sig["ah_spam"], min(1.0, ah / 90.0))
+
+            # 仅对“可被出装改变的流派维度”按当前身价平滑覆盖（保留英雄天生结构维度 ranged/ult_weight/summoner/channel/spin）
+            mutable_keys = ("on_hit", "crit", "ap_dot", "ap_burst", "ad_caster", "ah_spam", "hp_tank", "heal_shield")
+            if any(sig[k] >= 0.4 for k in mutable_keys):
+                # 装备越多越信本局实时流派：1件装 ~0.45，2件装 ~0.65，3+件装 ~0.78
+                alpha = max(0.25, min(0.78, items_gold / 9500.0))
+                for k in mutable_keys:
+                    live[k] = round((1.0 - alpha) * base[k] + alpha * sig[k], 3)
+
+    # 2. 根据前序轮次已选海克斯做流派锁定与属性互转修正
+    if picked:
+        if "物理转魔法" in picked:
+            live["ap_burst"] = max(live["ap_burst"], live["ad_caster"], 0.85)
+            live["ap_dot"] = max(live["ap_dot"], 0.55)
+            live["crit"] = min(live["crit"], 0.25)
+        if "魔法转物理" in picked:
+            live["ad_caster"] = max(live["ad_caster"], live["ap_burst"], 0.85)
+            live["on_hit"] = max(live["on_hit"], 0.60)
+            live["ap_burst"] = min(live["ap_burst"], 0.25)
+        if any(p in picked for p in ("钢化你心", "歌利亚巨人", "坦克引擎", "高压锅")):
+            live["hp_tank"] = max(live["hp_tank"], 0.88)
+        if any(p in picked for p in ("沃格勒特的巫师帽", "大法师", "超凡邪恶", "炼狱导管")):
+            live["ap_burst"] = max(live["ap_burst"], 0.82)
+            live["ap_dot"] = max(live["ap_dot"], 0.65)
+        if any(p in picked for p in ("珠光护手", "珠光手镯", "升级：无尽之刃", "关键暴击", "易损")):
+            live["crit"] = max(live["crit"], 0.68)
+        if any(p in picked for p in ("双刀流", "连拨击锤", "火上浇油", "秘术冲拳")):
+            live["on_hit"] = max(live["on_hit"], 0.85)
+        if any(p in picked for p in ("全心为你", "风语者的祝福", "会心治疗", "死亡之环")):
+            live["heal_shield"] = max(live["heal_shield"], 0.88)
+
+    # 3. 生成简洁可读流派短标签（当本局偏离默认玩法时清晰提醒玩家）
+    style_candidates = [
+        (live["heal_shield"], "奶盾辅"),
+        (live["hp_tank"], "重装叠血"),
+        (max(live["ap_dot"], live["ap_burst"] * 0.96), "AP法核" if live["ap_burst"] >= live["ap_dot"] else "AP灼烧"),
+        (live["on_hit"], "特效攻速"),
+        (live["crit"], "暴击射手"),
+        (live["ad_caster"], "穿甲技能"),
+    ]
+    best_val, best_lbl = max(style_candidates, key=lambda x: x[0])
+    style_tag = best_lbl if best_val >= 0.45 else "均衡流"
+    if has_live_build:
+        # 检查是否走了异化/特殊玩法（例如默认 AD 英雄出了 AP，或默认脆皮出了肉坦）
+        base_is_ad = max(base["crit"], base["on_hit"], base["ad_caster"]) >= 0.70 and max(base["ap_burst"], base["ap_dot"]) < 0.50
+        live_is_ap = max(live["ap_burst"], live["ap_dot"]) >= 0.55 and max(live["ap_burst"], live["ap_dot"]) >= max(live["crit"], live["ad_caster"])
+        if base_is_ad and live_is_ap:
+            style_tag = f"特殊·{style_tag}"
+        elif base["hp_tank"] < 0.35 and live["hp_tank"] >= 0.65:
+            style_tag = "特殊·钢门坦"
+        elif base["hp_tank"] >= 0.70 and live_is_ap and live["hp_tank"] < 0.55:
+            style_tag = "特殊·核弹AP"
+
+    return live, style_tag
+
+
+def _stat_utilization(stat_key: str, traits: Dict[str, float]) -> float:
+    """估算当前实时流派对该属性的真实有效利用率 eta in [0.10, 1.20]"""
+    k = str(stat_key or "").strip().lower()
+    if k == "ad":
+        v = max(traits.get("ad_caster", 0.0), traits.get("crit", 0.0), traits.get("on_hit", 0.0) * 0.85)
+        return max(0.12, min(1.15, 0.15 + 1.0 * v))
+    if k == "ap":
+        v = max(traits.get("ap_burst", 0.0), traits.get("ap_dot", 0.0), traits.get("heal_shield", 0.0) * 0.8)
+        return max(0.12, min(1.15, 0.15 + 1.0 * v))
+    if k == "adaptive":
+        return 1.0
+    if k == "hp":
+        return 1.15 if traits.get("hp_tank", 0.0) >= 0.65 else 0.72
+    if k in ("armor", "mr"):
+        return 1.10 if traits.get("hp_tank", 0.0) >= 0.60 else 0.65
+    if k == "ah":
+        return max(0.45, min(1.18, 0.45 + 0.72 * traits.get("ah_spam", 0.3)))
+    if k == "as_pct":
+        v = max(traits.get("on_hit", 0.0), traits.get("crit", 0.0) * 0.9)
+        return max(0.12, min(1.18, 0.12 + 1.05 * v))
+    if k == "crit_pct":
+        return max(0.10, min(1.20, 0.10 + 1.10 * traits.get("crit", 0.0)))
+    if k in ("ms", "omnivamp_pct", "pen_pct"):
+        return 0.85
+    return 0.70
+
+
+def calc_bonus_gold_stat_delta(
+    aug_name: str,
+    traits: Optional[Dict[str, float]],
+    stage: int,
+    live_state: Optional[Any] = None,
+    has_strong_aug_data: bool = False,
+    extra_bonus: Optional[Dict[str, Any]] = None,
+) -> Tuple[float, Optional[str]]:
+    """
+    第一性原理经济/属性加成量化模型（严禁重复计分）：
+    - 场景 A（卡片本体固定自带金币/产金/属性锻造器）：
+      * 当已有大样本真实胜率时，均值收益已包含在胜率中，仅计算“轮次偏离折现 + 英雄吃经济系数”残差；
+      * 特别加入国服海斗“缓锻/优锻”原则：第 1~2 轮未成核装选纯属性锻造器给予温和提示，第 3~4 轮成装齐全后锻造器（含免费帽上加帽）收益显著上升。
+    - 场景 B（单张卡片被系统动态附赠的额外金币/锻造器/面板属性 extra_bonus）：
+      * 全部统一折算为等效金币 -> 乘以当前实时流派利用率 eta -> 按当前身价 W_networth 做对数边际效用映射：
+        delta = 22.0 * ln(1 + G_eff / W_networth(stage))
+    """
+    t = traits or {}
+    st = max(1, min(4, int(stage or 1)))
+    net_worth = float(getattr(live_state, "net_worth", 0.0) or 0.0)
+    if net_worth < 1400.0:
+        net_worth = _STAGE_REF_NETWORTH.get(st, 4800.0)
+    items_gold = float(getattr(live_state, "items_gold", 0.0) or 0.0)
+
+    # 英雄吃经济斜率：后期三件套大核(暴击/特效/纯法核)约 1.15，工具人软辅约 0.80
+    carry_econ_mult = (
+        1.15
+        if max(t.get("crit", 0.0), t.get("on_hit", 0.0), t.get("ap_burst", 0.0)) >= 0.75
+        else (0.82 if t.get("heal_shield", 0.0) >= 0.80 else 1.0)
+    )
+
+    delta = 0.0
+    notes: List[str] = []
+
+    # 1. 场景 A：自带固定经济/产金/锻造器的轮次残差修正
+    intr = CARD_INTRINSIC_ECON.get(aug_name)
+    if intr:
+        flat_g = float(intr.get("flat_gold", 0.0))
+        scale_g = float(intr.get("scaling_gold", 0.0))
+        anvils = float(intr.get("anvils", 0.0))
+        stage_f = _STAGE_ECON_FACTOR.get(st, 1.0)
+
+        if flat_g > 0.0 or scale_g > 0.0:
+            # 若已有大样本胜率则只算相对第2轮均值的轮次残差 (stage_f - 1.0)；无大样本时适度计入前期经济节奏价值
+            eff_gold_dev = (flat_g + scale_g * 0.65) * (stage_f - 1.0) * carry_econ_mult
+            if not has_strong_aug_data and st == 1:
+                eff_gold_dev += (flat_g * 0.55 + scale_g * 0.25) * carry_econ_mult
+            if eff_gold_dev > 0:
+                d_e = 14.0 * math.log1p(eff_gold_dev / max(1800.0, net_worth))
+                delta += d_e
+                if d_e >= 1.8:
+                    notes.append(f"前期经济滚雪球收益放大 (+{d_e:.1f})")
+            elif eff_gold_dev < 0:
+                d_e = -10.0 * math.log1p(abs(eff_gold_dev) / max(3200.0, net_worth * 0.6))
+                delta += d_e
+                if d_e <= -1.8:
+                    notes.append(f"中后期经济边际贬值 ({d_e:.1f})")
+
+        if anvils > 0.0:
+            # 锻体“缓锻/优锻”曲线：9级后成装齐全时属性锻造器（附赠免费帽子触发帽上加帽）性价比跃升
+            ap_hat_bonus = 1.2 if max(t.get("ap_burst", 0.0), t.get("ap_dot", 0.0)) >= 0.65 else 0.0
+            if st == 1 and items_gold < 4000.0:
+                d_a = -2.0 + ap_hat_bonus * 0.5
+                delta += d_a
+                if d_a <= -1.5:
+                    notes.append("前期缺核心神装，纯锻体优先级略低于机制卡")
+            elif st >= 3 or items_gold >= 6000.0:
+                d_a = min(5.5, anvils * 0.95 + ap_hat_bonus)
+                delta += d_a
+                notes.append(f"中后期成装齐备，{int(anvils)}枚锻造器+帽上加帽面板爆发 (+{d_a:.1f})")
+
+    # 2. 场景 B：卡面动态附赠的纯增量额外金币 / 锻造器 / 面板属性（超出卡面历史均值的净红利）
+    if extra_bonus and isinstance(extra_bonus, dict):
+        g_eff = 0.0
+        b_gold = float(extra_bonus.get("gold") or 0.0)
+        if b_gold > 0.0:
+            g_eff += b_gold * carry_econ_mult
+        b_anvils = float(extra_bonus.get("anvils") or 0.0)
+        if b_anvils > 0.0:
+            # 商店属性锻造器 750G，按三选一有效命中率 0.85 折算
+            g_eff += b_anvils * 750.0 * 0.85
+        b_stats = extra_bonus.get("stats") or {}
+        if isinstance(b_stats, dict):
+            for sk, sv in b_stats.items():
+                val = float(sv or 0.0)
+                if val <= 0.0:
+                    continue
+                unit_p = _STAT_GOLD_PRICES.get(str(sk).strip().lower(), 20.0)
+                eta = _stat_utilization(sk, t) if t else 0.80
+                g_eff += val * unit_p * eta
+        if g_eff > 0.0:
+            d_dyn = 22.0 * math.log1p(g_eff / max(1500.0, net_worth))
+            d_dyn = min(14.0, d_dyn)
+            delta += d_dyn
+            notes.append(f"附赠额外金币/属性(折合~{int(round(g_eff))}G，+{d_dyn:.1f})")
+
+    delta = max(-6.0, min(14.0, round(delta, 1)))
+    return delta, ("；".join(notes[:2]) if notes else None)
 
 
 # 牌与牌之间的强联动规则表 (无序配对):
@@ -371,5 +728,22 @@ def evaluate_pair_synergy(candidate_name: str, selected_augments: List[str]) -> 
                 add = round(bonus * scale, 1)
                 total_delta += add
                 notes.append(f"⚡ 联动【{picked}】(+{add:.0f})：{msg}")
+
+    # 3. 检查国服 26.x 强化符文套装 / 体系羁绊凑套收益（仅在未已命中极强成对联动时补充，防双重溢出）
+    if total_delta < 18.0:
+        for set_name, (members, b2, b3, s_desc) in AUGMENT_SET_BONUSES.items():
+            if candidate_name not in members:
+                continue
+            owned_in_set = [p for p in selected_augments if p in members]
+            if not owned_in_set:
+                continue
+            new_cnt = len(owned_in_set) + 1
+            raw_set_b = b3 if new_cnt >= 3 else b2
+            # 若已触发成对联动，套装作为折半残差叠加；否则全额计入
+            add_s = round(raw_set_b * (0.45 if total_delta >= 10.0 else 1.0), 1)
+            if add_s >= 2.0:
+                total_delta += add_s
+                notes.append(f"套装【{set_name} {new_cnt}件】(+{add_s:.0f})：{s_desc}")
+                break
 
     return max(-45.0, min(28.0, total_delta)), notes

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from data_loader import (
     AugmentInfo,
     HeroInfo,
@@ -22,8 +22,10 @@ from data_loader import (
 from hex_score import calc_hex_score, calc_stage_shift_conservative
 from synergy_rules import (
     build_hero_traits,
+    calc_bonus_gold_stat_delta,
     evaluate_augment_hero_fit,
     evaluate_pair_synergy,
+    infer_live_hero_traits,
 )
 
 
@@ -55,6 +57,9 @@ class CardEvaluation:
     stage_delta: float = 0.0
     matchup_delta: float = 0.0
     synergy_delta: float = 0.0
+    econ_bonus_delta: float = 0.0
+    build_style_tag: str = ""
+    hero_aug_games: int = 0
     games: int = 0
     sample_tier: str = ""
     is_low_sample: bool = False
@@ -165,15 +170,40 @@ class AugmentRecoEngine:
         selected_augments: Optional[List[str]] = None,
         enemy_heroes: Optional[List[HeroInfo]] = None,
         stage: Optional[int] = None,
+        live_state: Optional[Any] = None,
+        card_bonuses: Optional[List[Optional[Dict[str, Any]]]] = None,
     ) -> List[CardEvaluation]:
-        """对当前三选一（或多张）候选海克斯执行四维联动打分"""
+        """
+        对当前三选一（或多张）候选海克斯执行五维数据+机制联动打分：
+        1. 国服自采「英雄×海克斯×轮次」Wilson 95% 层次贝叶斯基座（样本不足平滑回退全局海克斯/静态 Tier）；
+        2. 动态英雄流派画像适配（融合 2999 实时出装/面板/已选牌，识别 AP 女枪、钢门卡特等特殊玩法）；
+        3. 轮次阶段偏移（优先读取实时英雄等级 3/7/11/15 级精确判定轮次）；
+        4. 敌方 5 人阵容伤害结构与前排坦度克制；
+        5. 已选海克斯成对联动 / 国服实测高胜率组合 / 26.x 套装羁绊 / 冲突互斥 + 经济/属性边际效用修正。
+        """
         picked = list(selected_augments or [])
         enemies = list(enemy_heroes or [])
-        # 若未显式指定阶段，则由已选牌数量自动推算 (已选0张->第1轮，已选1张->第2轮...)
-        cur_stage = stage if stage is not None else min(4, len(picked) + 1)
+        # 若未显式指定阶段，优先用官方 2999 实时等级 (3/7/11/15 级) 精确判定轮次，其次回退已选牌数
+        if stage is not None:
+            cur_stage = max(1, min(4, int(stage)))
+        elif live_state is not None and hasattr(live_state, "stage_from_level"):
+            cur_stage = max(1, min(4, int(live_state.stage_from_level())))
+        else:
+            cur_stage = min(4, len(picked) + 1)
 
-        hero_traits = build_hero_traits(my_hero) if my_hero else None
+        hero_traits: Optional[Dict[str, float]] = None
+        build_style_tag = ""
+        if my_hero:
+            hero_traits, build_style_tag = infer_live_hero_traits(
+                my_hero, live_state=live_state, selected_augments=picked
+            )
         enemy_comp = self.analyze_enemy_comp(enemies)
+        local_hero_augs = (
+            getattr(self.store, "local_hero_aug_stats", {}).get(my_hero.id, {})
+            if my_hero
+            else {}
+        )
+        local_pair_stats = getattr(self.store, "local_aug_pair_stats", {}) or {}
 
         results: List[CardEvaluation] = []
         for idx, raw_name in enumerate(candidate_names):
@@ -187,17 +217,13 @@ class AugmentRecoEngine:
             rarity = aug_info.rarity if aug_info else "未知"
             base_tier = aug_info.tier if aug_info else 3
 
-            # 统计样本与基准分：
-            # 1) aug_info.wins / games 为全英雄池全局统计，必须对照全局基准 0.50（绝不能减当前英雄胜率 hero_base_wr）；
-            # 2) 统一映射到中位 65.0 的选牌基座量纲，与 TIER_BASE_SCORES (50~79) 对齐；
-            # 3) 仅用海克斯自身全局样本量 a_games 判定推荐资格，不再用单英雄 matchup/单轮 n_eff 误杀热门神卡。
+            # 1) 全局海克斯基座分：始终对照全局基准 0.50（绝不用全局海克斯胜率减当前英雄胜率）
             a_games = aug_info.games if aug_info else 0
             a_wins = aug_info.wins if aug_info else 0
 
             wilson_low: Optional[float] = None
             vs_lift: Optional[float] = None
             if aug_info and aug_info.games > 0 and aug_info.wins >= 0:
-                # 统一 HexScore 标尺（基准 65.0 / 斜率 4.2），与 TIER_BASE_SCORES (50~79, 中位 65) 完全同量纲
                 hs_val, w_low, lift_pct = calc_hex_score(a_wins, aug_info.games, 0.50)
                 base_score = hs_val
                 wilson_low = w_low
@@ -206,21 +232,55 @@ class AugmentRecoEngine:
                 base_score = TIER_BASE_SCORES.get(base_tier, 65.0)
                 hs_val = base_score
 
+            # 2) 国服自采「当前英雄 × 该海克斯」专属真数据层次融合（对照本英雄自身胜率，样本越大权越重）
+            h_aug_rec = local_hero_augs.get(name) or (local_hero_augs.get(aug_id) if aug_id else None)
+            hero_aug_games = 0
+            hero_data_weight = 0.0
+            hero_data_note: Optional[str] = None
+            if my_hero and isinstance(h_aug_rec, dict):
+                hw, hg = h_aug_rec.get("total", (0, 0))
+                hero_aug_games = int(hg or 0)
+                if hero_aug_games >= 30:
+                    h_base_wr = float(h_aug_rec.get("hero_base_wr") or my_hero.win_rate or 0.50)
+                    h_hs, h_wlow, h_lift = calc_hex_score(int(hw), hero_aug_games, h_base_wr)
+                    # 平滑经验贝叶斯权重：300场占 33%，600场占 50%，1800场占 75%
+                    hero_data_weight = hero_aug_games / float(hero_aug_games + 600.0)
+                    # 仅在玩家走非异化常规流派时高权采纳英雄历史统计，走特殊异化玩法时降低历史常规出装统计权重
+                    if build_style_tag.startswith("特殊·"):
+                        hero_data_weight *= 0.45
+                    base_score = round((1.0 - hero_data_weight) * base_score + hero_data_weight * h_hs, 1)
+                    if hero_aug_games >= 200:
+                        wilson_low = h_wlow
+                        vs_lift = h_lift
+                        hero_data_note = f"国服本英雄实测 {hero_aug_games}场 (相对英雄基准 {h_lift:+.1f}%)"
+
             reasons: List[str] = []
 
-            # 维度1: 英雄机制契合度
+            # 维度1: 动态英雄流派机制契合度（当国服本英雄大样本已主导基座分时，规则权重同步收敛防重复计分）
             hero_delta = 0.0
             if hero_traits:
-                hero_delta, h_reason = evaluate_augment_hero_fit(name, hero_traits)
-                if h_reason:
+                raw_hd, h_reason = evaluate_augment_hero_fit(name, hero_traits)
+                # 特殊异化玩法保留 100% 实时机制权重；常规大样本按 1 - 0.65*w 平滑收敛防双重加分
+                rule_keep = 1.0 if build_style_tag.startswith("特殊·") else max(0.35, 1.0 - 0.65 * hero_data_weight)
+                hero_delta = round(raw_hd * rule_keep, 1)
+                if h_reason and abs(hero_delta) >= 2.0:
                     sign = "+" if hero_delta >= 0 else ""
                     reasons.append(f"{h_reason} ({sign}{hero_delta:.0f})")
 
-            # 维度2: 轮次阶段偏移（使用方差保守下界收缩，防小样本轮次虚高；不覆盖海克斯全局样本资格）
+            # 维度2: 轮次阶段偏移（优先叠加本英雄该轮次真实胜率偏移，否则走静态保守收缩偏移）
             raw_shift = self.store.stage_shifts.get((name, cur_stage), 0.0)
             raw_var = self.store.stage_shift_vars.get((name, cur_stage), 0.0)
             eff_shift, _stage_neff = calc_stage_shift_conservative(raw_shift, raw_var)
             stage_delta = max(-12.0, min(14.0, eff_shift * 85.0))
+            if isinstance(h_aug_rec, dict):
+                slot_map = h_aug_rec.get("slots") or {}
+                sw, sg = slot_map.get(cur_stage, (0, 0))
+                hw_all, hg_all = h_aug_rec.get("total", (0, 0))
+                if int(sg) >= 60 and int(hg_all) >= 120:
+                    slot_diff = (float(sw) / float(sg)) - (float(hw_all) / float(hg_all))
+                    s_w = float(sg) / (float(sg) + 400.0)
+                    local_sd = max(-12.0, min(14.0, slot_diff * 160.0))
+                    stage_delta = round((1.0 - s_w) * stage_delta + s_w * local_sd, 1)
             if stage_delta >= 3.0:
                 reasons.append(f"第{cur_stage}轮处于强势窗口 (+{stage_delta:.0f})")
             elif stage_delta <= -3.0:
@@ -233,12 +293,39 @@ class AugmentRecoEngine:
             if m_reason:
                 reasons.append(m_reason)
 
-            # 维度4: 与已选海克斯流派联动 / 互斥
+            # 维度4: 与已选海克斯流派联动 / 套装羁绊 / 国服实测双卡胜率 / 互斥
             synergy_delta, s_notes = evaluate_pair_synergy(name, picked)
-            # 联动与冲突说明置于最醒目位置
+            if picked and local_pair_stats and abs(synergy_delta) < 12.0:
+                for p_name in picked:
+                    pk = (name, p_name) if name < p_name else (p_name, name)
+                    pair_rec = local_pair_stats.get(pk)
+                    if pair_rec and pair_rec[1] >= 120:
+                        pw, pg = pair_rec
+                        p_hs, _pwl, p_lift = calc_hex_score(pw, pg, 0.50)
+                        if p_lift >= 3.0:
+                            p_add = round(min(12.0, (p_lift - 1.5) * 1.6 * (pg / (pg + 500.0))), 1)
+                            if p_add >= 2.0:
+                                synergy_delta = max(-45.0, min(28.0, synergy_delta + p_add))
+                                s_notes.append(f"实测联动【{p_name}】(+{p_add:.0f}，{pg}场胜率优势)")
             reasons = s_notes + reasons
 
-            if wilson_low is not None and vs_lift is not None:
+            # 维度5: 额外金币 / 属性锻造器 / 动态附赠词条边际效用修正（严防与大样本胜率重复计分）
+            c_bonus = card_bonuses[idx] if (card_bonuses and idx < len(card_bonuses)) else None
+            has_strong_data = bool(a_games >= SAMPLE_MIN_RECOMMEND or hero_aug_games >= 400)
+            econ_bonus_delta, econ_note = calc_bonus_gold_stat_delta(
+                name,
+                hero_traits,
+                cur_stage,
+                live_state=live_state,
+                has_strong_aug_data=has_strong_data,
+                extra_bonus=c_bonus,
+            )
+            if econ_note:
+                reasons.append(econ_note)
+
+            if hero_data_note:
+                reasons.insert(0, hero_data_note)
+            elif wilson_low is not None and vs_lift is not None:
                 reasons.insert(
                     0,
                     f"Wilson95下界 {wilson_low:.1%}（相对全局 {vs_lift:+.1f}%）",
@@ -247,7 +334,7 @@ class AugmentRecoEngine:
             if not reasons:
                 reasons.append(f"通用梯度 T{base_tier}（{rarity}阶稳健选项）")
 
-            raw_total = base_score + hero_delta + stage_delta + matchup_delta + synergy_delta
+            raw_total = base_score + hero_delta + stage_delta + matchup_delta + synergy_delta + econ_bonus_delta
             final_score = self._soft_saturate_score(raw_total)
 
             a_tier_lbl, a_can_rec, a_is_high = classify_sample_tier(a_games)
@@ -284,6 +371,9 @@ class AugmentRecoEngine:
                     stage_delta=round(stage_delta, 1),
                     matchup_delta=round(matchup_delta, 1),
                     synergy_delta=round(synergy_delta, 1),
+                    econ_bonus_delta=round(econ_bonus_delta, 1),
+                    build_style_tag=build_style_tag,
+                    hero_aug_games=hero_aug_games,
                     games=a_games,
                     sample_tier=a_tier_lbl,
                     is_low_sample=a_is_low,

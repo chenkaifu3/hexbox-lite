@@ -488,6 +488,7 @@ class Hn1HexCrawler:
             hit_429 = False
             hit_transient_err = False
             new_edges: List[Tuple[int, int, Tuple[str, ...], Tuple[str, ...]]] = []
+            gid_to_game: Dict[int, dict] = {}
             crawled_marks: List[Tuple[str, int]] = []
             now_cut = int(time.time() * 1000) - _ACTIVE_WINDOW_MS
 
@@ -521,14 +522,25 @@ class Hn1HexCrawler:
                         er = extract_hex_edge_from_game(g)
                         if er is not None:
                             new_edges.append(er)
+                            gid_to_game[int(er[0])] = g
                             found_hex += 1
                     crawled_marks.append((pu, found_hex))
 
             inserted_rows = []
             if new_edges:
                 inserted_rows = self.cache_db.put_hyperedges_batch_new(self.region, new_edges)
-                for _gid, _gc, members, _winners in inserted_rows:
+                newly_games = []
+                for gid_ins, _gc, members, _winners in inserted_rows:
                     frontier.add_edge(members)
+                    g_obj = gid_to_game.get(int(gid_ins))
+                    if g_obj is not None:
+                        newly_games.append(g_obj)
+                # 零额外请求旁路增量沉淀国服「英雄×海克斯×轮次」与双卡组合真实胜率
+                if newly_games:
+                    try:
+                        self.cache_db.accumulate_augment_stats_batch(self.region, newly_games)
+                    except Exception:
+                        pass
             if crawled_marks:
                 new_crawled_cnt = self.cache_db.mark_crawled_players(self.region, crawled_marks)
                 frontier.crawled_players += new_crawled_cnt

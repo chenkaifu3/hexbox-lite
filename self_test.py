@@ -994,6 +994,24 @@ def run_tests() -> None:
     assert r_geo.width() <= 360, f"隐藏分面板过宽: {r_geo.width()}"
     assert r_geo.x() <= 40 and r_geo.y() >= 140, f"隐藏分未停靠左上角偏下: {r_geo}"
     assert not r_geo.intersects(a_geo), f"隐藏分与选牌面板发生叠放! roster={r_geo}, aug={a_geo}"
+    # 校验选牌浮窗内三张评分卡与游戏三张海克斯卡中心横坐标 (30.83% / 50.00% / 69.22%) 1:1 严格对齐
+    app.processEvents()
+    slot_centers = []
+    for i_c in range(win.augment_overlay.cards_layout.count()):
+        w_c = win.augment_overlay.cards_layout.itemAt(i_c).widget()
+        if w_c is not None:
+            g_pos = w_c.mapToGlobal(w_c.rect().center())
+            slot_centers.append(g_pos.x())
+    if len(slot_centers) == 3:
+        from overlay_ui import phys_to_logical_rect as _p2l
+        _lx, _ly, _lw, _lh = _p2l(*sim_game_rect)
+        _eff_w = min(float(_lw), float(_lh) * (16.0 / 9.0))
+        _x_off = (float(_lw) - _eff_w) * 0.5
+        exp_cx = [_lx + _x_off + _eff_w * p for p in (0.3083, 0.5000, 0.6922)]
+        max_align_err = max(abs(slot_centers[k] - exp_cx[k]) for k in range(3))
+        assert max_align_err <= max(18.0, _eff_w * 0.015), (
+            f"三张选牌评分卡中心未与游戏海克斯牌对齐: actual={slot_centers} vs exp={exp_cx}"
+        )
 
     # 验证点击 × 关闭按钮可立即关闭面板，并触发选牌防自动弹回记录
     win._active_offer_names = [c.augment_name for c in sample_cards]
@@ -1440,6 +1458,69 @@ def run_tests() -> None:
         print(
             f"   PASS: v1.9.8提速严格等价性(向量化误差={max_vec_err:.1e} | 5折切片diff_nnz=0 | "
             f"1步残差={st_chk['stage1_agreement']:.5f})"
+        )
+
+        # 14) v2.0 选牌深度升级：特殊玩法动态流派 / 额外金币属性边际效用 / 26.x 套装 / SGP 海克斯增量聚合
+        from lcu_client import LivePlayerBuildState
+        from synergy_rules import calc_bonus_gold_stat_delta, infer_live_hero_traits
+
+        mf = store.resolve_hero("赏金猎人")
+        assert mf is not None
+        live_ap_mf = LivePlayerBuildState(
+            level=11, current_gold=800, items_gold=6200,
+            item_ids=["6653", "6655"], item_names=["兰德里的折磨", "卢登的伙伴"],
+            attack_damage=85.0, ability_power=265.0, crit_chance=0.0,
+        )
+        t_ap_mf, tag_ap_mf = infer_live_hero_traits(mf, live_state=live_ap_mf)
+        assert "AP" in tag_ap_mf and t_ap_mf["ap_dot"] > 0.60 and t_ap_mf["crit"] < 0.45, (
+            f"AP 女枪特殊流派未正确识别: tag={tag_ap_mf}, traits={t_ap_mf}"
+        )
+        ev_ap_mf = reco_t.evaluate_cards(
+            ["炼狱导管", "升级：无尽之刃"], my_hero=mf, live_state=live_ap_mf
+        )
+        assert ev_ap_mf[0].final_score > ev_ap_mf[1].final_score + 8.0, (
+            f"AP 女枪选牌未反超纯暴击卡: 炼狱导管={ev_ap_mf[0].final_score} vs 无尽={ev_ap_mf[1].final_score}"
+        )
+        # 验证额外金币边际效用随轮次衰减（1轮 +500G >> 4轮 +500G）且属性利用率区分 AP/AD
+        d_g_s1, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=1, extra_bonus={"gold": 500})
+        d_g_s4, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=4, extra_bonus={"gold": 500})
+        assert d_g_s1 > d_g_s4 * 3.0 and d_g_s1 >= 4.0, f"额外金币轮次边际衰减异常: s1={d_g_s1}, s4={d_g_s4}"
+        d_ap_on_ap, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=2, extra_bonus={"stats": {"ap": 60}})
+        d_ad_on_ap, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=2, extra_bonus={"stats": {"ad": 35}})
+        assert d_ap_on_ap > d_ad_on_ap + 1.5, f"额外属性利用率未区分流派: ap={d_ap_on_ap}, ad={d_ad_on_ap}"
+        # 验证 26.x 套装凑套加分（夺金 + 升级：收集者 -> 金币雨套装 2件）
+        ev_set = reco_t.evaluate_cards(["升级：收集者"], my_hero=mf, selected_augments=["夺金"], stage=2)[0]
+        assert ev_set.synergy_delta >= 6.0, f"金币雨套装 2件套加分未生效: {ev_set}"
+        # 验证 SGP 旁路增量海克斯聚合 + 加载反哺
+        aug_a_id = store.augments_by_name["炼狱导管"].id
+        aug_b_id = store.augments_by_name["易损"].id
+        syn_aug_games = []
+        for gi in range(45):
+            win_f = gi < 32  # 71% 高胜率测试样本
+            syn_aug_games.append({
+                "gameId": 880000 + gi, "queueId": 2400, "gameDuration": 900,
+                "gameCreation": int(time.time() * 1000) - 3600_000,
+                "participants": [
+                    {
+                        "participantId": k + 1, "teamId": 100 if k < 5 else 200,
+                        "championId": int(mf.id) if k == 0 else 22,
+                        "stats": {
+                            "win": win_f if k < 5 else (not win_f),
+                            "playerAugment1": int(aug_a_id) if (k == 0 and aug_a_id.isdigit()) else 0,
+                            "playerAugment2": int(aug_b_id) if (k == 0 and aug_b_id.isdigit()) else 0,
+                        },
+                    }
+                    for k in range(10)
+                ],
+            })
+        added_ag = daily_db.accumulate_augment_stats_batch("HN1", syn_aug_games)
+        assert added_ag == 45, f"海克斯聚合入库局数异常: {added_ag}"
+        cnt_ag, h_ag_raw, p_ag_raw = daily_db.load_hero_aug_agg("HN1")
+        assert cnt_ag >= 45 and mf.id in h_ag_raw and aug_a_id in h_ag_raw[mf.id], "hero_aug_agg_v1 聚合失败!"
+        assert len(p_ag_raw) >= 1, "aug_pair_agg_v1 双卡组合聚合失败!"
+        print(
+            f"   PASS: v2.0选牌深度升级(AP女枪[{tag_ap_mf}] 炼狱={ev_ap_mf[0].final_score}>无尽={ev_ap_mf[1].final_score} | "
+            f"+500G 1轮+{d_g_s1} vs 4轮+{d_g_s4} | 套装+{ev_set.synergy_delta:.0f} | SGP海克斯聚合={cnt_ag}场)"
         )
     finally:
         daily_db.close()

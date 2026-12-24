@@ -19,6 +19,7 @@ from hex_score import (
     TEAR_MERGED_DISPLAY_NAMES,
     calc_hex_score,
     calc_item_hex_score,
+    calc_weighted_augment_hex_score,
     dedup_game_items_with_tear_merge,
     get_merged_item_display_name,
     is_completed_item,
@@ -325,6 +326,12 @@ class HexDataStore:
         self.hero_aug_matchup_games: Dict[str, Dict[str, int]] = {}
         # 本地对局聚合出的英雄装备 HexScore 排行（女神泪三系合并 + 65/35）
         self.local_hero_item_stats: Dict[str, List[ItemHexScoreResult]] = {}
+        # 本地 SGP 对局增量聚合出的国服真实「英雄×海克斯×轮次」与双卡组合统计
+        # hero_id -> {aug_name: {"total": (w, g), "slots": {1: (w,g), ...}, "hero_base_wr": float}}
+        self.local_hero_aug_stats: Dict[str, Dict[str, dict]] = {}
+        # (aug_name_a, aug_name_b) (有序) -> (wins, games)
+        self.local_aug_pair_stats: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        self.local_aug_agg_games: int = 0
         # hero_id -> {'damage': [19 quantiles], 'taken': [...], 'heal': [...]}
         self.benchmarks: Dict[str, Dict[str, List[float]]] = {}
         self.item_names: Dict[str, str] = {}
@@ -559,17 +566,21 @@ class HexDataStore:
             if sid and snm:
                 self.item_names[sid] = snm
 
+        aug_rarities = payload.get("augment_rarities") or {}
         for aid, aname in (payload.get("augments") or {}).items():
             sid = str(aid).strip()
             snm = str(aname).strip()
             if not sid or not snm:
                 continue
             self.extra_augment_id_names[sid] = snm
+            rar = str(aug_rarities.get(sid) or "黄金")
             if sid not in self.augments_by_id:
-                info = AugmentInfo(id=sid, name=snm, rarity="黄金", tier=3)
+                info = AugmentInfo(id=sid, name=snm, rarity=rar, tier=3)
                 self.augments_by_id[sid] = info
                 if snm not in self.augments_by_name:
                     self.augments_by_name[snm] = info
+            elif rar in ("白银", "黄金", "棱彩") and self.augments_by_id[sid].rarity == "黄金":
+                self.augments_by_id[sid].rarity = rar
             self.augment_aliases.setdefault(snm.lower(), snm)
 
     def _apply_local_overrides(self) -> None:
@@ -654,6 +665,84 @@ class HexDataStore:
 
         self.local_hero_item_stats = out
         return total_games
+
+    def aggregate_local_augment_rankings(self, cache_db, region: str = "HN1") -> int:
+        """
+        基于持久化增量聚合表 hero_aug_agg_v1 / aug_pair_agg_v1 毫秒级加载国服真实海克斯胜率：
+        - 首次流式回填 game_details_v2 历史详单（fetchmany 300 零内存峰值），此后爬虫每采新局自动累加；
+        - 按实际搭配场次加权反哺 augments_by_name 的全局 games/wins/HexScore（彻底解决 augments.json games=0）；
+        - 起步期保护（全库未满 150,000 局前，仅对达标 >=837 场的卡写全局 games，避免冷启动误将强卡一票否决为低样本）。
+        """
+        if not cache_db:
+            return 0
+        reg = (region or "HN1").upper()
+        try:
+            cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
+            agg_games_cnt, hero_aug_raw, pair_raw = cache_db.load_hero_aug_agg(reg)
+        except Exception:
+            return 0
+
+        self.local_aug_agg_games = int(agg_games_cnt)
+        hero_aug_out: Dict[str, Dict[str, dict]] = {}
+        # aug_name -> [(wins_c, games_c, hero_base_wr_c), ...] 用于按实际搭配场次加权求全服海克斯排行
+        global_aug_records: Dict[str, List[Tuple[int, int, float]]] = {}
+
+        for hid, aug_map in hero_aug_raw.items():
+            hero = self.heroes_by_id.get(hid)
+            h_base_wr = float(hero.win_rate) if hero else 0.50
+            h_dict: Dict[str, dict] = {}
+            for aid, slot_map in aug_map.items():
+                aname = self.get_augment_name_by_id(aid)
+                if not aname or aname.startswith("海克斯#"):
+                    continue
+                tot_w = sum(v[0] for v in slot_map.values())
+                tot_g = sum(v[1] for v in slot_map.values())
+                if tot_g <= 0:
+                    continue
+                h_dict[aname] = {
+                    "total": (tot_w, tot_g),
+                    "slots": dict(slot_map),
+                    "hero_base_wr": h_base_wr,
+                }
+                global_aug_records.setdefault(aname, []).append((tot_w, tot_g, h_base_wr))
+            if h_dict:
+                hero_aug_out[hid] = h_dict
+
+        # 反哺全局海克斯样本与 Wilson95 HexScore（全库满 15 万局后全面启用三档冷门拦截，此前仅对 >=837 场卡生效防冷启动误杀）
+        pool_mature = agg_games_cnt >= 150_000
+        for aname, recs in global_aug_records.items():
+            info = self.augments_by_name.get(aname)
+            if not info:
+                continue
+            tot_w = sum(r[0] for r in recs)
+            tot_g = sum(r[1] for r in recs)
+            if tot_g >= SAMPLE_MIN_RECOMMEND or pool_mature:
+                hs_val, w_low, _lift, _n = calc_weighted_augment_hex_score(recs)
+                s_tier, can_rec, hi_conf = classify_sample_tier(tot_g)
+                info.games = tot_g
+                info.wins = tot_w
+                info.wilson_wr_low = w_low
+                info.hex_score = hs_val
+                info.sample_tier = s_tier
+                info.can_recommend = can_rec
+                info.is_high_conf = hi_conf
+
+        pair_out: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        for (a1, a2), (pw, pg) in pair_raw.items():
+            n1 = self.get_augment_name_by_id(a1)
+            n2 = self.get_augment_name_by_id(a2)
+            if not n1 or not n2 or n1.startswith("海克斯#") or n2.startswith("海克斯#") or n1 == n2:
+                continue
+            pk = (n1, n2) if n1 < n2 else (n2, n1)
+            prev = pair_out.get(pk)
+            if prev is None:
+                pair_out[pk] = (pw, pg)
+            else:
+                pair_out[pk] = (prev[0] + pw, prev[1] + pg)
+
+        self.local_hero_aug_stats = hero_aug_out
+        self.local_aug_pair_stats = pair_out
+        return agg_games_cnt
 
     def get_hero_recommended_items(self, hero_id: str, limit: int = 4) -> List[Tuple[str, str, str]]:
         """

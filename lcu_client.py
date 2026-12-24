@@ -53,6 +53,38 @@ class RosterPlayer:
 
 
 @dataclass
+class LivePlayerBuildState:
+    """官方 127.0.0.1:2999/liveclientdata 只读局内实时出装与面板状态（零侵入）"""
+    level: int = 3
+    current_gold: float = 0.0
+    items_gold: float = 0.0
+    item_ids: List[str] = field(default_factory=list)
+    item_names: List[str] = field(default_factory=list)
+    attack_damage: float = 0.0
+    ability_power: float = 0.0
+    crit_chance: float = 0.0        # 归一化 0.0 ~ 1.0
+    attack_speed: float = 0.0
+    max_health: float = 0.0
+    armor: float = 0.0
+    magic_resist: float = 0.0
+    ability_haste: float = 0.0
+
+    @property
+    def net_worth(self) -> float:
+        return max(1400.0, float(self.current_gold) + float(self.items_gold))
+
+    def stage_from_level(self) -> int:
+        lv = int(self.level or 3)
+        if lv <= 5:
+            return 1
+        if lv <= 9:
+            return 2
+        if lv <= 13:
+            return 3
+        return 4
+
+
+@dataclass
 class GameSessionSnapshot:
     connected: bool
     phase: str = "Disconnected"
@@ -488,21 +520,31 @@ class LcuConnector:
                     items[str(it["id"])] = str(it["name"]).strip()
 
         augments: Dict[str, str] = {}
+        augment_rarities: Dict[str, str] = {}
         a_raw = self.get_json("/lol-game-data/assets/v1/cherry-augments.json")
         if not isinstance(a_raw, list):
             a_raw = self.get_json("/lol-game-data/assets/v1/cherry-augments")
         if isinstance(a_raw, list):
             for a in a_raw:
                 if isinstance(a, dict) and a.get("id"):
+                    sid = str(a["id"])
                     nm = str(a.get("nameTRA") or a.get("name") or "").strip()
                     if nm:
-                        augments[str(a["id"])] = nm
+                        augments[sid] = nm
+                        raw_r = str(a.get("rarity") or "").strip().lower()
+                        if "prism" in raw_r or raw_r == "3":
+                            augment_rarities[sid] = "棱彩"
+                        elif "gold" in raw_r or raw_r == "2":
+                            augment_rarities[sid] = "黄金"
+                        elif "silver" in raw_r or raw_r == "1":
+                            augment_rarities[sid] = "白银"
 
         return {
             "game_version": version,
             "champions": champions,
             "items": items,
             "augments": augments,
+            "augment_rarities": augment_rarities,
         }
 
     def _fetch_sgp_page_raw(
@@ -832,6 +874,77 @@ class LcuConnector:
                 self._history_mem_cache.clear()
         if puuid:
             self.cache_db.invalidate_player(reg, puuid)
+
+    def get_live_active_player_state(self, item_prices: Optional[Dict[str, int]] = None) -> Optional[LivePlayerBuildState]:
+        """
+        从官方本地只读端口 127.0.0.1:2999 读取当前玩家的实时等级、金币、已出装备与面板属性，
+        供选牌引擎精准判断轮次（3/7/11/15 级）、识别特殊玩法（如 AP 女枪/钢门卡特）与折算金币边际效用。
+        """
+        try:
+            r_ap = self._live_http.get("https://127.0.0.1:2999/liveclientdata/activeplayer", timeout=0.6)
+            if r_ap.status_code != 200:
+                return None
+            ap = r_ap.json()
+            if not isinstance(ap, dict):
+                return None
+            stats = ap.get("championStats") or {}
+            level = int(ap.get("level") or 3)
+            cur_gold = float(ap.get("currentGold") or 0.0)
+            crit_raw = float(stats.get("critChance") or 0.0)
+            crit_norm = crit_raw / 100.0 if crit_raw > 1.5 else crit_raw
+
+            act_name = str(ap.get("riotId") or ap.get("summonerName") or "").strip()
+            item_ids: List[str] = []
+            item_names: List[str] = []
+            items_gold = 0.0
+            try:
+                r_pl = self._live_http.get("https://127.0.0.1:2999/liveclientdata/playerlist", timeout=0.6)
+                if r_pl.status_code == 200:
+                    plist = r_pl.json()
+                    if isinstance(plist, list):
+                        act_lo = act_name.lower()
+                        act_base = act_lo.split("#")[0]
+                        for p in plist:
+                            if not isinstance(p, dict):
+                                continue
+                            rn = str(p.get("riotId") or p.get("summonerName") or "").strip().lower()
+                            gn = str(p.get("riotIdGameName") or "").strip().lower()
+                            if act_lo and (rn == act_lo or (act_base and (rn.split("#")[0] == act_base or gn == act_base))):
+                                for it in p.get("items") or []:
+                                    if not isinstance(it, dict):
+                                        continue
+                                    iid = str(it.get("itemID") or "").strip()
+                                    iname = str(it.get("displayName") or "").strip()
+                                    cnt = max(1, int(it.get("count") or 1))
+                                    pr = float(it.get("price") or 0.0)
+                                    if pr <= 0 and item_prices and iid in item_prices:
+                                        pr = float(item_prices[iid])
+                                    if iid and iid != "0":
+                                        item_ids.append(iid)
+                                        if iname:
+                                            item_names.append(iname)
+                                        items_gold += pr * cnt
+                                break
+            except Exception:
+                pass
+
+            return LivePlayerBuildState(
+                level=level,
+                current_gold=cur_gold,
+                items_gold=items_gold,
+                item_ids=item_ids,
+                item_names=item_names,
+                attack_damage=float(stats.get("attackDamage") or 0.0),
+                ability_power=float(stats.get("abilityPower") or 0.0),
+                crit_chance=max(0.0, min(1.0, crit_norm)),
+                attack_speed=float(stats.get("attackSpeed") or 0.0),
+                max_health=float(stats.get("maxHealth") or 0.0),
+                armor=float(stats.get("armor") or 0.0),
+                magic_resist=float(stats.get("magicResist") or 0.0),
+                ability_haste=float(stats.get("abilityHaste") or 0.0),
+            )
+        except Exception:
+            return None
 
     def get_live_client_playerlist(self) -> Tuple[Optional[str], List[dict]]:
         try:
