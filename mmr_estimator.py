@@ -3342,69 +3342,6 @@ class MmrEstimator:
             matches=records,
         )
 
-    def reevaluate_match_participants(self, rec: AnalyzedMatchRecord) -> AnalyzedMatchRecord:
-        """
-        战绩详情一键「刷新本局 / 补全新面孔」（纯无监督减法版）：
-        - 并发拉取本局 10 人近 40 场轻量化海斗战绩（耗时 ~1~2 秒），入库新超边并精准识别蓝红双方开黑车队；
-        - 严格保留已有稳定全局 CG 快照 (games >= 8) 玩家的冻结分，仅对未入快照或 <8 场低样本新面孔
-          执行干净单人 Nyström 投影补分，彻底杜绝局部小方程覆写全局最优解。
-        """
-        reg = self.lcu.get_active_region()
-        meta, axes_map, sorted_axes = self._ensure_region_snapshot_ready(reg)
-        all_rows: List[MatchParticipantRow] = list(rec.team_100) + list(rec.team_200)
-        valid_rows = [r for r in all_rows if r.puuid]
-        if not valid_rows:
-            return rec
-
-        def _pull_row(row: MatchParticipantRow) -> Tuple[str, List[dict], List[dict]]:
-            try:
-                gs = self.lcu.get_match_history(row.puuid, count=40, enrich_details=0)
-                h30 = self._filter_recent_30d_hex_aram(gs)
-                self._ingest_games_to_hyperedges(reg, h30)
-                return row.puuid, h30, self._filter_all_hex_aram(gs)
-            except Exception:
-                return row.puuid, [], []
-
-        histories: Dict[str, List[dict]] = {}
-        all_hex_histories: Dict[str, List[dict]] = {}
-        with ThreadPoolExecutor(max_workers=min(10, len(valid_rows))) as pool:
-            for pu, h30, all_h in pool.map(_pull_row, valid_rows):
-                histories[pu] = h30
-                all_hex_histories[pu] = all_h
-
-        for r in valid_rows:
-            h30 = histories.get(r.puuid, [])
-            sc = self._resolve_player_score(
-                reg, r.puuid, r.display_name, h30, meta, axes_map, sorted_axes,
-                force_refresh=True, all_hex_games=all_hex_histories.get(r.puuid, []),
-            )
-            if sc.mmr is not None:
-                r.estimated_mmr = sc.mmr
-                r.has_direct_anchor = True
-                r.snapshot_games = sc.games_count
-                r.is_low_sample = False
-
-        blue_mmrs = [r.estimated_mmr for r in rec.team_100 if r.estimated_mmr is not None]
-        red_mmrs = [r.estimated_mmr for r in rec.team_200 if r.estimated_mmr is not None]
-        rec.blue_avg_mmr = int(round(statistics.mean(blue_mmrs))) if blue_mmrs else None
-        rec.red_avg_mmr = int(round(statistics.mean(red_mmrs))) if red_mmrs else None
-        rec.blue_scored_count = len(blue_mmrs)
-        rec.red_scored_count = len(red_mmrs)
-        rec.ally_avg_mmr, rec.enemy_avg_mmr = (
-            (rec.blue_avg_mmr, rec.red_avg_mmr) if rec.my_row.team_id == 100 else (rec.red_avg_mmr, rec.blue_avg_mmr)
-        )
-        # 复用已拉齐的 10 人近 40 场战绩，直接产出最精准的蓝红双方车队分组
-        merged_games: List[dict] = []
-        seen_gids: Set[int] = set()
-        for pu_hist in all_hex_histories.values():
-            for gg in pu_hist:
-                gid_v = int(gg.get("gameId") or 0)
-                if gid_v and gid_v not in seen_gids:
-                    seen_gids.add(gid_v)
-                    merged_games.append(gg)
-        self._apply_parties_to_single_record(rec, merged_games, mark_resolved=True)
-        return rec
-
     # ---------------- 战绩单场双方组队标识识别（左：查询人组队段 / 右：蓝红双方车队） ----------------
     @staticmethod
     def _party_cn_label(group_idx: int) -> str:

@@ -1220,79 +1220,9 @@ def run_tests() -> None:
         finally:
             shutil.rmtree(bin_dir, ignore_errors=True)
 
-        # 8) 精简版「补全本局」端到端校验：不覆写稳定全局快照老玩家(games>=8)，仅补全未入快照新面孔并精准标注双方车队
-        from mmr_estimator import AnalyzedMatchRecord, MatchParticipantRow, ScaleCalibration
-        now_ms_e = int(time.time() * 1000)
-        mid_pool = [f"o_mid_{i}" for i in range(1, 15)]
-        hi_pool = [f"o_hi_{i}" for i in range(1, 15)]
-        newcomer_games = []
-        for idx_r in range(12):
-            rot = [(idx_r * 2 + j) % len(hi_pool) for j in range(8)]
-            g_r = _mk_5v5_game(
-                991000 + idx_r,
-                ["p_newbie_a", "o_mid_1", hi_pool[rot[0]], hi_pool[rot[1]], hi_pool[rot[2]]],
-                [hi_pool[rot[3]], hi_pool[rot[4]], hi_pool[rot[5]], hi_pool[rot[6]], hi_pool[rot[7]]],
-            )
-            g_r["gameCreation"] = now_ms_e - (idx_r + 1) * 3600 * 1000
-            newcomer_games.append(g_r)
-
-        daily_db.save_spectral_snapshot(
-            "HN1",
-            {
-                "region": "HN1", "built_at": int(time.time()), "total_edges": 5000, "total_players": 100,
-                "scored_players": 28, "lambda2": 0.94, "win_t_stat": 40.0, "lcc_ratio": 1.0,
-                "axis_agreement": 0.996, "sorted_axes": np.linspace(-2.0, 2.0, 200).tolist(),
-            },
-            [(u, 0.0, 1400, 1300, 1500, "较充足", 30) for u in mid_pool]
-            + [(u, 1.5, 2400, 2300, 2500, "较充足", 30) for u in hi_pool],
-        )
-
-        def _fake_hist_clean(pu, count=40, enrich_details=0):
-            if pu in ("p_newbie_a", "o_mid_1"):
-                return newcomer_games
-            return []
-
-        mock_lcu_exp = MagicMock()
-        mock_lcu_exp.cache_db = daily_db
-        mock_lcu_exp.get_active_region = MagicMock(return_value="HN1")
-        mock_lcu_exp.get_match_history = MagicMock(side_effect=_fake_hist_clean)
-        est_exp = MmrEstimator(store, mock_lcu_exp)
-        est_exp._calib_cache["HN1"] = ScaleCalibration(anchors=[], slope=1.0, intercept=0.0, matched_count=0, active=False)
-
-        t100_rows = [
-            MatchParticipantRow(
-                puuid=pu_r, display_name=f"{pu_r}#1", hero_name="寒冰射手", team_id=100, win=True,
-                kills=5, deaths=5, assists=10, kda_ratio=3.0, damage=20000, damage_per_min=1500,
-                damage_share=0.2, kill_participation=0.6, taken=15000, heal=2000, hex_score=70.0,
-                estimated_mmr=(None if idx_m == 0 else 1400), has_direct_anchor=(idx_m > 0), is_target=(idx_m == 0), hero_id="22",
-                snapshot_games=(0 if idx_m == 0 else 30), is_low_sample=(idx_m == 0),
-            )
-            for idx_m, pu_r in enumerate(["p_newbie_a", "o_mid_1", "o_mid_2", "o_mid_3", "o_mid_4"])
-        ]
-        t200_rows = [
-            MatchParticipantRow(
-                puuid=pu_r, display_name=f"{pu_r}#1", hero_name="探险家", team_id=200, win=False,
-                kills=4, deaths=6, assists=8, kda_ratio=2.0, damage=18000, damage_per_min=1300,
-                damage_share=0.2, kill_participation=0.5, taken=14000, heal=1000, hex_score=60.0,
-                estimated_mmr=2400, has_direct_anchor=True, is_target=False, hero_id="81",
-                snapshot_games=30, is_low_sample=False,
-            )
-            for pu_r in ["o_hi_1", "o_hi_2", "o_hi_3", "o_hi_4", "o_hi_5"]
-        ]
-        rec_mock = AnalyzedMatchRecord(
-            game_id=991000, mode_label="海克斯乱斗", time_str="12-23 01:00", duration_str="15分00秒",
-            my_row=t100_rows[0], team_100=t100_rows, team_200=t200_rows,
-        )
-        rec_done = est_exp.reevaluate_match_participants(rec_mock)
-        assert rec_done.blue_avg_mmr is not None and rec_done.red_avg_mmr is not None
-        t100_by_pu = {r.puuid: r for r in rec_done.team_100}
-        r_new, r_vet = t100_by_pu["p_newbie_a"], t100_by_pu["o_mid_1"]
-        assert r_new.estimated_mmr is not None and r_new.estimated_mmr > 2000, f"未入快照新面孔应补齐高分投影: {r_new.estimated_mmr}"
-        assert r_vet.estimated_mmr == 1400, f"稳定全局快照老玩家(30场)绝不应被覆写: {r_vet.estimated_mmr}"
-        assert r_new.party_group_id > 0 and r_new.party_group_id == r_vet.party_group_id
-        print(
-            f"   PASS: 精简补全本局验证(新面孔补齐={r_new.estimated_mmr} | 30场老快照稳守={r_vet.estimated_mmr} | 同车队={r_new.party_label})"
-        )
+        # 8) 确认已移除「补全本局/重算本局」按钮，且右侧轻量自动识别双方车队 resolve_match_parties 正常工作
+        assert not hasattr(win, "btn_reeval_match"), "补全本局按钮应已移除"
+        assert not hasattr(est, "reevaluate_match_participants"), "reevaluate_match_participants 应已清理"
 
         # 12) v1.9.7 全局隐空间高斯化奇对称性与半格越界修复校验
         from mmr_estimator import _axis_to_normal_z

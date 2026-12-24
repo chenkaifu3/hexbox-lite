@@ -1713,28 +1713,6 @@ class MatchPartyWorker(QThread):
             pass
 
 
-class MatchReevalWorker(QThread):
-    finished_ok = pyqtSignal(int, object)
-    failed_err = pyqtSignal(str)
-
-    def __init__(self, lcu: LcuConnector, estimator: MmrEstimator, match_idx: int, rec: AnalyzedMatchRecord):
-        super().__init__()
-        self.lcu = lcu
-        self.estimator = estimator
-        self.match_idx = match_idx
-        self.rec = rec
-
-    def run(self) -> None:
-        try:
-            if not self.lcu.discover():
-                self.failed_err.emit("未检测到运行中的英雄联盟客户端，无法拉取实时战绩重算。")
-                return
-            updated = self.estimator.reevaluate_match_participants(self.rec)
-            self.finished_ok.emit(self.match_idx, updated)
-        except Exception as e:
-            self.failed_err.emit(f"重算异常：{e}")
-
-
 class ProfileQueryWorker(QThread):
     finished_ok = pyqtSignal(object)
     failed_err = pyqtSignal(str)
@@ -1829,7 +1807,6 @@ class MainControlWindow(QMainWindow):
         self._f8_was_down: bool = False
         self._snapshot_worker: Optional[SnapshotRebuildWorker] = None
         self._version_worker: Optional[VersionSyncWorker] = None
-        self._reeval_worker: Optional[MatchReevalWorker] = None
         self._party_workers: set[MatchPartyWorker] = set()
         self._party_pending_gids: set[int] = set()
         self._auto_synced_version: bool = False
@@ -2205,13 +2182,6 @@ class MainControlWindow(QMainWindow):
         self.lbl_team_avg.setTextFormat(Qt.RichText)
         tb_lay.addWidget(self.lbl_team_avg, 1)
 
-        self.btn_reeval_match = QPushButton("补全本局")
-        self.btn_reeval_match.setObjectName("CompactBtn")
-        self.btn_reeval_match.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_reeval_match.setEnabled(False)
-        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗：精准补齐双方车队并估算未入快照新面孔（不覆写稳定全局快照）")
-        self.btn_reeval_match.clicked.connect(self._on_reeval_match_clicked)
-        tb_lay.addWidget(self.btn_reeval_match)
         rw_lay.addWidget(self.team_banner)
 
         self.detail_table = QTableWidget(0, 8)
@@ -3084,45 +3054,9 @@ class MainControlWindow(QMainWindow):
             sel = 0 if (keep_selected_row is None or keep_selected_row < 0 or keep_selected_row >= len(prof.matches)) else keep_selected_row
             self.match_list.setCurrentRow(sel)
             self._on_match_selected(sel)
-            self.btn_reeval_match.setEnabled(True)
         else:
             self.detail_table.setRowCount(0)
             self.lbl_team_avg.setText("暂无可展示的单场 10 人详单")
-            self.btn_reeval_match.setEnabled(False)
-
-    def _on_reeval_match_clicked(self) -> None:
-        if not self.current_analysis:
-            return
-        idx = self.match_list.currentRow()
-        if idx < 0 or idx >= len(self.current_analysis.matches):
-            return
-        if self._reeval_worker is not None and self._reeval_worker.isRunning():
-            return
-        rec = self.current_analysis.matches[idx]
-        self.btn_reeval_match.setEnabled(False)
-        self.btn_reeval_match.setText("重算中...")
-        self._reeval_worker = MatchReevalWorker(self.lcu, self.estimator, idx, rec)
-        self._reeval_worker.finished_ok.connect(self._on_match_reeval_done)
-        self._reeval_worker.failed_err.connect(self._on_match_reeval_failed)
-        self._reeval_worker.start()
-
-    def _on_match_reeval_done(self, idx: int, updated_rec: AnalyzedMatchRecord) -> None:
-        self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("补全本局")
-        if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
-            return
-        self.current_analysis.matches[idx] = updated_rec
-        # 同步刷新左侧对应对局卡片的均分与组队段
-        item = self.match_list.item(idx)
-        if item is not None:
-            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store, theme=self._theme))
-        if self.match_list.currentRow() == idx:
-            self._render_match_detail_table(updated_rec)
-
-    def _on_match_reeval_failed(self, err: str) -> None:
-        self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("补全本局")
-        self._refresh_pool_status_label(err)
 
     def _on_match_selected(self, idx: int) -> None:
         if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
