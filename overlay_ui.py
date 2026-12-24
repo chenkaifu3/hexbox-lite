@@ -53,6 +53,7 @@ from PyQt5.QtWidgets import (
 )
 
 from asset_manager import GameAssetManager
+from cache_store import normalize_patch_version
 from daily_updater import DailyUpdateManager
 from data_loader import HeroInfo, HexDataStore
 from synergy_rules import build_hero_traits
@@ -98,6 +99,53 @@ def _fmt_sample_count(games: int) -> str:
     if games > 0:
         return f"{games:,}场"
     return ""
+
+
+def _fmt_short_patch(ver: str) -> str:
+    p = normalize_patch_version(ver or "")
+    if p:
+        return f"v{p}"
+    s = str(ver or "").strip()
+    if not s:
+        return "基础包"
+    return f"v{s.split('+')[0][:12]}"
+
+
+def _fmt_compact_num(n: int) -> str:
+    v = int(n or 0)
+    if v >= 10000:
+        return f"{v / 10000:.1f}万"
+    return f"{v:,}"
+
+
+_PHASE_CN_MAP: Dict[str, str] = {
+    "None": "在线",
+    "Lobby": "大厅",
+    "Matchmaking": "匹配中",
+    "ReadyCheck": "准备确认",
+    "ChampSelect": "选人",
+    "GameStart": "载入中",
+    "InProgress": "对局中",
+    "Reconnect": "重连中",
+    "WaitingForStats": "结算中",
+    "PreEndOfGame": "结算中",
+    "EndOfGame": "结算",
+}
+
+# 查询人本局组队段（左侧战绩卡片胶囊配色：text, bg, fg, border）
+_PARTY_SIZE_STYLE: Dict[int, Tuple[str, str, str, str]] = {
+    1: ("单排", "rgba(148, 163, 184, 18)", "#8B949E", "rgba(148, 163, 184, 48)"),
+    2: ("双排", "rgba(96, 165, 250, 36)", "#93C5FD", "rgba(96, 165, 250, 125)"),
+    3: ("三排", "rgba(245, 185, 66, 40)", "#FDE08D", "rgba(245, 185, 66, 140)"),
+    4: ("四排", "rgba(192, 132, 252, 42)", "#E9D5FF", "rgba(192, 132, 252, 145)"),
+    5: ("五排", "rgba(244, 114, 182, 42)", "#FBCFE8", "rgba(244, 114, 182, 145)"),
+}
+
+# 右侧对局详情同阵营车队胶囊配色（队一=琥珀金, 队二=亮紫罗兰）
+_DETAIL_PARTY_PALETTES: Dict[int, Tuple[str, str, str]] = {
+    1: ("rgba(245, 185, 66, 42)", "#FDE08D", "rgba(245, 185, 66, 150)"),
+    2: ("rgba(192, 132, 252, 42)", "#E9D5FF", "rgba(192, 132, 252, 150)"),
+}
 
 
 def clean_reason_text(s: str) -> str:
@@ -452,6 +500,22 @@ class MatchCardWidget(QFrame):
                 f"color: {'#DFC184' if kp_pct >= 70 else '#9CA3AF'};"
             )
             row1.addWidget(kp_lbl)
+
+        # 查询人本局组队段胶囊（单排 / 双排 / 三排 / 四排 / 五排）
+        p_sz = max(1, min(5, int(getattr(rec, "target_party_size", 1) or 1)))
+        p_txt, p_bg, p_fg, p_bdr = _PARTY_SIZE_STYLE.get(p_sz, _PARTY_SIZE_STYLE[1])
+        party_badge = QLabel(p_txt)
+        party_badge.setStyleSheet(
+            f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
+            f"border-radius: 3px; padding: 0px 4px; font-size: 7.7pt; "
+            f"font-weight: {'bold' if p_sz >= 2 else 'normal'};"
+        )
+        mates = getattr(rec, "target_party_mates", None) or []
+        if mates:
+            party_badge.setToolTip(f"本局{p_txt}搭档：" + "、".join(mates))
+        else:
+            party_badge.setToolTip("本局单排")
+        row1.addWidget(party_badge)
 
         if rec.is_mvp:
             mvp_lbl = QLabel("MVP")
@@ -1555,17 +1619,42 @@ class SnapshotRebuildWorker(QThread):
 class VersionSyncWorker(QThread):
     finished_ok = pyqtSignal(bool, str)
 
-    def __init__(self, store: HexDataStore, lcu: LcuConnector):
+    def __init__(self, store: HexDataStore, lcu: LcuConnector, silent_if_unchanged: bool = True):
         super().__init__()
         self.store = store
         self.lcu = lcu
+        self.silent_if_unchanged = silent_if_unchanged
 
     def run(self) -> None:
         try:
-            ok, msg = self.store.sync_from_lcu(self.lcu)
+            ok, msg = self.store.sync_from_lcu(
+                self.lcu, silent_if_unchanged=self.silent_if_unchanged
+            )
             self.finished_ok.emit(ok, msg)
         except Exception as e:
-            self.finished_ok.emit(False, f"同步异常：{e}")
+            if not self.silent_if_unchanged:
+                self.finished_ok.emit(False, f"同步异常：{e}")
+
+
+class MatchPartyWorker(QThread):
+    """右侧选中单场战绩后异步补齐蓝红双方车队分组（鸽巢原理轻请求，~0.3s）"""
+    finished_ok = pyqtSignal(str, int, object)
+
+    def __init__(self, lcu: LcuConnector, estimator: MmrEstimator, profile_puuid: str, rec: AnalyzedMatchRecord):
+        super().__init__()
+        self.lcu = lcu
+        self.estimator = estimator
+        self.profile_puuid = profile_puuid
+        self.rec = rec
+
+    def run(self) -> None:
+        try:
+            if not self.lcu.discover():
+                return
+            updated = self.estimator.resolve_match_parties(self.rec)
+            self.finished_ok.emit(self.profile_puuid, int(updated.game_id), updated)
+        except Exception:
+            pass
 
 
 class MatchReevalWorker(QThread):
@@ -1685,6 +1774,9 @@ class MainControlWindow(QMainWindow):
         self._snapshot_worker: Optional[SnapshotRebuildWorker] = None
         self._version_worker: Optional[VersionSyncWorker] = None
         self._reeval_worker: Optional[MatchReevalWorker] = None
+        self._party_workers: set[MatchPartyWorker] = set()
+        self._party_pending_gids: set[int] = set()
+        self._auto_synced_version: bool = False
         self._crawler_resume_after_rebuild: bool = False
         self._ui_snap_meta_cache: Optional[dict] = None
         self._ui_snap_meta_ts: float = 0.0
@@ -1776,6 +1868,11 @@ class MainControlWindow(QMainWindow):
         self.crawler.stop()
         self.worker.stop()
         self.worker.wait(1500)
+        if self._version_worker is not None and self._version_worker.isRunning():
+            self._version_worker.wait(800)
+        for pw in list(self._party_workers):
+            if pw.isRunning():
+                pw.wait(500)
         self.champ_select_overlay.close()
         self.augment_overlay.close()
         self.roster_overlay.close()
@@ -1842,18 +1939,18 @@ class MainControlWindow(QMainWindow):
 
         # 1. 顶部客户端状态条
         top_status_row = QHBoxLayout()
-        self.lcu_status_lbl = QLabel("客户端状态：等待连接英雄联盟客户端")
-        self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #8B949E;")
+        self.lcu_status_lbl = QLabel("未连接客户端")
+        self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #8B949E;")
         top_status_row.addWidget(self.lcu_status_lbl, 1)
 
         self.picked_status_lbl = QLabel("")
-        self.picked_status_lbl.setStyleSheet("font-size: 9.4pt; color: #D1D5DB;")
+        self.picked_status_lbl.setStyleSheet("font-size: 9.2pt; color: #D1D5DB;")
         top_status_row.addWidget(self.picked_status_lbl)
 
-        self.btn_reset_picked = QPushButton("清空已选牌")
+        self.btn_reset_picked = QPushButton("清空已选")
         self.btn_reset_picked.setStyleSheet(
             "QPushButton { background: transparent; color: #8B949E; border: 1px solid #30363D; "
-            "border-radius: 4px; padding: 2px 9px; font-size: 8.8pt; }"
+            "border-radius: 4px; padding: 2px 9px; font-size: 8.6pt; }"
             "QPushButton:hover { color: #E5E7EB; border-color: #484F58; }"
         )
         self.btn_reset_picked.clicked.connect(self._clear_picked_augments)
@@ -1861,31 +1958,31 @@ class MainControlWindow(QMainWindow):
         top_status_row.addWidget(self.btn_reset_picked)
         root.addLayout(top_status_row)
 
-        # 2. 三大功能开关卡片
+        # 2. 三大功能开关卡片（精简短文案）
         switches_row = QHBoxLayout()
         switches_row.setSpacing(12)
 
         self.sw_champ = FeatureSwitchCard(
-            title="选人界面胜率与评级",
-            subtitle="选英雄阶段透明悬浮当前与替补席英雄胜率、T0~T5 等级",
+            title="选人胜率评级",
+            subtitle="悬浮当前与替补席胜率、T级",
             initial=True,
         )
         self.sw_champ.toggled.connect(self._on_champ_switch_toggled)
 
         self.sw_roster = FeatureSwitchCard(
-            title="进局自动显示双方隐藏分",
-            subtitle="游戏左上角半透明悬浮 10 人海斗分与开黑标注（可拖动 / 点 × 关闭 / F8 唤出）",
+            title="局内双方隐藏分",
+            subtitle="悬浮10人海斗分与车队 · F8",
             initial=True,
-            action_label="F8 面板",
+            action_label="F8",
             on_action=self.toggle_roster_overlay,
         )
         self.sw_roster.toggled.connect(self._on_roster_switch_toggled)
 
         self.sw_ocr = FeatureSwitchCard(
-            title="局内选牌联动打分",
-            subtitle="三选一卡片上方半透明悬浮四维评分（可拖动 / 点 × 关闭 / F9 重扫）",
+            title="局内选牌打分",
+            subtitle="卡片上方悬浮评分 · F9",
             initial=True,
-            action_label="F9 扫牌",
+            action_label="F9",
             on_action=self.manual_ocr_scan,
         )
 
@@ -1894,15 +1991,15 @@ class MainControlWindow(QMainWindow):
         switches_row.addWidget(self.sw_ocr, 1)
         root.addLayout(switches_row)
 
-        # 2.5 极简艾欧尼亚海斗数据池与版本持续更新控制条
+        # 2.5 极简艾欧尼亚海斗数据池控制条（版本同步已改为启动后后台静默执行）
         pool_bar = QFrame()
         pool_bar.setObjectName("TeamBanner")
         pb_lay = QHBoxLayout(pool_bar)
         pb_lay.setContentsMargins(14, 7, 14, 7)
-        pb_lay.setSpacing(10)
+        pb_lay.setSpacing(8)
 
-        self.lbl_pool_status = QLabel("艾欧尼亚(HN1)海斗池：读取中...")
-        self.lbl_pool_status.setStyleSheet("font-size: 9.1pt; color: #9CA3AF; border: none;")
+        self.lbl_pool_status = QLabel("HN1 读取中...")
+        self.lbl_pool_status.setStyleSheet("font-size: 9pt; color: #9CA3AF; border: none;")
         pb_lay.addWidget(self.lbl_pool_status, 1)
 
         self.btn_crawl = QPushButton("开始采集")
@@ -1910,46 +2007,35 @@ class MainControlWindow(QMainWindow):
         self.btn_crawl.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_crawl.setStyleSheet(
             "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
             "QPushButton:hover { background-color: #2B313C; }"
         )
         self.btn_crawl.clicked.connect(self._on_toggle_crawler)
         pb_lay.addWidget(self.btn_crawl)
 
-        self.btn_rebuild = QPushButton("重建谱快照")
+        self.btn_rebuild = QPushButton("重建快照")
         self.btn_rebuild.setObjectName("SecondaryBtn")
         self.btn_rebuild.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_rebuild.setStyleSheet(
             "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
             "QPushButton:hover { background-color: #2B313C; }"
         )
         self.btn_rebuild.clicked.connect(self._on_rebuild_snapshot_clicked)
         pb_lay.addWidget(self.btn_rebuild)
 
-        self.btn_sync_ver = QPushButton("同步游戏版本")
-        self.btn_sync_ver.setObjectName("SecondaryBtn")
-        self.btn_sync_ver.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_sync_ver.setStyleSheet(
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
-        self.btn_sync_ver.clicked.connect(self._on_sync_version_clicked)
-        pb_lay.addWidget(self.btn_sync_ver)
-
-        self.btn_calib = QPushButton("官网标尺校准")
+        self.btn_calib = QPushButton("标尺校准")
         self.btn_calib.setObjectName("SecondaryBtn")
         self.btn_calib.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_calib.setStyleSheet(
             "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 12px; font-size: 9pt; }"
+            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
             "QPushButton:hover { background-color: #2B313C; }"
         )
         self.btn_calib.clicked.connect(self._on_open_calibration_dialog)
         pb_lay.addWidget(self.btn_calib)
 
-        self.btn_daily_auto = QPushButton("自动日更：开")
+        self.btn_daily_auto = QPushButton("日更:开")
         self.btn_daily_auto.setObjectName("SecondaryBtn")
         self.btn_daily_auto.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_daily_auto.clicked.connect(self._on_open_daily_dialog)
@@ -1966,12 +2052,12 @@ class MainControlWindow(QMainWindow):
 
         s_bar = QHBoxLayout()
         s_bar.setSpacing(10)
-        s_title = QLabel("隐藏分查询与战绩分析")
-        s_title.setStyleSheet("font-size: 10.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+        s_title = QLabel("海斗分与战绩")
+        s_title.setStyleSheet("font-size: 10.6pt; font-weight: bold; color: #E5E7EB; border: none;")
         s_bar.addWidget(s_title)
 
         self.inp_search = QLineEdit()
-        self.inp_search.setPlaceholderText("输入 游戏名#编号 查询本服预估海斗分与近期战绩（回车查询）")
+        self.inp_search.setPlaceholderText("游戏名#编号（回车查询）")
         self.inp_search.returnPressed.connect(self.on_search_clicked)
         s_bar.addWidget(self.inp_search, 1)
 
@@ -1981,7 +2067,7 @@ class MainControlWindow(QMainWindow):
         self.btn_search.clicked.connect(self.on_search_clicked)
         s_bar.addWidget(self.btn_search)
 
-        self.btn_me = QPushButton("查我自己")
+        self.btn_me = QPushButton("查自己")
         self.btn_me.setObjectName("SecondaryBtn")
         self.btn_me.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_me.clicked.connect(lambda: self.trigger_profile_query("", force_refresh=True))
@@ -1992,7 +2078,7 @@ class MainControlWindow(QMainWindow):
         metrics_row = QHBoxLayout()
         metrics_row.setSpacing(12)
 
-        # 卡 1：主视觉焦点卡（超大号预估海斗分 + 右上分段胶囊 + 底部来源摘要）
+        # 卡 1：主视觉焦点卡（超大号预估海斗分 + 右上分段胶囊）
         self.box_mmr = QFrame()
         self.box_mmr.setStyleSheet(
             "QFrame { background-color: #1A2230; border: 1px solid #2F405B; "
@@ -2005,7 +2091,7 @@ class MainControlWindow(QMainWindow):
         b1_top.setSpacing(6)
         self.m1_title = QLabel("预估海斗分")
         self.m1_title.setStyleSheet("font-size: 8.9pt; font-weight: bold; color: #9FB4D1; border: none; background: transparent;")
-        self.m1_badge = QLabel("等待查询")
+        self.m1_badge = QLabel("待查询")
         self.m1_badge.setStyleSheet(
             "background: rgba(91, 155, 240, 32); color: #8AC0FF; border: none; "
             "border-radius: 4px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
@@ -2018,20 +2104,20 @@ class MainControlWindow(QMainWindow):
         self.m1_val.setStyleSheet("font-size: 21pt; font-weight: bold; color: #F8FAFC; border: none; background: transparent;")
         b1_lay.addWidget(self.m1_val)
 
-        self.m1_sub = QLabel("基于近 30 天艾欧尼亚超图谱分解（中位 1367 · 前1% 2800）")
+        self.m1_sub = QLabel("近30天海斗谱分解")
         self.m1_sub.setWordWrap(True)
         self.m1_sub.setStyleSheet("font-size: 8.4pt; color: #8B9BB0; border: none; background: transparent;")
         b1_lay.addWidget(self.m1_sub)
         b1_lay.addStretch(1)
 
-        # 卡 2：置信区间与数据量 + 近期开黑同队
+        # 卡 2：参考区间与同队
         self.box_ci = QFrame()
         self.box_ci.setObjectName("MetricBox")
         b2_lay = QVBoxLayout(self.box_ci)
         b2_lay.setContentsMargins(14, 11, 14, 11)
         b2_lay.setSpacing(5)
         b2_top = QHBoxLayout()
-        self.m2_title = QLabel("参考区间与置信度")
+        self.m2_title = QLabel("参考区间")
         self.m2_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         self.m2_badge = QLabel("--")
         self.m2_badge.setStyleSheet(
@@ -2046,20 +2132,20 @@ class MainControlWindow(QMainWindow):
         self.m2_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
         b2_lay.addWidget(self.m2_val)
 
-        self.m2_sub = QLabel("5 折超边重采样位置抖动评估")
+        self.m2_sub = QLabel("5折重采样波动")
         self.m2_sub.setWordWrap(True)
         self.m2_sub.setStyleSheet("font-size: 8.4pt; color: #8B949E; border: none; background: transparent;")
         b2_lay.addWidget(self.m2_sub)
         b2_lay.addStretch(1)
 
-        # 卡 3：近期胜率、KDA、参团、伤占与场均评分
+        # 卡 3：近期胜率与评分
         self.box_perf = QFrame()
         self.box_perf.setObjectName("MetricBox")
         b3_lay = QVBoxLayout(self.box_perf)
         b3_lay.setContentsMargins(14, 11, 14, 11)
         b3_lay.setSpacing(5)
         b3_top = QHBoxLayout()
-        self.m3_title = QLabel("近期战绩表现")
+        self.m3_title = QLabel("近期表现")
         self.m3_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         self.m3_badge = QLabel("评分 --")
         self.m3_badge.setStyleSheet(
@@ -2075,27 +2161,27 @@ class MainControlWindow(QMainWindow):
         self.m3_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
         b3_lay.addWidget(self.m3_val)
 
-        self.m3_sub = QLabel("海斗分看匹配位置，本局评分看单场发挥")
+        self.m3_sub = QLabel("胜率 · KDA · 参团 · 伤占")
         self.m3_sub.setTextFormat(Qt.RichText)
         self.m3_sub.setWordWrap(True)
         self.m3_sub.setStyleSheet("font-size: 8.5pt; color: #9CA3AF; border: none; background: transparent;")
         b3_lay.addWidget(self.m3_sub)
         b3_lay.addStretch(1)
 
-        # 卡 4：近期常用英雄（真实头像横排列表）
+        # 卡 4：常用英雄
         self.box_heroes = QFrame()
         self.box_heroes.setObjectName("MetricBox")
         b4_lay = QVBoxLayout(self.box_heroes)
         b4_lay.setContentsMargins(14, 10, 14, 10)
         b4_lay.setSpacing(4)
-        self.m4_title = QLabel("近期常用英雄")
+        self.m4_title = QLabel("常用英雄")
         self.m4_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         b4_lay.addWidget(self.m4_title)
 
         self.top_heroes_lay = QVBoxLayout()
         self.top_heroes_lay.setContentsMargins(0, 0, 0, 0)
         self.top_heroes_lay.setSpacing(4)
-        self.m4_empty_lbl = QLabel("查询玩家后展示常用英雄与胜率")
+        self.m4_empty_lbl = QLabel("查分后展示")
         self.m4_empty_lbl.setStyleSheet("font-size: 8.6pt; color: #6B7280; border: none; background: transparent;")
         self.top_heroes_lay.addWidget(self.m4_empty_lbl)
         b4_lay.addLayout(self.top_heroes_lay)
@@ -2117,8 +2203,8 @@ class MainControlWindow(QMainWindow):
         lw_lay = QVBoxLayout(left_wrap)
         lw_lay.setContentsMargins(0, 0, 0, 0)
         lw_lay.setSpacing(6)
-        self.lbl_list_head = QLabel("近期对局列表（含双方队伍均分）")
-        self.lbl_list_head.setStyleSheet("font-size: 9.6pt; font-weight: bold; color: #9CA3AF;")
+        self.lbl_list_head = QLabel("近期对局")
+        self.lbl_list_head.setStyleSheet("font-size: 9.5pt; font-weight: bold; color: #9CA3AF;")
         lw_lay.addWidget(self.lbl_list_head)
 
         self.match_list = QListWidget()
@@ -2138,17 +2224,17 @@ class MainControlWindow(QMainWindow):
         self.team_banner.setObjectName("TeamBanner")
         tb_lay = QHBoxLayout(self.team_banner)
         tb_lay.setContentsMargins(14, 8, 14, 8)
-        self.lbl_team_avg = QLabel("选择左侧对局查看蓝红双方平均海斗分与同局 10 人详单（双击同局玩家可穿透查分）")
+        self.lbl_team_avg = QLabel("选择左侧对局查看双方均分与车队详情（双击玩家查分）")
         self.lbl_team_avg.setWordWrap(True)
         self.lbl_team_avg.setTextFormat(Qt.RichText)
-        self.lbl_team_avg.setStyleSheet("font-size: 9.8pt; font-weight: bold; color: #E5E7EB; border: none;")
+        self.lbl_team_avg.setStyleSheet("font-size: 9.6pt; font-weight: bold; color: #E5E7EB; border: none;")
         tb_lay.addWidget(self.lbl_team_avg, 1)
 
-        self.btn_reeval_match = QPushButton("精准重算本局10人")
+        self.btn_reeval_match = QPushButton("重算本局")
         self.btn_reeval_match.setObjectName("SecondaryBtn")
         self.btn_reeval_match.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_reeval_match.setEnabled(False)
-        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗，对局内开黑车队运行隐空间联立反解并升级低样本分（约 2~3 秒）")
+        self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗，联立反解车队并升级低样本分（约 2~3 秒）")
         self.btn_reeval_match.setStyleSheet(
             "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
             "border-radius: 5px; padding: 4px 10px; font-size: 8.6pt; }"
@@ -2161,7 +2247,7 @@ class MainControlWindow(QMainWindow):
 
         self.detail_table = QTableWidget(0, 8)
         self.detail_table.setHorizontalHeaderLabels([
-            "阵营", "召唤师 (双击查分)", "英雄", "预估海斗分", "K/D/A · 参团", "伤害 (占比)", "评分", "强化符文 / 装备"
+            "阵营", "召唤师", "英雄", "海斗分", "KDA · 参团", "伤害", "评分", "符文 / 装备"
         ])
         self.detail_table.setShowGrid(False)
         self.detail_table.verticalHeader().setVisible(False)
@@ -2174,12 +2260,12 @@ class MainControlWindow(QMainWindow):
         hdr = self.detail_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.Interactive)
-        self.detail_table.setColumnWidth(1, 158)
+        self.detail_table.setColumnWidth(1, 192)
         hdr.setSectionResizeMode(2, QHeaderView.Interactive)
-        self.detail_table.setColumnWidth(2, 126)
+        self.detail_table.setColumnWidth(2, 124)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.Interactive)
-        self.detail_table.setColumnWidth(4, 128)
+        self.detail_table.setColumnWidth(4, 124)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(7, QHeaderView.Stretch)
@@ -2306,6 +2392,39 @@ class MainControlWindow(QMainWindow):
         except Exception:
             return self._ui_snap_meta_cache
 
+    def _format_pool_summary_and_tip(
+        self, total_edges: int, active_players: int, meta: Optional[dict], tail_msg: str
+    ) -> Tuple[str, str]:
+        ver_short = _fmt_short_patch(self.store.game_version)
+        if meta:
+            snap_short = f"快照 {_fmt_compact_num(meta['scored_players'])}人"
+            ts_str = datetime.fromtimestamp(meta["built_at"]).strftime("%m-%d %H:%M")
+            snap_tip = (
+                f"快照：{meta['scored_players']:,} 有分人 | "
+                f"LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
+                f"win_t={meta.get('win_t_stat', 0.0):.1f} · 收敛 {meta.get('axis_agreement', 0.0):.2f} ({ts_str})"
+            )
+        else:
+            snap_short = "未建快照"
+            snap_tip = "尚未构建区域谱快照"
+
+        line = f"HN1 {_fmt_compact_num(total_edges)}场 · {snap_short} · {ver_short}"
+        if tail_msg:
+            line += f" · {tail_msg}"
+
+        meta_patch = self.store.active_meta_patch
+        meta_part = (
+            f"\n实采补丁统计：v{meta_patch} ({self.store.active_meta_games:,} 场 · {self.store.live_heroes_count} 英雄达标)"
+            if meta_patch and self.store.active_meta_games > 0
+            else ""
+        )
+        tip = (
+            f"艾欧尼亚(HN1)近30天海斗池：{total_edges:,} 场 / {active_players:,} 活跃人\n"
+            f"{snap_tip}\n"
+            f"游戏版本：{self.store.game_version or '基础包'}{meta_part}"
+        )
+        return line, tip
+
     def _refresh_pool_status_label(self, extra_msg: str = "", force_meta: bool = False) -> None:
         cutoff_ms = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
         try:
@@ -2315,16 +2434,6 @@ class MainControlWindow(QMainWindow):
             st = {"total_edges": 0, "active_players_ge3": 0}
             meta = self._ui_snap_meta_cache
 
-        if meta:
-            ts_str = datetime.fromtimestamp(meta["built_at"]).strftime("%m-%d %H:%M")
-            snap_txt = (
-                f"快照 {meta['scored_players']} 人 "
-                f"(LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
-                f"win_t={meta.get('win_t_stat', 0.0):.2f} · 收敛 {meta.get('axis_agreement', 0.0):.2f} · {ts_str})"
-            )
-        else:
-            snap_txt = "未建快照"
-        ver_txt = f"版本 {self.store.game_version}" if self.store.game_version else "基础包"
         st_c = self.crawler.get_status()
         rb_run = bool(self._snapshot_worker is not None and self._snapshot_worker.isRunning())
         conn = bool(self.latest_snap and self.latest_snap.connected)
@@ -2336,11 +2445,15 @@ class MainControlWindow(QMainWindow):
             connected=conn,
             phase=phase,
         )
-        msg_tail = f"  |  {extra_msg}" if extra_msg else f"  |  {daily_badge}"
-        self.lbl_pool_status.setText(
-            f"艾欧尼亚(HN1)海斗池：{st['total_edges']} 场 / {st['active_players_ge3']} 活跃人  |  "
-            f"{snap_txt}  |  {ver_txt}{msg_tail}"
+        tail = extra_msg if extra_msg else daily_badge
+        line, tip = self._format_pool_summary_and_tip(
+            int(st.get("total_edges") or 0),
+            int(st.get("active_players_ge3") or 0),
+            meta,
+            tail,
         )
+        self.lbl_pool_status.setText(line)
+        self.lbl_pool_status.setToolTip(tip)
         self._refresh_daily_button_style()
 
     def _refresh_daily_button_style(self) -> None:
@@ -2351,23 +2464,23 @@ class MainControlWindow(QMainWindow):
         snap_ts = int(meta["built_at"]) if meta else 0
         eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
         if cfg.enabled:
-            self.btn_daily_auto.setText("自动日更：开")
+            self.btn_daily_auto.setText("日更:开")
             self.btn_daily_auto.setStyleSheet(
                 "QPushButton { background-color: #1D3550; color: #DCEBFF; border: 1px solid #3B6EA8; "
-                "border-radius: 5px; padding: 4px 11px; font-size: 9pt; font-weight: bold; }"
+                "border-radius: 5px; padding: 4px 10px; font-size: 8.9pt; font-weight: bold; }"
                 "QPushButton:hover { background-color: #254466; }"
             )
         else:
-            self.btn_daily_auto.setText("自动日更：关")
+            self.btn_daily_auto.setText("日更:关")
             self.btn_daily_auto.setStyleSheet(
                 "QPushButton { background-color: #21262F; color: #9CA3AF; border: 1px solid #30363D; "
-                "border-radius: 5px; padding: 4px 11px; font-size: 9pt; }"
+                "border-radius: 5px; padding: 4px 10px; font-size: 8.9pt; }"
                 "QPushButton:hover { background-color: #2B313C; }"
             )
         self.btn_daily_auto.setToolTip(
             f"今日新增：{cfg.today_added_edges:,} / 本次目标 {eff_target:,} 场"
             f"（基础 {cfg.daily_target_edges:,}，距上次重建 {gap_days} 天）\n"
-            f"采满后仅在客户端空闲（非选人/非局内）时自动后台重建快照。\n点击设置目标场数或开关。"
+            f"采满后仅在客户端空闲时自动后台重建快照，点击设置。"
         )
 
     def _on_crawler_edges_added(self, delta: int) -> None:
@@ -2422,7 +2535,7 @@ class MainControlWindow(QMainWindow):
         elif act == "start_rebuild":
             self._trigger_snapshot_rebuild(is_auto=True)
         elif act == "wait_idle_rebuild":
-            self._refresh_pool_status_label("日更采集已达标 · 等待当前对局结束后自动重建快照")
+            self._refresh_pool_status_label("日更达标 · 对局后重建")
         else:
             self._refresh_daily_button_style()
 
@@ -2448,17 +2561,14 @@ class MainControlWindow(QMainWindow):
         else:
             self.btn_crawl.setText("开始采集")
         meta = self._get_ui_snap_meta()
-        snap_txt = (
-            f"快照 {meta['scored_players']} 人 "
-            f"(LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
-            f"win_t={meta.get('win_t_stat', 0.0):.2f} · 收敛 {meta.get('axis_agreement', 0.0):.2f})"
-            if meta else "未建快照"
+        line, tip = self._format_pool_summary_and_tip(
+            int(st.total_edges or 0),
+            int(st.active_players_ge3 or 0),
+            meta,
+            st.message,
         )
-        ver_txt = f"版本 {self.store.game_version}" if self.store.game_version else "基础包"
-        self.lbl_pool_status.setText(
-            f"艾欧尼亚(HN1)海斗池：{st.total_edges} 场 / {st.active_players_ge3} 活跃人  |  "
-            f"{snap_txt}  |  {ver_txt}  |  {st.message}"
-        )
+        self.lbl_pool_status.setText(line)
+        self.lbl_pool_status.setToolTip(tip)
         self._refresh_daily_button_style()
 
     def _trigger_snapshot_rebuild(self, is_auto: bool = False) -> None:
@@ -2470,9 +2580,9 @@ class MainControlWindow(QMainWindow):
         if st_c.running and not st_c.paused:
             self.crawler.pause()
         self.btn_rebuild.setEnabled(False)
-        self.btn_rebuild.setText("自动重建中..." if is_auto else "重建中...")
+        self.btn_rebuild.setText("重建中...")
         prefix = "自动日更" if is_auto else "手动"
-        self._refresh_pool_status_label(f"{prefix}触发全图车队 CG 谱分解与 5 折重解（约需 5 分钟）...")
+        self._refresh_pool_status_label(f"{prefix}重建快照中...")
         self._snapshot_worker = SnapshotRebuildWorker(self.estimator, region="HN1")
         self._snapshot_worker.finished_ok.connect(self._on_snapshot_rebuilt)
         self._snapshot_worker.failed_err.connect(self._on_snapshot_failed)
@@ -2483,13 +2593,11 @@ class MainControlWindow(QMainWindow):
 
     def _on_snapshot_rebuilt(self, meta: dict) -> None:
         self.btn_rebuild.setEnabled(True)
-        self.btn_rebuild.setText("重建谱快照")
+        self.btn_rebuild.setText("重建快照")
         warns = self.daily_mgr.mark_rebuild_completed(meta)
-        warn_txt = f"  ⚠ 质检提示：{'；'.join(warns)}" if warns else ""
+        warn_txt = f" ⚠{'；'.join(warns)}" if warns else ""
         self._refresh_pool_status_label(
-            f"快照已更新：{meta.get('total_edges', 0)} 场 / {meta.get('scored_players', 0)} 人 | "
-            f"LCC {meta.get('lcc_ratio', 1.0):.0%} · win_t={meta.get('win_t_stat', 0.0):.2f} · "
-            f"收敛 {meta.get('axis_agreement', 0.0):.2f}{warn_txt}",
+            f"快照已更新 (t={meta.get('win_t_stat', 0.0):.0f} · 收敛{meta.get('axis_agreement', 0.0):.2f}){warn_txt}",
             force_meta=True,
         )
         if self._crawler_resume_after_rebuild:
@@ -2498,8 +2606,8 @@ class MainControlWindow(QMainWindow):
 
     def _on_snapshot_failed(self, err: str) -> None:
         self.btn_rebuild.setEnabled(True)
-        self.btn_rebuild.setText("重建谱快照")
-        self._refresh_pool_status_label(f"快照重建失败：{err}")
+        self.btn_rebuild.setText("重建快照")
+        self._refresh_pool_status_label(f"重建失败：{err}")
         if self._crawler_resume_after_rebuild:
             self._crawler_resume_after_rebuild = False
             self.crawler.start(edge_goal=0, auto_mode=False)
@@ -2596,23 +2704,25 @@ class MainControlWindow(QMainWindow):
         btn_run_now.clicked.connect(_on_run_now)
         dlg.exec_()
 
-    def _on_sync_version_clicked(self) -> None:
+    def _trigger_auto_version_sync(self) -> None:
+        """启动/连上客户端后后台自动静默同步最新版本号与资产（版本一致且 24h 内已同步则零打扰跳过）"""
+        if self._auto_synced_version:
+            return
         if self._version_worker is not None and self._version_worker.isRunning():
             return
-        self.btn_sync_ver.setEnabled(False)
-        self.btn_sync_ver.setText("同步中...")
-        self._version_worker = VersionSyncWorker(self.store, self.lcu)
+        self._auto_synced_version = True
+        self._version_worker = VersionSyncWorker(self.store, self.lcu, silent_if_unchanged=True)
         self._version_worker.finished_ok.connect(self._on_version_synced)
         self._version_worker.start()
 
     def _on_version_synced(self, ok: bool, msg: str) -> None:
-        self.btn_sync_ver.setEnabled(True)
-        self.btn_sync_ver.setText("同步游戏版本")
         if ok:
             self.ocr.refresh_vocab()
             self.assets.ensure_manifest_async(force=True)
             self._refresh_meta_rankings_async()
-        self._refresh_pool_status_label(msg)
+            self._refresh_pool_status_label(msg)
+        elif msg:
+            self._refresh_pool_status_label(msg)
 
     def _on_open_calibration_dialog(self) -> None:
         """方案 A：极简官网真值标尺校准弹窗（零排位分、零主观硬编码参数）"""
@@ -2665,7 +2775,7 @@ class MainControlWindow(QMainWindow):
 
         def _do_clear():
             self.estimator.save_calibration_anchors("HN1", [])
-            self._refresh_pool_status_label("已清空官网标尺校准，恢复原始无监督谱分解分")
+            self._refresh_pool_status_label("已恢复原始谱分")
             dlg.accept()
             if self.current_analysis:
                 self.trigger_profile_query(
@@ -2734,7 +2844,7 @@ class MainControlWindow(QMainWindow):
         self._query_worker = ProfileQueryWorker(
             self.lcu, self.estimator, query_name=query_name, puuid=puuid, force_refresh=force_refresh
         )
-        self.lbl_team_avg.setText("正在构建近 30 天本服活跃超图并求解谱主轴，请稍候...")
+        self.lbl_team_avg.setText("正在查询战绩与计算海斗分...")
         self._query_worker.finished_ok.connect(self._on_profile_loaded)
         self._query_worker.failed_err.connect(self._on_profile_failed)
         self._query_worker.start()
@@ -2919,7 +3029,7 @@ class MainControlWindow(QMainWindow):
             self.top_heroes_lay.addWidget(empty_l)
 
         self.lbl_list_head.setText(
-            f"近期 {len(prof.matches)} 场对局（近30天有效海斗 {prof.aram_eval_matches} 场 · 全服超图 {prof.hypergraph_edges:,} 局）"
+            f"近期 {len(prof.matches)} 场（30天海斗 {prof.aram_eval_matches} 场）"
         )
 
         # 左侧近期对局定制卡片列表
@@ -2949,7 +3059,7 @@ class MainControlWindow(QMainWindow):
             return
         rec = self.current_analysis.matches[idx]
         self.btn_reeval_match.setEnabled(False)
-        self.btn_reeval_match.setText("重算中(10人)...")
+        self.btn_reeval_match.setText("重算中...")
         self._reeval_worker = MatchReevalWorker(self.lcu, self.estimator, idx, rec)
         self._reeval_worker.finished_ok.connect(self._on_match_reeval_done)
         self._reeval_worker.failed_err.connect(self._on_match_reeval_failed)
@@ -2957,50 +3067,125 @@ class MainControlWindow(QMainWindow):
 
     def _on_match_reeval_done(self, idx: int, updated_rec: AnalyzedMatchRecord) -> None:
         self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("精准重算本局10人")
+        self.btn_reeval_match.setText("重算本局")
         if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
             return
         self.current_analysis.matches[idx] = updated_rec
-        # 同步刷新左侧对应对局卡片的均分显示
+        # 同步刷新左侧对应对局卡片的均分与组队段
         item = self.match_list.item(idx)
         if item is not None:
             self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store))
         if self.match_list.currentRow() == idx:
-            self._on_match_selected(idx)
+            self._render_match_detail_table(updated_rec)
 
     def _on_match_reeval_failed(self, err: str) -> None:
         self.btn_reeval_match.setEnabled(True)
-        self.btn_reeval_match.setText("精准重算本局10人")
+        self.btn_reeval_match.setText("重算本局")
         self._refresh_pool_status_label(err)
 
     def _on_match_selected(self, idx: int) -> None:
         if not self.current_analysis or idx < 0 or idx >= len(self.current_analysis.matches):
             return
         rec: AnalyzedMatchRecord = self.current_analysis.matches[idx]
+        self._render_match_detail_table(rec)
+
+        # 若尚未解析本局红蓝双方完整车队且客户端在线，后台轻线程约 0.3s 补全双方车队并原位刷新
+        gid_int = int(rec.game_id or 0)
+        if (
+            gid_int > 0
+            and not rec.parties_resolved
+            and gid_int not in self._party_pending_gids
+            and self.latest_snap
+            and self.latest_snap.connected
+        ):
+            self._party_pending_gids.add(gid_int)
+            pw = MatchPartyWorker(
+                self.lcu, self.estimator, self.current_analysis.puuid, rec
+            )
+            self._party_workers.add(pw)
+            pw.finished_ok.connect(self._on_match_parties_resolved)
+            pw.finished.connect(
+                lambda _w=pw, _g=gid_int: (
+                    self._party_workers.discard(_w),
+                    self._party_pending_gids.discard(_g),
+                )
+            )
+            pw.start()
+
+    def _on_match_parties_resolved(
+        self, profile_puuid: str, game_id: int, updated_rec: AnalyzedMatchRecord
+    ) -> None:
+        if not self.current_analysis or self.current_analysis.puuid != profile_puuid:
+            return
+        target_idx = -1
+        for i, m in enumerate(self.current_analysis.matches):
+            if int(m.game_id) == int(game_id):
+                target_idx = i
+                break
+        if target_idx < 0:
+            return
+        self.current_analysis.matches[target_idx] = updated_rec
+        # 刷新左侧对应卡片的组队段胶囊（例如发现朋友带第三方组成三排）
+        item = self.match_list.item(target_idx)
+        if item is not None:
+            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store))
+        if self.match_list.currentRow() == target_idx:
+            self._render_match_detail_table(updated_rec)
+
+    @staticmethod
+    def _summarize_detail_parties(rows: List[MatchParticipantRow]) -> str:
+        """精简总结单侧阵营的车队构成（如 '队一3人·队二2人'）"""
+        seen: Dict[int, Tuple[str, int]] = {}
+        for r in rows:
+            gid = int(getattr(r, "party_group_id", 0) or 0)
+            if gid > 0 and gid not in seen:
+                lbl = r.party_label or f"队{gid}"
+                seen[gid] = (lbl, int(getattr(r, "party_size", 2) or 2))
+        if not seen:
+            return ""
+        parts = [f"{lbl}({sz}人)" for _g, (lbl, sz) in sorted(seen.items())]
+        return "·".join(parts)
+
+    def _render_match_detail_table(self, rec: AnalyzedMatchRecord) -> None:
         all_rows: List[MatchParticipantRow] = rec.team_100 + rec.team_200
 
         blue_win = any(r.win for r in rec.team_100)
         win_col = "#6CB6FF" if blue_win else "#F08C96"
-        win_side_txt = "蓝方胜" if blue_win else "红方胜"
-        b_avg_txt = str(rec.blue_avg_mmr) if rec.blue_avg_mmr is not None else "暂无"
-        r_avg_txt = str(rec.red_avg_mmr) if rec.red_avg_mmr is not None else "暂无"
-        b_cov = f"({rec.blue_scored_count}/{len(rec.team_100)}人)" if rec.team_100 else ""
-        r_cov = f"({rec.red_scored_count}/{len(rec.team_200)}人)" if rec.team_200 else ""
+        win_side_txt = "蓝胜" if blue_win else "红胜"
+        b_avg_txt = str(rec.blue_avg_mmr) if rec.blue_avg_mmr is not None else "--"
+        r_avg_txt = str(rec.red_avg_mmr) if rec.red_avg_mmr is not None else "--"
+        b_cov = f"({rec.blue_scored_count}/{len(rec.team_100)})" if rec.team_100 else ""
+        r_cov = f"({rec.red_scored_count}/{len(rec.team_200)})" if rec.team_200 else ""
 
         diff_txt = ""
         if rec.blue_avg_mmr is not None and rec.red_avg_mmr is not None:
             d = rec.blue_avg_mmr - rec.red_avg_mmr
-            diff_txt = f"<span style='color:#9CA3AF; font-weight:normal;'> (差 {'+' if d >= 0 else ''}{d})</span>"
+            diff_txt = f"<span style='color:#9CA3AF; font-weight:normal;'> ({'+' if d >= 0 else ''}{d})</span>"
+
+        mode_short = rec.mode_label.replace("海克斯大乱斗", "海斗")
+        b_pm = self._summarize_detail_parties(rec.team_100)
+        r_pm = self._summarize_detail_parties(rec.team_200)
+        pm_bits = []
+        if b_pm:
+            pm_bits.append(f"<span style='color:#7CC0FF;'>蓝:{b_pm}</span>")
+        if r_pm:
+            pm_bits.append(f"<span style='color:#F08C96;'>红:{r_pm}</span>")
+        pm_html = (
+            f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
+            + "<span style='color:#6B7280;'> · </span>".join(pm_bits)
+            if pm_bits else ""
+        )
 
         self.lbl_team_avg.setText(
-            f"<span style='color:#6CB6FF; font-size:11pt;'>蓝方均分 {b_avg_txt}</span>"
+            f"<span style='color:#6CB6FF; font-size:10.6pt;'>蓝 {b_avg_txt}</span>"
             f"<span style='color:#8B949E; font-weight:normal;'> {b_cov}</span>"
-            f"<span style='color:#4B5563;'>  &nbsp;vs&nbsp;  </span>"
-            f"<span style='color:#F08C96; font-size:11pt;'>红方均分 {r_avg_txt}</span>"
+            f"<span style='color:#4B5563;'> &nbsp;vs&nbsp; </span>"
+            f"<span style='color:#F08C96; font-size:10.6pt;'>红 {r_avg_txt}</span>"
             f"<span style='color:#8B949E; font-weight:normal;'> {r_cov}</span>{diff_txt}"
             f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
             f"<span style='color:{win_col};'>{win_side_txt}</span>"
-            f"<span style='color:#9CA3AF; font-weight:normal;'> · {rec.mode_label} · {rec.duration_str} · 双击玩家查分</span>"
+            f"<span style='color:#9CA3AF; font-weight:normal;'> · {mode_short} · {rec.duration_str}</span>"
+            f"{pm_html}"
         )
 
         self.detail_table.clearContents()
@@ -3029,18 +3214,57 @@ class MainControlWindow(QMainWindow):
                 row_bg = bg_blue if is_blue else bg_red
 
             side_txt = "蓝" if is_blue else "红"
-            res_txt = f"{side_txt} · {'胜' if p.win else '负'}"
+            res_txt = f"{side_txt}·{'胜' if p.win else '负'}"
             c0 = QTableWidgetItem(res_txt)
             c0.setTextAlignment(Qt.AlignCenter)
             c0.setForeground(QBrush(col_blue_txt if is_blue else col_red_txt))
             if p.win:
                 c0.setFont(bold_font)
 
-            name_prefix = "[我] " if p.is_target else ""
-            c1 = QTableWidgetItem(f"{name_prefix}{p.display_name}")
+            # 第 1 列：召唤师名 + 双方开黑车队分组胶囊（队一 / 队二），同时保留 UserRole 支持双击查分
+            p_grp = int(getattr(p, "party_group_id", 0) or 0)
+            p_lbl = str(getattr(p, "party_label", "") or "")
+            p_sz = int(getattr(p, "party_size", 1) or 1)
+            c1 = QTableWidgetItem("")
             c1.setData(Qt.UserRole, (p.puuid, p.display_name))
-            c1.setForeground(QBrush(col_gold if p.is_target else col_main))
-            c1.setToolTip(f"双击查询 {p.display_name} 的预估海斗分与近期战绩")
+            tip_party = f"\n同阵营开黑：{p_lbl} ({p_sz}人)" if (p_grp > 0 and p_lbl) else "\n本局单排"
+            c1.setToolTip(f"双击查询 {p.display_name}{tip_party}")
+
+            name_cell = QWidget()
+            name_cell.setStyleSheet("background: transparent;")
+            name_cell.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            nl = QHBoxLayout(name_cell)
+            nl.setContentsMargins(6, 2, 4, 2)
+            nl.setSpacing(5)
+
+            if p.is_target:
+                me_tag = QLabel("我")
+                me_tag.setStyleSheet(
+                    "background: rgba(223, 193, 132, 46); color: #F3D99B; "
+                    "border: 1px solid rgba(223, 193, 132, 130); border-radius: 3px; "
+                    "padding: 0px 3px; font-size: 7.8pt; font-weight: bold;"
+                )
+                nl.addWidget(me_tag)
+
+            nm_lbl = QLabel(p.display_name)
+            nm_lbl.setMinimumWidth(0)
+            nm_lbl.setStyleSheet(
+                f"background: transparent; border: none; font-size: 9pt; "
+                f"font-weight: {'bold' if p.is_target else 'normal'}; "
+                f"color: {'#DFC184' if p.is_target else '#ECEFF4'};"
+            )
+            nl.addWidget(nm_lbl, 1)
+
+            if p_grp > 0 and p_lbl:
+                p_bg, p_fg, p_bdr = _DETAIL_PARTY_PALETTES.get(
+                    p_grp, _DETAIL_PARTY_PALETTES[1]
+                )
+                pm_pill = QLabel(p_lbl)
+                pm_pill.setStyleSheet(
+                    f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
+                    f"border-radius: 3px; padding: 0px 5px; font-size: 7.8pt; font-weight: bold;"
+                )
+                nl.addWidget(pm_pill)
 
             # 第 2 列：真实英雄头像 + 英雄名
             c2 = QTableWidgetItem("")
@@ -3192,6 +3416,7 @@ class MainControlWindow(QMainWindow):
                     cell.setFont(bold_font)
                 self.detail_table.setItem(r_i, col_i, cell)
 
+            self.detail_table.setCellWidget(r_i, 1, name_cell)
             self.detail_table.setCellWidget(r_i, 2, hero_cell)
             self.detail_table.setCellWidget(r_i, 4, kda_cell)
             self.detail_table.setCellWidget(r_i, 6, score_cell)
@@ -3211,11 +3436,15 @@ class MainControlWindow(QMainWindow):
     def _on_lcu_snapshot(self, snap: GameSessionSnapshot) -> None:
         self.latest_snap = snap
         if not snap.connected:
-            self.lcu_status_lbl.setText("客户端状态：未检测到运行中的英雄联盟客户端")
-            self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #8B949E;")
+            self.lcu_status_lbl.setText("未连接客户端")
+            self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #8B949E;")
             if self.champ_select_overlay.isVisible():
                 self.champ_select_overlay.hide()
             return
+
+        # 启动首次连上客户端后，后台自动静默检查并同步游戏版本与英雄/装备/海克斯资产
+        if not self._auto_synced_version:
+            self._trigger_auto_version_sync()
 
         if not self._auto_loaded_self and snap.my_puuid:
             self._auto_loaded_self = True
@@ -3250,15 +3479,16 @@ class MainControlWindow(QMainWindow):
             if snap.phase in ("Lobby", "Matchmaking") and self.roster_overlay.isVisible():
                 self.roster_overlay.hide()
 
+        phase_cn = _PHASE_CN_MAP.get(snap.phase, snap.phase)
         h_txt = (
-            f"  |  英雄：{self.current_my_hero.name} ({self.current_my_hero.tier_grade} · {self.current_my_hero.win_rate:.1%})"
+            f" · {self.current_my_hero.name} ({self.current_my_hero.tier_grade} {self.current_my_hero.win_rate:.1%})"
             if self.current_my_hero
             else ""
         )
         self.lcu_status_lbl.setText(
-            f"客户端已连接：{snap.my_name or '在线'}  |  阶段：{snap.phase}{h_txt}"
+            f"{snap.my_name or '已连接'} · {phase_cn}{h_txt}"
         )
-        self.lcu_status_lbl.setStyleSheet("font-size: 9.6pt; color: #D1D5DB;")
+        self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #D1D5DB;")
 
     def _on_mmr_report(self, report: MatchMmrReport) -> None:
         self.latest_mmr_report = report

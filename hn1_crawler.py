@@ -529,18 +529,15 @@ class Hn1HexCrawler:
             inserted_rows = []
             if new_edges:
                 inserted_rows = self.cache_db.put_hyperedges_batch_new(self.region, new_edges)
-                newly_games = []
-                for gid_ins, _gc, members, _winners in inserted_rows:
+                for _gid_ins, _gc, members, _winners in inserted_rows:
                     frontier.add_edge(members)
-                    g_obj = gid_to_game.get(int(gid_ins))
-                    if g_obj is not None:
-                        newly_games.append(g_obj)
-                # 零额外请求三合一旁路增量沉淀国服当季补丁「英雄胜率/选率 + 成装 + 海克斯×轮次/双卡」真实胜率
-                if newly_games:
-                    try:
-                        self.cache_db.accumulate_meta_stats_batch(self.region, newly_games)
-                    except Exception:
-                        pass
+            # 零额外请求三合一旁路沉淀国服当季补丁「英雄+成装+海克斯」真实胜率
+            # 表内自带 (region, game_id) 主键去重，送入本批全部有效局可显著加快新补丁样本累积
+            if gid_to_game:
+                try:
+                    self.cache_db.accumulate_meta_stats_batch(self.region, list(gid_to_game.values()))
+                except Exception:
+                    pass
             if crawled_marks:
                 new_crawled_cnt = self.cache_db.mark_crawled_players(self.region, crawled_marks)
                 frontier.crawled_players += new_crawled_cnt
@@ -589,19 +586,22 @@ class Hn1HexCrawler:
             else:
                 backoff_idx = 0
 
-            if since_last_prune >= 5000:
+            if since_last_prune >= 25000:
                 reclaim = self.cache_db.prune_and_reclaim(self.region, keep_days=30)
                 since_last_prune = 0
-                if reclaim.get("edges", 0) > 0:
+                del_edges = int(reclaim.get("edges", 0) or 0)
+                if del_edges >= 20000:
+                    # 仅在一次性淘汰 >= 2 万条旧局时才重建全量内存前沿，避免每删几条就全表扫 500 万行卡顿
                     _reload_frontier()
+                elif del_edges > 0:
+                    frontier.total_edges = max(0, frontier.total_edges - del_edges)
 
             if since_last_refresh >= 20 or (self._status.session_crawled % 6 == 0):
                 since_last_refresh = 0
-                stage_lbl = "织密" if frontier.total_edges < _BALANCE_STAGE_EDGES else "均衡"
-                goal_txt = f" / 目标 {self._goal_edges:,}" if self._goal_edges > 0 else ""
-                prefix = "日更采集" if self._auto_mode else "采集中"
+                goal_txt = f"/{self._goal_edges:,}" if self._goal_edges > 0 else ""
+                prefix = "日更" if self._auto_mode else "采集"
                 self._emit_status(
-                    f"{prefix}({stage_lbl}) · 本轮新增 +{self._status.session_added_edges:,}{goal_txt} 场 / 已扫 {self._status.session_crawled} 人",
+                    f"{prefix} +{self._status.session_added_edges:,}{goal_txt}场 ({self._status.session_crawled}人)",
                     frontier=frontier,
                 )
 

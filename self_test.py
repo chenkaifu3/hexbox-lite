@@ -920,14 +920,15 @@ def run_tests() -> None:
     had_backup = os.path.exists(backup_path)
     backup_bytes = open(backup_path, "rb").read() if had_backup else None
     try:
-        mock_lcu.discover = MagicMock(return_value=True)
-        mock_lcu.fetch_client_version_and_assets = MagicMock(return_value={
+        sync_mock_lcu = MagicMock()
+        sync_mock_lcu.discover = MagicMock(return_value=True)
+        sync_mock_lcu.fetch_client_version_and_assets = MagicMock(return_value={
             "game_version": "16.99.test",
             "champions": [{"id": "9999", "name": "测试新英雄", "title": "测试称号"}],
             "items": {"99999": "测试新装备"},
             "augments": {"88888": "测试新海克斯"},
         })
-        ok, sync_msg = store.sync_from_lcu(mock_lcu)
+        ok, sync_msg = store.sync_from_lcu(sync_mock_lcu)
         assert ok and store.game_version == "16.99.test"
         assert store.resolve_hero("9999") is not None
         assert store.get_item_name("99999") == "测试新装备"
@@ -947,6 +948,7 @@ def run_tests() -> None:
     reco = AugmentRecoEngine(store)
     app = QApplication(sys.argv)
     win = MainControlWindow(store, reco, ocr, mock_lcu, est)
+    win._auto_synced_version = True  # 防止 UI 冒烟测试后台改写生产 client_sync_override.json
     win.show()
     win._on_profile_loaded(prof_high)
     win._on_mmr_report(rep)
@@ -1364,11 +1366,14 @@ def run_tests() -> None:
         )
         rec_done = est_exp.reevaluate_match_participants(rec_mock)
         assert rec_done.blue_avg_mmr is not None and rec_done.red_avg_mmr is not None
-        assert rec_done.team_100[0].estimated_mmr > 2900 and rec_done.team_100[1].estimated_mmr < 1750
-        assert not rec_done.team_100[0].is_low_sample
+        t100_by_pu = {r.puuid: r for r in rec_done.team_100}
+        ra_done, rb_done = t100_by_pu["p_grinder_a"], t100_by_pu["p_grinder_b"]
+        assert ra_done.estimated_mmr > 2900 and rb_done.estimated_mmr < 1750
+        assert not ra_done.is_low_sample
+        assert ra_done.party_group_id > 0 and ra_done.party_group_id == rb_done.party_group_id
         print(
             f"   PASS: 精准重算本局10人端到端验证(蓝均={rec_done.blue_avg_mmr} 红均={rec_done.red_avg_mmr} | "
-            f"A={rec_done.team_100[0].estimated_mmr} vs B={rec_done.team_100[1].estimated_mmr})"
+            f"A={ra_done.estimated_mmr} vs B={rb_done.estimated_mmr} | 同车队={ra_done.party_label})"
         )
 
         # 11) v1.9.6 全搭档精确扣除校验：第4号固定低分搭档(known_extra_mates)绝不被误判成单排拉低大神分
@@ -1564,6 +1569,60 @@ def run_tests() -> None:
         print(
             f"   PASS: v2.0.1按补丁分桶三合一聚合(16.24纯净桶={pack24['patch_games']}场，严格隔离16.23 | "
             f"女枪={pack24['hero_tot'][mf.id][0]}/{pack24['hero_tot'][mf.id][1]})"
+        )
+
+        # 16) v2.0.2 精简主界面 + 后台自动同步版本 + 左侧查询人组队段 & 右侧双方车队分组校验
+        from overlay_ui import _fmt_short_patch, MatchCardWidget
+        assert _fmt_short_patch("16.24.8485056+branch.releases-16-24.code.publictencent.content.release") == "v16.24"
+        assert not hasattr(win, "btn_sync_ver"), "同步游戏版本按钮应已移除并改为后台自动执行"
+        assert hasattr(win, "_trigger_auto_version_sync"), "缺少启动后台自动版本同步方法"
+        assert len(win.lbl_pool_status.text()) < 90, f"主界面数据池状态条文案过长: {win.lbl_pool_status.text()}"
+
+        # 构造模拟对局检验：蓝方(主角+友A+友B 三排) vs 红方(敌1+敌2 双排, 敌3+敌4 双排, 敌5 单排)，
+        # 以及另一场主角单排局，验证左侧组队段 (三排 vs 单排) 与右侧蓝红双方车队分组+聚拢排序
+        now_t_ms = int(time.time() * 1000)
+        def _mk_party_game(gid_v, gc_v, blue_pus, red_pus):
+            parts_g, idents_g = [], []
+            for idx_k, pu_k in enumerate(blue_pus + red_pus, start=1):
+                tid_k = 100 if idx_k <= 5 else 200
+                parts_g.append({
+                    "participantId": idx_k, "teamId": tid_k, "championId": 22 + idx_k,
+                    "stats": {"win": tid_k == 100, "kills": 5, "deaths": 4, "assists": 10, "totalDamageDealtToChampions": 18000},
+                })
+                idents_g.append({"participantId": idx_k, "player": {"puuid": pu_k, "gameName": pu_k, "tagLine": "HN1"}})
+            return {
+                "gameId": gid_v, "queueId": 2400, "gameDuration": 900,
+                "gameCreation": gc_v, "participants": parts_g, "participantIdentities": idents_g,
+            }
+
+        g_trio_1 = _mk_party_game(910001, now_t_ms - 1000_000, ["me", "f1", "f2", "r1", "r2"], ["e1", "e2", "e3", "e4", "e5"])
+        g_trio_2 = _mk_party_game(910002, now_t_ms - 2000_000, ["me", "f1", "f2", "x1", "x2"], ["y1", "y2", "y3", "y4", "y5"])
+        g_solo_1 = _mk_party_game(910003, now_t_ms - 3000_000, ["me", "s1", "s2", "s3", "s4"], ["z1", "z2", "z3", "z4", "z5"])
+        g_e12 = _mk_party_game(910004, now_t_ms - 1500_000, ["e1", "e2", "q1", "q2", "q3"], ["w1", "w2", "w3", "w4", "w5"])
+        g_e34 = _mk_party_game(910005, now_t_ms - 1600_000, ["e3", "e4", "u1", "u2", "u3"], ["v1", "v2", "v3", "v4", "v5"])
+
+        rec_trio = est._parse_single_match_record("me", "me#HN1", g_trio_1, {}, set())
+        rec_solo = est._parse_single_match_record("me", "me#HN1", g_solo_1, {}, set())
+        assert rec_trio is not None and rec_solo is not None
+        est._apply_parties_to_records_from_games([rec_trio, rec_solo], [g_trio_1, g_trio_2, g_solo_1])
+        assert rec_trio.target_party_size == 3 and len(rec_trio.target_party_mates) == 2, f"主角三排判定异常: {rec_trio.target_party_size}"
+        assert rec_solo.target_party_size == 1 and len(rec_solo.target_party_mates) == 0, f"主角单排判定异常: {rec_solo.target_party_size}"
+
+        # 合并对手历史模拟 resolve_match_parties，校验红方独立检出 队一(e1,e2) 与 队二(e3,e4)，且 e5 单排排在最后
+        est._apply_parties_to_single_record(rec_trio, [g_trio_1, g_trio_2, g_solo_1, g_e12, g_e34], mark_resolved=True)
+        assert rec_trio.parties_resolved
+        blue_labels = [(r.puuid, r.party_label) for r in rec_trio.team_100]
+        red_labels = [(r.puuid, r.party_label) for r in rec_trio.team_200]
+        assert [lbl for _p, lbl in blue_labels[:3]] == ["队一", "队一", "队一"], f"蓝方三排归组异常: {blue_labels}"
+        assert [lbl for _p, lbl in red_labels[:4]] == ["队一", "队一", "队二", "队二"], f"红方双车队归组异常: {red_labels}"
+        assert red_labels[4] == ("e5", ""), f"红方单排应排在车队后: {red_labels}"
+        # 校验左侧卡片与右侧表格无异常渲染
+        _card_trio = MatchCardWidget(rec_trio, win.assets, store)
+        win._render_match_detail_table(rec_trio)
+        assert win.detail_table.rowCount() == 10 and win.detail_table.cellWidget(0, 1) is not None
+        print(
+            f"   PASS: v2.0.2精简UI与双方组队标识(短版本={_fmt_short_patch(store.game_version)} | "
+            f"左卡组队段=三排/单排 | 右表蓝={blue_labels[:3]} 红={red_labels[:4]})"
         )
     finally:
         daily_db.close()

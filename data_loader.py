@@ -921,13 +921,24 @@ class HexDataStore:
             res.append((iid, nm, note))
         return res
 
-    def sync_from_lcu(self, lcu) -> Tuple[bool, str]:
+    def sync_from_lcu(self, lcu, silent_if_unchanged: bool = False) -> Tuple[bool, str]:
         """
-        从运行中的客户端一键同步最新版本号、英雄、装备与海克斯符文至
+        从运行中的客户端同步最新版本号、英雄、装备与海克斯符文至
         data_updates/client_sync_override.json 并热重载生效。
+        当 silent_if_unchanged=True 时，若版本号一致且本地同步文件距今不足 24 小时则静默跳过。
         """
         if not lcu or not lcu.discover():
             return False, "未检测到运行中的英雄联盟客户端"
+        out_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
+        if silent_if_unchanged and os.path.exists(out_path) and self.game_version:
+            try:
+                raw_ver = lcu.get_json("/lol-patch/v1/game-version")
+                cur_ver = str(raw_ver).strip() if isinstance(raw_ver, str) else ""
+                age_sec = datetime.now().timestamp() - os.path.getmtime(out_path)
+                if cur_ver and cur_ver == self.game_version and 0 <= age_sec < 24 * 3600:
+                    return False, ""
+            except Exception:
+                pass
         assets = lcu.fetch_client_version_and_assets()
         if not assets or (
             not assets.get("champions")
@@ -938,15 +949,14 @@ class HexDataStore:
             return False, "未能读取到客户端静态资产接口"
         assets["synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         os.makedirs(LOCAL_UPDATES_DIR, exist_ok=True)
-        out_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(assets, f, ensure_ascii=False, indent=2)
         self.reload_all()
+        from cache_store import normalize_patch_version
+        short_v = normalize_patch_version(self.game_version) or self.game_version or "最新"
         msg = (
-            f"已同步版本 {self.game_version or '未知'}："
-            f"英雄 {len(assets.get('champions') or [])} · "
-            f"装备 {len(assets.get('items') or {})} · "
-            f"海克斯 {len(assets.get('augments') or {})}"
+            f"已同步 v{short_v} "
+            f"(英雄{len(assets.get('champions') or [])}·装备{len(assets.get('items') or {})}·海克斯{len(assets.get('augments') or {})})"
         )
         return True, msg
 

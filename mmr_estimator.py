@@ -1672,6 +1672,9 @@ class MatchParticipantRow:
     item_ids: List[int] = field(default_factory=list)
     snapshot_games: int = 0
     is_low_sample: bool = False
+    party_group_id: int = 0   # 同阵营内车队编号 (1=队一, 2=队二, 0=单排)
+    party_size: int = 1       # 所在车队人数 (1=单排, 2~5=双/三/四/五排)
+    party_label: str = ""     # 如 "队一" / "队二"，单排为空
 
 
 @dataclass
@@ -1690,6 +1693,9 @@ class AnalyzedMatchRecord:
     is_mvp: bool = False
     team_100: List[MatchParticipantRow] = field(default_factory=list)
     team_200: List[MatchParticipantRow] = field(default_factory=list)
+    target_party_size: int = 1
+    target_party_mates: List[str] = field(default_factory=list)
+    parties_resolved: bool = False
 
 
 @dataclass
@@ -3647,6 +3653,9 @@ class MmrEstimator:
             if rec:
                 records.append(rec)
 
+        # 0 额外请求：利用已拉取的主角近 60~100 场历史，即时识别每场战绩中查询人的组队段与可见同车队
+        self._apply_parties_to_records_from_games(records, all_games)
+
         total = len(records)
         wins = sum(1 for r in records if r.my_row.win)
         losses = total - wins
@@ -3828,4 +3837,316 @@ class MmrEstimator:
         rec.ally_avg_mmr, rec.enemy_avg_mmr = (
             (rec.blue_avg_mmr, rec.red_avg_mmr) if rec.my_row.team_id == 100 else (rec.red_avg_mmr, rec.blue_avg_mmr)
         )
+        # 复用已拉齐的 10 人近 60 场战绩，直接产出最精准的蓝红双方车队分组
+        merged_games: List[dict] = []
+        seen_gids: Set[int] = set()
+        for pu_hist in all_hex_histories.values():
+            for gg in pu_hist:
+                gid_v = int(gg.get("gameId") or 0)
+                if gid_v and gid_v not in seen_gids:
+                    seen_gids.add(gid_v)
+                    merged_games.append(gg)
+        self._apply_parties_to_single_record(rec, merged_games, mark_resolved=True)
+        return rec
+
+    # ---------------- 战绩单场双方组队标识识别（左：查询人组队段 / 右：蓝红双方车队） ----------------
+    @staticmethod
+    def _party_cn_label(group_idx: int) -> str:
+        cn_nums = ("一", "二", "三", "四", "五")
+        if 1 <= group_idx <= len(cn_nums):
+            return f"队{cn_nums[group_idx - 1]}"
+        return f"队{group_idx}"
+
+    def _build_game_team_index(
+        self, games: List[dict]
+    ) -> Tuple[List[Tuple[int, int, Set[str], Set[str]]], Dict[str, List[int]]]:
+        """
+        将对局列表去重并按时间降序索引为 (game_id, game_creation, blue_set, red_set)，
+        同时建立 puuid -> 参与对局下标列表，便于按任意历史对局为中心提取局部连排窗口。
+        """
+        dedup: Dict[int, dict] = {}
+        for g in games:
+            gid = int(g.get("gameId") or 0)
+            if gid and gid not in dedup:
+                dedup[gid] = g
+        ordered = sorted(
+            dedup.values(),
+            key=lambda x: (int(x.get("gameCreation") or 0), int(x.get("gameId") or 0)),
+            reverse=True,
+        )
+        indexed: List[Tuple[int, int, Set[str], Set[str]]] = []
+        player_indices: Dict[str, List[int]] = {}
+        for g in ordered:
+            gid = int(g.get("gameId") or 0)
+            gc = int(g.get("gameCreation") or 0)
+            pmap = self._extract_game_puuid_map(g)
+            b_set: Set[str] = set()
+            r_set: Set[str] = set()
+            for idx_p, part in enumerate(g.get("participants") or []):
+                pid = int(part.get("participantId") or (idx_p + 1))
+                tid = int(part.get("teamId") or 100)
+                pu, _ = pmap.get(pid, ("", ""))
+                if not pu:
+                    continue
+                if tid == 200:
+                    r_set.add(pu)
+                else:
+                    b_set.add(pu)
+            if not b_set and not r_set:
+                continue
+            pos = len(indexed)
+            indexed.append((gid, gc, b_set, r_set))
+            for pu in b_set | r_set:
+                player_indices.setdefault(pu, []).append(pos)
+        return indexed, player_indices
+
+    def _assign_team_party_groups_from_index(
+        self,
+        team_rows: List[MatchParticipantRow],
+        match_gid: int,
+        indexed: List[Tuple[int, int, Set[str], Set[str]]],
+        player_indices: Dict[str, List[int]],
+    ) -> List[MatchParticipantRow]:
+        """
+        判定单阵营（最多 5 人）在 match_gid 这一局中的开黑车队分组：
+        - 长期车队：收集对局中同队 >= 3 场且同队占比 >= 70%；
+        - 当期连排：围绕 match_gid 前后各 6 场局部窗口内同队 >= 2 场、窗口内无对立且总同队占比 >= 67%；
+        - 经 5x5 传递闭包合并同车队成员，按车队人数降序编号为 队一 / 队二，并将同车队相邻聚拢排序。
+        """
+        if not team_rows:
+            return team_rows
+
+        valid_pus = [r.puuid for r in team_rows if r.puuid]
+        edges: Dict[str, Set[str]] = {pu: set() for pu in valid_pus}
+
+        for i in range(len(valid_pus)):
+            u = valid_pus[i]
+            u_pos = player_indices.get(u) or []
+            if not u_pos:
+                continue
+            # 找到 match_gid 在 u 历史里的位置，确定局部连排窗口 [anchor-6, anchor+6]
+            u_near_set: Set[int] = set()
+            anchor_idx = -1
+            for k_idx, g_pos in enumerate(u_pos):
+                if indexed[g_pos][0] == match_gid:
+                    anchor_idx = k_idx
+                    break
+            if anchor_idx >= 0:
+                lo_i = max(0, anchor_idx - 6)
+                hi_i = min(len(u_pos), anchor_idx + 7)
+                u_near_set = set(u_pos[lo_i:hi_i])
+            else:
+                u_near_set = set(u_pos[:8])
+
+            for j in range(i + 1, len(valid_pus)):
+                v = valid_pus[j]
+                same_tot = 0
+                opp_tot = 0
+                same_near = 0
+                opp_near = 0
+                # 同时取 u 与 v 涉及的共同对局（直接交集更快且无遗漏）
+                v_pos = player_indices.get(v) or []
+                if not v_pos:
+                    continue
+                common_pos = set(u_pos) & set(v_pos)
+                if len(common_pos) < 2:
+                    continue
+                v_near_set: Set[int] = set()
+                v_anchor = -1
+                for k_idx, g_pos in enumerate(v_pos):
+                    if indexed[g_pos][0] == match_gid:
+                        v_anchor = k_idx
+                        break
+                if v_anchor >= 0:
+                    v_near_set = set(v_pos[max(0, v_anchor - 6) : min(len(v_pos), v_anchor + 7)])
+                else:
+                    v_near_set = set(v_pos[:8])
+                near_union = u_near_set | v_near_set
+
+                for g_pos in common_pos:
+                    _gid, _gc, b_set, r_set = indexed[g_pos]
+                    is_same = (u in b_set and v in b_set) or (u in r_set and v in r_set)
+                    if is_same:
+                        same_tot += 1
+                        if g_pos in near_union:
+                            same_near += 1
+                    else:
+                        opp_tot += 1
+                        if g_pos in near_union:
+                            opp_near += 1
+
+                tot_both = same_tot + opp_tot
+                if tot_both <= 0:
+                    continue
+                same_ratio = same_tot / float(tot_both)
+                is_long = (same_tot >= 3 and same_ratio >= 0.70)
+                is_recent = (same_near >= 2 and opp_near == 0 and same_ratio >= 0.67)
+                if is_long or is_recent:
+                    edges[u].add(v)
+                    edges[v].add(u)
+
+        # 5x5 传递闭包求连通分量
+        comps: List[Set[str]] = []
+        visited: Set[str] = set()
+        for pu in valid_pus:
+            if pu in visited or not edges.get(pu):
+                continue
+            comp: Set[str] = set()
+            stack = [pu]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                stack.extend(edges.get(cur, set()) - comp)
+            visited |= comp
+            if len(comp) >= 2:
+                comps.append(comp)
+
+        orig_order = {r.puuid: idx for idx, r in enumerate(team_rows) if r.puuid}
+        target_pus = {r.puuid for r in team_rows if r.is_target and r.puuid}
+        # 车队编号顺序：人数多的在前，同人数含查询人的在前，再按原始站位
+        comps.sort(
+            key=lambda c: (
+                -len(c),
+                0 if (c & target_pus) else 1,
+                min((orig_order.get(x, 99) for x in c), default=99),
+            )
+        )
+
+        pu_to_party: Dict[str, Tuple[int, int, str]] = {}
+        for g_idx, comp in enumerate(comps, start=1):
+            lbl = self._party_cn_label(g_idx)
+            sz = len(comp)
+            for pu in comp:
+                pu_to_party[pu] = (g_idx, sz, lbl)
+
+        for r in team_rows:
+            gid_p, sz_p, lbl_p = pu_to_party.get(r.puuid, (0, 1, ""))
+            r.party_group_id = gid_p
+            r.party_size = sz_p
+            r.party_label = lbl_p
+
+        # 同阵营内按车队相邻聚拢排序（队一 -> 队二 -> 单排；队内查询人靠前，其余按原序）
+        return sorted(
+            team_rows,
+            key=lambda r: (
+                0 if r.party_group_id > 0 else 1,
+                r.party_group_id if r.party_group_id > 0 else 99,
+                0 if r.is_target else 1,
+                orig_order.get(r.puuid, 99),
+            ),
+        )
+
+    def _apply_parties_to_single_record(
+        self,
+        rec: AnalyzedMatchRecord,
+        games: List[dict],
+        mark_resolved: bool = False,
+    ) -> None:
+        indexed, player_indices = self._build_game_team_index(games)
+        rec.team_100 = self._assign_team_party_groups_from_index(
+            rec.team_100, rec.game_id, indexed, player_indices
+        )
+        rec.team_200 = self._assign_team_party_groups_from_index(
+            rec.team_200, rec.game_id, indexed, player_indices
+        )
+        # 同步查询人本局组队段与搭档名单
+        my_team = rec.team_100 if rec.my_row.team_id == 100 else rec.team_200
+        my_grp = int(rec.my_row.party_group_id or 0)
+        if my_grp > 0:
+            mates = [
+                r.display_name for r in my_team
+                if r.party_group_id == my_grp and not r.is_target
+            ]
+            rec.target_party_size = max(2, int(rec.my_row.party_size or (len(mates) + 1)))
+            rec.target_party_mates = mates
+        else:
+            rec.target_party_size = 1
+            rec.target_party_mates = []
+        if mark_resolved:
+            rec.parties_resolved = True
+
+    def _apply_parties_to_records_from_games(
+        self, records: List[AnalyzedMatchRecord], games: List[dict]
+    ) -> None:
+        if not records or not games:
+            return
+        indexed, player_indices = self._build_game_team_index(games)
+        for rec in records:
+            rec.team_100 = self._assign_team_party_groups_from_index(
+                rec.team_100, rec.game_id, indexed, player_indices
+            )
+            rec.team_200 = self._assign_team_party_groups_from_index(
+                rec.team_200, rec.game_id, indexed, player_indices
+            )
+            my_team = rec.team_100 if rec.my_row.team_id == 100 else rec.team_200
+            my_grp = int(rec.my_row.party_group_id or 0)
+            if my_grp > 0:
+                mates = [
+                    r.display_name for r in my_team
+                    if r.party_group_id == my_grp and not r.is_target
+                ]
+                rec.target_party_size = max(2, int(rec.my_row.party_size or (len(mates) + 1)))
+                rec.target_party_mates = mates
+            else:
+                rec.target_party_size = 1
+                rec.target_party_mates = []
+
+    def resolve_match_parties(self, rec: AnalyzedMatchRecord) -> AnalyzedMatchRecord:
+        """
+        右侧单场详情轻量补全蓝红双方开黑车队分组（鸽巢原理极限省请求，约 0.25~0.5s）：
+        - 对每支队伍中尚未归入车队且非查询人的成员，仅拉取其中 (k - 1) 人的近 30 场轻量化战绩；
+        - 充分复用 LCU 90 秒内存缓存，拉到的近 30 天海斗顺手反哺超图；
+        - 精准标出蓝/红双方各自的 队一 / 队二 并同步更新左侧组队段。
+        """
+        if rec.parties_resolved:
+            return rec
+        reg = self.lcu.get_active_region()
+        need_pull: List[str] = []
+        base_games: List[dict] = []
+
+        # 先复用主角已缓存战绩（90s 内存缓存命中 0ms）
+        if rec.my_row and rec.my_row.puuid:
+            try:
+                my_gs = self.lcu.get_match_history(rec.my_row.puuid, count=60, enrich_details=0)
+                base_games.extend(my_gs)
+            except Exception:
+                pass
+
+        for team_rows in (rec.team_100, rec.team_200):
+            # 鸽巢原理：除查询人（已拉 60 场）外，若队内其他成员有 k 人，拉其中前 k-1 人即可覆盖队内任意 2+ 人开黑
+            # （含「朋友带路人」的三排场景），同时避免给纯单人侧多发请求
+            others = [r.puuid for r in team_rows if r.puuid and not r.is_target]
+            has_target = any(r.is_target for r in team_rows)
+            if has_target:
+                # 己方已有查询人 60 场，若其余 4 人中至少还有未入队成员，拉其中 3 人即可全覆盖任意跨人开黑
+                has_unknown = any(r.party_group_id == 0 for r in team_rows if r.puuid and not r.is_target)
+                if has_unknown and len(others) >= 2:
+                    need_pull.extend(others[:-1])
+            else:
+                # 敌方 5 人拉前 4 人即可 100% 覆盖任意 2~5 人开黑组合
+                if len(others) >= 2:
+                    need_pull.extend(others[:-1])
+
+        # 去重
+        need_pull = list(dict.fromkeys(need_pull))
+
+        def _pull_light(pu: str) -> List[dict]:
+            try:
+                gs = self.lcu.get_match_history(pu, count=30, enrich_details=0)
+                h30 = self._filter_recent_30d_hex_aram(gs)
+                if h30:
+                    self._ingest_games_to_hyperedges(reg, h30)
+                return gs
+            except Exception:
+                return []
+
+        if need_pull:
+            with ThreadPoolExecutor(max_workers=min(8, len(need_pull))) as pool:
+                for gs in pool.map(_pull_light, need_pull):
+                    if gs:
+                        base_games.extend(gs)
+
+        self._apply_parties_to_single_record(rec, base_games, mark_resolved=True)
         return rec
