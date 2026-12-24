@@ -948,14 +948,15 @@ class AugmentOverlayWindow(InteractiveHudBase):
     def align_above_game_cards(self, phys_win_rect: Optional[Tuple[int, int, int, int]]) -> None:
         """
         将评分卡片的宽度、间距与中心横坐标 1:1 自适应对齐下方 3 张（常规）或 4 张（烬模式）海克斯卡：
-        - 3 卡 (16:9)：单卡宽 16.50% eff_w、透明卡缝 2.69% eff_w、外包总宽 54.88% eff_w；
-        - 4 卡 (16:9)：单卡宽 16.20% eff_w、透明卡缝 2.34% eff_w、外包总宽 71.82% eff_w；
-        - 垂直紧贴游戏卡片上缘正上方，绝不遮挡卡面且每张卡上下一一对应不串位。
+        - 实机 3 卡与 4 卡单卡宽与步距完全一致 (16:9 下单卡宽 16.50% eff_w、透明卡缝 2.69% eff_w、步距 19.19% eff_w)；
+        - 3 卡外包总宽 54.88% eff_w (中心 30.83%/50.00%/69.22%)；
+        - 4 卡外包总宽 74.07% eff_w (中心 21.21%/40.40%/59.60%/78.79%)；
+        - 垂直紧贴实机游戏卡片银白上缘 (y ≈ 18.6%) 正上方，绝不遮挡卡面与大图标且上下一一对应。
         """
         n_cards = max(1, self.cards_layout.count())
         is_four = n_cards >= 4
-        w_ratio = 0.162 if is_four else 0.165
-        gap_ratio = 0.0234 if is_four else 0.0269
+        w_ratio = 0.165
+        gap_ratio = 0.0269
 
         if phys_win_rect:
             lx, ly, lw, lh = phys_to_logical_rect(*phys_win_rect)
@@ -975,7 +976,7 @@ class AugmentOverlayWindow(InteractiveHudBase):
             if not self._user_dragged:
                 hud_h = self.height()
                 cx = lx + int(round(x_off + eff_w * 0.5))
-                card_top_y = ly + int(round(lh * 0.248))
+                card_top_y = ly + int(round(lh * 0.186))
                 target_y = max(ly + 6, card_top_y - hud_h - 4)
                 self.move(max(lx + 6, cx - self.width() // 2), target_y)
         else:
@@ -2406,19 +2407,19 @@ class MainControlWindow(QMainWindow):
             if ww <= 0 or wh <= 0:
                 return
             rel_y = (cy - wy) / float(wh)
-            if not (0.24 <= rel_y <= 0.78):
+            if not (0.17 <= rel_y <= 0.78):
                 return
             eff_w = min(float(ww), float(wh) * (16.0 / 9.0))
             x_off = (float(ww) - eff_w) * 0.5
             norm_x = (cx - wx - x_off) / max(1.0, eff_w)
             if len(self._active_offer_names) >= 4:
-                if 0.12 <= norm_x < 0.315:
+                if 0.115 <= norm_x < 0.308:
                     self._pending_clicked_slot = 0
-                elif 0.315 <= norm_x < 0.500:
+                elif 0.308 <= norm_x < 0.500:
                     self._pending_clicked_slot = 1
-                elif 0.500 <= norm_x < 0.685:
+                elif 0.500 <= norm_x < 0.692:
                     self._pending_clicked_slot = 2
-                elif 0.685 <= norm_x <= 0.88:
+                elif 0.692 <= norm_x <= 0.885:
                     self._pending_clicked_slot = 3
             else:
                 if 0.19 <= norm_x < 0.405:
