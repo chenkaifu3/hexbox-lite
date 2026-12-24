@@ -69,6 +69,13 @@ from mmr_estimator import (
 )
 from ocr_watcher import AugmentScanResult, LocalAugmentOcr
 from reco_engine import AugmentRecoEngine, CardEvaluation
+from ui_themes import (
+    build_dialog_qss,
+    build_main_window_qss,
+    get_theme,
+    load_saved_theme_id,
+    save_theme_id,
+)
 
 
 APP_VERSION = "v2.0"
@@ -439,24 +446,27 @@ class InteractiveHudBase(QWidget):
 
 
 class MatchCardWidget(QFrame):
-    """左侧近期对局列表定制卡片：左侧胜负色条 + 38px真实英雄头像 + 突出显示KDA/参团/双方均分/海克斯图标"""
+    """左侧近期对局列表定制卡片：支持深色科技 / 浅色奶霜双主题 + 胜负色条 + 38px 英雄头像 + 组队段胶囊"""
 
     def __init__(
         self,
         rec: AnalyzedMatchRecord,
         assets: Optional[GameAssetManager],
         store: HexDataStore,
+        theme: Optional[dict] = None,
     ):
         super().__init__()
+        t = theme or get_theme("tech_dark")
         mr = rec.my_row
         is_win = mr.win
-        bar_col = "#4AB884" if is_win else "#C9656F"
-        card_bg = "rgba(26, 42, 38, 120)" if is_win else "rgba(44, 26, 30, 115)"
+        bar_col = t["mc_win_bar"] if is_win else t["mc_loss_bar"]
+        card_bg = t["mc_win_bg"] if is_win else t["mc_loss_bg"]
+        rc = t["radius_card"]
 
         self.setObjectName("MatchCard")
         self.setStyleSheet(
-            f"QFrame#MatchCard {{ background: {card_bg}; border: 1px solid #252B36; "
-            f"border-left: 3px solid {bar_col}; border-radius: 6px; }}"
+            f"QFrame#MatchCard {{ background: {card_bg}; border: 1px solid {t['mc_border']}; "
+            f"border-left: 3.5px solid {bar_col}; border-radius: {rc}px; }}"
         )
 
         outer = QHBoxLayout(self)
@@ -475,25 +485,29 @@ class MatchCardWidget(QFrame):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(3)
 
-        # 第 1 行：胜/负徽章 + 英雄名 + KDA + 参团 + MVP + 时间
+        # 第 1 行：胜/负徽章 + 英雄名 + KDA + 参团 + 组队段 + MVP + 时间
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
         row1.setSpacing(6)
 
         res_badge = QLabel("胜" if is_win else "负")
         res_badge.setStyleSheet(
-            f"background: {'rgba(74, 184, 132, 42)' if is_win else 'rgba(201, 101, 111, 42)'}; "
-            f"color: {'#6EE7B7' if is_win else '#F59CA5'}; border: none; border-radius: 3px; "
+            f"background: {t['mc_win_badge_bg'] if is_win else t['mc_loss_badge_bg']}; "
+            f"color: {t['mc_win_badge_fg'] if is_win else t['mc_loss_badge_fg']}; border: none; border-radius: 4px; "
             f"padding: 1px 5px; font-size: 8.3pt; font-weight: bold;"
         )
         row1.addWidget(res_badge)
 
         h_lbl = QLabel(mr.hero_name)
-        h_lbl.setStyleSheet("background: transparent; border: none; font-size: 9.6pt; font-weight: bold; color: #F3F4F6;")
+        h_lbl.setStyleSheet(
+            f"background: transparent; border: none; font-size: 9.6pt; font-weight: bold; color: {t['fg_primary']};"
+        )
         row1.addWidget(h_lbl)
 
         kda_lbl = QLabel(f"{mr.kills}/{mr.deaths}/{mr.assists}")
-        kda_lbl.setStyleSheet("background: transparent; border: none; font-size: 9.4pt; font-weight: bold; color: #DFC184;")
+        kda_lbl.setStyleSheet(
+            f"background: transparent; border: none; font-size: 9.4pt; font-weight: bold; color: {t['mc_kda_fg']};"
+        )
         row1.addWidget(kda_lbl)
 
         if mr.kill_participation > 0:
@@ -501,17 +515,18 @@ class MatchCardWidget(QFrame):
             kp_lbl = QLabel(f"参团{kp_pct}%")
             kp_lbl.setStyleSheet(
                 f"background: transparent; border: none; font-size: 8.2pt; "
-                f"color: {'#DFC184' if kp_pct >= 70 else '#9CA3AF'};"
+                f"color: {t['fg_gold'] if kp_pct >= 70 else t['fg_secondary']};"
             )
             row1.addWidget(kp_lbl)
 
         # 查询人本局组队段胶囊（单排 / 双排 / 三排 / 四排 / 五排）
         p_sz = max(1, min(5, int(getattr(rec, "target_party_size", 1) or 1)))
-        p_txt, p_bg, p_fg, p_bdr = _PARTY_SIZE_STYLE.get(p_sz, _PARTY_SIZE_STYLE[1])
+        pm_styles = t["party_size"]
+        p_txt, p_bg, p_fg, p_bdr = pm_styles.get(p_sz, pm_styles[1])
         party_badge = QLabel(p_txt)
         party_badge.setStyleSheet(
             f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
-            f"border-radius: 3px; padding: 0px 4px; font-size: 7.7pt; "
+            f"border-radius: 4px; padding: 0px 4px; font-size: 7.7pt; "
             f"font-weight: {'bold' if p_sz >= 2 else 'normal'};"
         )
         mates = getattr(rec, "target_party_mates", None) or []
@@ -524,14 +539,14 @@ class MatchCardWidget(QFrame):
         if rec.is_mvp:
             mvp_lbl = QLabel("MVP")
             mvp_lbl.setStyleSheet(
-                "background: rgba(223, 193, 132, 45); color: #F3D99B; border: 1px solid rgba(223, 193, 132, 110); "
-                "border-radius: 3px; padding: 0px 4px; font-size: 7.8pt; font-weight: bold;"
+                f"background: {t['mc_mvp_bg']}; color: {t['mc_mvp_fg']}; border: 1px solid {t['mc_mvp_bdr']}; "
+                f"border-radius: 4px; padding: 0px 4px; font-size: 7.8pt; font-weight: bold;"
             )
             row1.addWidget(mvp_lbl)
 
         row1.addStretch(1)
         t_lbl = QLabel(rec.time_str)
-        t_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.1pt; color: #7C8594;")
+        t_lbl.setStyleSheet(f"background: transparent; border: none; font-size: 8.1pt; color: {t['fg_muted']};")
         row1.addWidget(t_lbl)
         body.addLayout(row1)
 
@@ -542,9 +557,9 @@ class MatchCardWidget(QFrame):
         a_avg = str(rec.ally_avg_mmr) if rec.ally_avg_mmr is not None else "--"
         e_avg = str(rec.enemy_avg_mmr) if rec.enemy_avg_mmr is not None else "--"
         mmr_lbl = QLabel(
-            f"<span style='color:#6CB6FF; font-weight:bold;'>己方 {a_avg}</span>"
-            f"<span style='color:#6B7280;'> vs </span>"
-            f"<span style='color:#F08C96; font-weight:bold;'>敌方 {e_avg}</span>"
+            f"<span style='color:{t['fg_blue']}; font-weight:bold;'>己方 {a_avg}</span>"
+            f"<span style='color:{t['fg_muted']};'> vs </span>"
+            f"<span style='color:{t['fg_red']}; font-weight:bold;'>敌方 {e_avg}</span>"
         )
         mmr_lbl.setTextFormat(Qt.RichText)
         mmr_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.7pt;")
@@ -553,7 +568,7 @@ class MatchCardWidget(QFrame):
 
         mode_short = rec.mode_label.replace("海克斯大乱斗", "海斗")
         m_lbl = QLabel(f"{mode_short} · {rec.duration_str}")
-        m_lbl.setStyleSheet("background: transparent; border: none; font-size: 8.1pt; color: #8B949E;")
+        m_lbl.setStyleSheet(f"background: transparent; border: none; font-size: 8.1pt; color: {t['fg_secondary']};")
         row2.addWidget(m_lbl)
         body.addLayout(row2)
 
@@ -565,8 +580,8 @@ class MatchCardWidget(QFrame):
             for idx_a, aname in enumerate(mr.augments[:4]):
                 aid = mr.augment_ids[idx_a] if idx_a < len(mr.augment_ids) else ""
                 aug_info = store.augments_by_name.get(aname)
-                rbdr = {"棱彩": "#B784F2", "黄金": "#C9AD72", "白银": "#7B8798"}.get(
-                    aug_info.rarity if aug_info else "", "#4B5563"
+                rbdr = {"棱彩": "#B784F2", "黄金": "#C9AD72", "白银": "#94A3B8"}.get(
+                    aug_info.rarity if aug_info else "", t["tbl_item_bdr"]
                 )
                 row3.addWidget(
                     AsyncIconLabel(
@@ -577,15 +592,15 @@ class MatchCardWidget(QFrame):
                 )
         else:
             no_aug = QLabel("常规符文")
-            no_aug.setStyleSheet("background: transparent; border: none; font-size: 8pt; color: #6B7280;")
+            no_aug.setStyleSheet(f"background: transparent; border: none; font-size: 8pt; color: {t['fg_muted']};")
             row3.addWidget(no_aug)
 
         row3.addStretch(1)
-        sc_col = "#DFC184" if mr.hex_score >= 78 else ("#E5E7EB" if mr.hex_score >= 65 else "#9CA3AF")
+        sc_col = t["fg_gold"] if mr.hex_score >= 78 else (t["fg_primary"] if mr.hex_score >= 65 else t["fg_secondary"])
         sc_lbl = QLabel(f"评分 {mr.hex_score:.0f}")
         sc_lbl.setStyleSheet(
-            f"background: rgba(255, 255, 255, 10); color: {sc_col}; border: none; "
-            f"border-radius: 3px; padding: 1px 6px; font-size: 8.1pt; font-weight: bold;"
+            f"background: {t['mc_score_bg']}; color: {sc_col}; border: none; "
+            f"border-radius: 4px; padding: 1px 6px; font-size: 8.1pt; font-weight: bold;"
         )
         row3.addWidget(sc_lbl)
         body.addLayout(row3)
@@ -1497,7 +1512,7 @@ class RosterOverlayWindow(InteractiveHudBase):
 
 
 class FeatureSwitchCard(QFrame):
-    """极简低饱和开关卡片（去除刺眼荧光绿粗框，采用克制石板蓝胶囊开关）"""
+    """支持深色科技 / 浅色奶霜双主题的功能开关卡片"""
 
     toggled = pyqtSignal(bool)
 
@@ -1508,9 +1523,12 @@ class FeatureSwitchCard(QFrame):
         initial: bool = True,
         action_label: str = "",
         on_action: Optional[Callable[[], None]] = None,
+        theme: Optional[dict] = None,
     ):
         super().__init__()
         self.enabled = initial
+        self._theme = theme or get_theme("tech_dark")
+        self.btn_act: Optional[QPushButton] = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
 
         lay = QHBoxLayout(self)
@@ -1521,10 +1539,8 @@ class FeatureSwitchCard(QFrame):
         text_box.setSpacing(3)
         self.lbl_title = QLabel(title)
         self.lbl_title.setWordWrap(True)
-        self.lbl_title.setStyleSheet("font-size: 10.2pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
         self.lbl_sub = QLabel(subtitle)
         self.lbl_sub.setWordWrap(True)
-        self.lbl_sub.setStyleSheet("font-size: 8.6pt; color: #8B949E; border: none; background: transparent;")
         text_box.addWidget(self.lbl_title)
         text_box.addWidget(self.lbl_sub)
         lay.addLayout(text_box, 1)
@@ -1533,21 +1549,20 @@ class FeatureSwitchCard(QFrame):
             self.btn_act = QPushButton(action_label)
             self.btn_act.setCursor(QCursor(Qt.PointingHandCursor))
             self.btn_act.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
-            self.btn_act.setStyleSheet(
-                "QPushButton { background: #21262F; color: #C9D1D9; border: 1px solid #30363D; "
-                "border-radius: 5px; padding: 6px 11px; font-size: 8.8pt; }"
-                "QPushButton:hover { background: #2B313C; }"
-            )
             self.btn_act.clicked.connect(on_action)
             lay.addWidget(self.btn_act)
 
         self.btn_toggle = QPushButton()
         self.btn_toggle.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_toggle.setMinimumWidth(88)
+        self.btn_toggle.setMinimumWidth(84)
         self.btn_toggle.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         self.btn_toggle.clicked.connect(self.flip)
         lay.addWidget(self.btn_toggle)
 
+        self._apply_visual()
+
+    def apply_theme(self, theme: dict) -> None:
+        self._theme = theme
         self._apply_visual()
 
     def flip(self) -> None:
@@ -1556,25 +1571,42 @@ class FeatureSwitchCard(QFrame):
         self.toggled.emit(self.enabled)
 
     def _apply_visual(self) -> None:
+        t = self._theme
+        rp = t["radius_panel"]
+        rb = t["radius_btn"]
+        self.lbl_title.setStyleSheet(
+            f"font-size: 10.2pt; font-weight: bold; color: {t['fg_primary']}; border: none; background: transparent;"
+        )
+        self.lbl_sub.setStyleSheet(
+            f"font-size: 8.6pt; color: {t['fg_secondary']}; border: none; background: transparent;"
+        )
+        if self.btn_act is not None:
+            self.btn_act.setStyleSheet(
+                f"QPushButton {{ background: {t['btn_sec_bg']}; color: {t['btn_sec_fg']}; "
+                f"border: 1px solid {t['btn_sec_border']}; border-radius: {rb}px; padding: 6px 11px; font-size: 8.8pt; }}"
+                f"QPushButton:hover {{ background: {t['btn_sec_hover']}; }}"
+            )
         if self.enabled:
             self.setStyleSheet(
-                "FeatureSwitchCard { background-color: #181C24; border: 1px solid #364B68; border-radius: 8px; }"
+                f"FeatureSwitchCard {{ background-color: {t['sw_on_bg']}; "
+                f"border: 1px solid {t['sw_on_border']}; border-radius: {rp}px; }}"
             )
             self.btn_toggle.setText("已开启")
             self.btn_toggle.setStyleSheet(
-                "QPushButton { background-color: #2D5A8E; color: #F0F4F8; border: none; "
-                "border-radius: 5px; padding: 6px 14px; font-size: 9.2pt; font-weight: bold; }"
-                "QPushButton:hover { background-color: #386BA6; }"
+                f"QPushButton {{ background-color: {t['sw_on_btn_bg']}; color: {t['sw_on_btn_fg']}; border: none; "
+                f"border-radius: {rb}px; padding: 6px 14px; font-size: 9.1pt; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {t['sw_on_btn_hover']}; }}"
             )
         else:
             self.setStyleSheet(
-                "FeatureSwitchCard { background-color: #16191E; border: 1px solid #262B33; border-radius: 8px; }"
+                f"FeatureSwitchCard {{ background-color: {t['sw_off_bg']}; "
+                f"border: 1px solid {t['sw_off_border']}; border-radius: {rp}px; }}"
             )
             self.btn_toggle.setText("已关闭")
             self.btn_toggle.setStyleSheet(
-                "QPushButton { background-color: #242932; color: #8B949E; border: none; "
-                "border-radius: 5px; padding: 6px 14px; font-size: 9.2pt; }"
-                "QPushButton:hover { background-color: #2E3440; }"
+                f"QPushButton {{ background-color: {t['sw_off_btn_bg']}; color: {t['sw_off_btn_fg']}; border: none; "
+                f"border-radius: {rb}px; padding: 6px 14px; font-size: 9.1pt; }}"
+                f"QPushButton:hover {{ background-color: {t['sw_off_btn_hover']}; }}"
             )
 
 
@@ -1810,6 +1842,8 @@ class MainControlWindow(QMainWindow):
         self._meta_refresh_pending_edges: int = 0
         self._last_meta_refresh_ts: float = time.monotonic()
         self._meta_refreshing: bool = False
+        self._theme_id: str = load_saved_theme_id()
+        self._theme: dict = get_theme(self._theme_id)
         self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
@@ -1917,87 +1951,38 @@ class MainControlWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         central = QWidget()
+        self.central_widget = central
         self.setCentralWidget(central)
-        central.setStyleSheet(
-            """
-            QWidget { background-color: #121418; color: #D1D5DB; font-family: "Microsoft YaHei UI"; font-size: 10pt; }
-            QFrame#Panel { background-color: #181B21; border: 1px solid #262B34; border-radius: 8px; }
-            QFrame#MetricBox { background-color: #1C2028; border: 1px solid #2A303B; border-radius: 7px; }
-            QFrame#TeamBanner { background-color: #181B21; border: 1px solid #262B34; border-radius: 7px; }
-            QLineEdit {
-                background-color: #13161B; border: 1px solid #2E3440; border-radius: 6px;
-                padding: 7px 13px; font-size: 10pt; color: #E5E7EB;
-            }
-            QLineEdit:focus { border: 1px solid #4B7BEC; }
-            QPushButton#PrimaryBtn {
-                background-color: #2D5A8E; color: #F0F4F8; border: none;
-                border-radius: 6px; padding: 7px 18px; font-weight: bold; font-size: 9.8pt;
-            }
-            QPushButton#PrimaryBtn:hover { background-color: #386BA6; }
-            QPushButton#SecondaryBtn {
-                background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D;
-                border-radius: 6px; padding: 7px 15px; font-size: 9.8pt;
-            }
-            QPushButton#SecondaryBtn:hover { background-color: #2B313C; }
-            QListWidget {
-                background-color: #14171D; border: 1px solid #242933; border-radius: 8px; outline: none;
-                padding: 4px;
-            }
-            QListWidget::item {
-                border: none; padding: 3px 2px; border-radius: 6px;
-            }
-            QListWidget::item:selected {
-                background-color: rgba(75, 139, 245, 42);
-            }
-            QListWidget::item:hover:!selected {
-                background-color: rgba(255, 255, 255, 10);
-            }
-            QTableWidget {
-                background-color: #161920; border: 1px solid #242933; border-radius: 8px;
-                gridline-color: transparent; outline: none; font-size: 9.3pt; color: #D1D5DB;
-                selection-background-color: rgba(75, 139, 245, 48);
-            }
-            QHeaderView::section {
-                background-color: #1C2029; color: #9CA3AF; font-weight: bold;
-                font-size: 8.9pt; border: none; border-bottom: 1px solid #2A313E; padding: 8px 6px;
-            }
-            """
-        )
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(18, 15, 18, 15)
-        root.setSpacing(13)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(12)
 
-        # 1. 顶部软件版本标识与客户端状态条
+        # 1. 顶部软件版本标识、客户端状态与主题一键切换
         top_status_row = QHBoxLayout()
         top_status_row.setSpacing(8)
         self.app_ver_badge = QLabel(f"HexBox-Lite {APP_VERSION}")
-        self.app_ver_badge.setStyleSheet(
-            "background: rgba(59, 110, 168, 38); color: #93C5FD; border: 1px solid rgba(59, 110, 168, 115); "
-            "border-radius: 4px; padding: 1px 7px; font-size: 8.6pt; font-weight: bold;"
-        )
         top_status_row.addWidget(self.app_ver_badge)
 
         self.lcu_status_lbl = QLabel("未连接客户端")
-        self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #8B949E;")
         top_status_row.addWidget(self.lcu_status_lbl, 1)
 
         self.picked_status_lbl = QLabel("")
-        self.picked_status_lbl.setStyleSheet("font-size: 9.2pt; color: #D1D5DB;")
         top_status_row.addWidget(self.picked_status_lbl)
 
         self.btn_reset_picked = QPushButton("清空已选")
-        self.btn_reset_picked.setStyleSheet(
-            "QPushButton { background: transparent; color: #8B949E; border: 1px solid #30363D; "
-            "border-radius: 4px; padding: 2px 9px; font-size: 8.6pt; }"
-            "QPushButton:hover { color: #E5E7EB; border-color: #484F58; }"
-        )
+        self.btn_reset_picked.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_reset_picked.clicked.connect(self._clear_picked_augments)
         self.btn_reset_picked.hide()
         top_status_row.addWidget(self.btn_reset_picked)
+
+        self.btn_theme = QPushButton()
+        self.btn_theme.setCursor(QCursor(Qt.PointingHandCursor))
+        self.btn_theme.clicked.connect(self._on_toggle_theme)
+        top_status_row.addWidget(self.btn_theme)
         root.addLayout(top_status_row)
 
-        # 2. 三大功能开关卡片（精简短文案）
+        # 2. 三大功能开关卡片
         switches_row = QHBoxLayout()
         switches_row.setSpacing(12)
 
@@ -2005,6 +1990,7 @@ class MainControlWindow(QMainWindow):
             title="选人胜率评级",
             subtitle="悬浮当前与替补席胜率、T级",
             initial=True,
+            theme=self._theme,
         )
         self.sw_champ.toggled.connect(self._on_champ_switch_toggled)
 
@@ -2014,6 +2000,7 @@ class MainControlWindow(QMainWindow):
             initial=True,
             action_label="F8",
             on_action=self.toggle_roster_overlay,
+            theme=self._theme,
         )
         self.sw_roster.toggled.connect(self._on_roster_switch_toggled)
 
@@ -2023,6 +2010,7 @@ class MainControlWindow(QMainWindow):
             initial=True,
             action_label="F9",
             on_action=self.manual_ocr_scan,
+            theme=self._theme,
         )
 
         switches_row.addWidget(self.sw_champ, 1)
@@ -2038,48 +2026,31 @@ class MainControlWindow(QMainWindow):
         pb_lay.setSpacing(8)
 
         self.lbl_pool_status = QLabel("HN1 读取中...")
-        self.lbl_pool_status.setStyleSheet("font-size: 9pt; color: #9CA3AF; border: none;")
         pb_lay.addWidget(self.lbl_pool_status, 1)
 
         self.btn_crawl = QPushButton("开始采集")
-        self.btn_crawl.setObjectName("SecondaryBtn")
+        self.btn_crawl.setObjectName("CompactBtn")
         self.btn_crawl.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_crawl.setStyleSheet(
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
         self.btn_crawl.clicked.connect(self._on_toggle_crawler)
         pb_lay.addWidget(self.btn_crawl)
 
         self.btn_rebuild = QPushButton("重建快照")
-        self.btn_rebuild.setObjectName("SecondaryBtn")
+        self.btn_rebuild.setObjectName("CompactBtn")
         self.btn_rebuild.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_rebuild.setStyleSheet(
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
         self.btn_rebuild.clicked.connect(self._on_rebuild_snapshot_clicked)
         pb_lay.addWidget(self.btn_rebuild)
 
         self.btn_calib = QPushButton("标尺校准")
-        self.btn_calib.setObjectName("SecondaryBtn")
+        self.btn_calib.setObjectName("CompactBtn")
         self.btn_calib.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_calib.setStyleSheet(
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 11px; font-size: 8.9pt; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
         self.btn_calib.clicked.connect(self._on_open_calibration_dialog)
         pb_lay.addWidget(self.btn_calib)
 
         self.btn_daily_auto = QPushButton("日更:开")
-        self.btn_daily_auto.setObjectName("SecondaryBtn")
+        self.btn_daily_auto.setObjectName("CompactBtn")
         self.btn_daily_auto.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_daily_auto.clicked.connect(self._on_open_daily_dialog)
         pb_lay.addWidget(self.btn_daily_auto)
-        self._refresh_daily_button_style()
         root.addWidget(pool_bar)
 
         # 3. 隐藏分查询与总览面板
@@ -2091,9 +2062,8 @@ class MainControlWindow(QMainWindow):
 
         s_bar = QHBoxLayout()
         s_bar.setSpacing(10)
-        s_title = QLabel("海斗分与战绩")
-        s_title.setStyleSheet("font-size: 10.6pt; font-weight: bold; color: #E5E7EB; border: none;")
-        s_bar.addWidget(s_title)
+        self.s_title = QLabel("海斗分与战绩")
+        s_bar.addWidget(self.s_title)
 
         self.inp_search = QLineEdit()
         self.inp_search.setPlaceholderText("游戏名#编号（回车查询）")
@@ -2119,33 +2089,22 @@ class MainControlWindow(QMainWindow):
 
         # 卡 1：主视觉焦点卡（超大号预估海斗分 + 右上分段胶囊）
         self.box_mmr = QFrame()
-        self.box_mmr.setStyleSheet(
-            "QFrame { background-color: #1A2230; border: 1px solid #2F405B; "
-            "border-left: 3px solid #5B9BF0; border-radius: 8px; }"
-        )
         b1_lay = QVBoxLayout(self.box_mmr)
         b1_lay.setContentsMargins(15, 11, 14, 11)
         b1_lay.setSpacing(5)
         b1_top = QHBoxLayout()
         b1_top.setSpacing(6)
         self.m1_title = QLabel("预估海斗分")
-        self.m1_title.setStyleSheet("font-size: 8.9pt; font-weight: bold; color: #9FB4D1; border: none; background: transparent;")
         self.m1_badge = QLabel("待查询")
-        self.m1_badge.setStyleSheet(
-            "background: rgba(91, 155, 240, 32); color: #8AC0FF; border: none; "
-            "border-radius: 4px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
-        )
         b1_top.addWidget(self.m1_title, 1)
         b1_top.addWidget(self.m1_badge)
         b1_lay.addLayout(b1_top)
 
         self.m1_val = QLabel("--")
-        self.m1_val.setStyleSheet("font-size: 21pt; font-weight: bold; color: #F8FAFC; border: none; background: transparent;")
         b1_lay.addWidget(self.m1_val)
 
         self.m1_sub = QLabel("近30天海斗谱分解")
         self.m1_sub.setWordWrap(True)
-        self.m1_sub.setStyleSheet("font-size: 8.4pt; color: #8B9BB0; border: none; background: transparent;")
         b1_lay.addWidget(self.m1_sub)
         b1_lay.addStretch(1)
 
@@ -2157,23 +2116,16 @@ class MainControlWindow(QMainWindow):
         b2_lay.setSpacing(5)
         b2_top = QHBoxLayout()
         self.m2_title = QLabel("参考区间")
-        self.m2_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         self.m2_badge = QLabel("--")
-        self.m2_badge.setStyleSheet(
-            "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; "
-            "padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
-        )
         b2_top.addWidget(self.m2_title, 1)
         b2_top.addWidget(self.m2_badge)
         b2_lay.addLayout(b2_top)
 
         self.m2_val = QLabel("--")
-        self.m2_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
         b2_lay.addWidget(self.m2_val)
 
         self.m2_sub = QLabel("5折重采样波动")
         self.m2_sub.setWordWrap(True)
-        self.m2_sub.setStyleSheet("font-size: 8.4pt; color: #8B949E; border: none; background: transparent;")
         b2_lay.addWidget(self.m2_sub)
         b2_lay.addStretch(1)
 
@@ -2185,25 +2137,18 @@ class MainControlWindow(QMainWindow):
         b3_lay.setSpacing(5)
         b3_top = QHBoxLayout()
         self.m3_title = QLabel("近期表现")
-        self.m3_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         self.m3_badge = QLabel("评分 --")
-        self.m3_badge.setStyleSheet(
-            "background: #252B36; color: #D1D5DB; border: none; border-radius: 4px; "
-            "padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
-        )
         b3_top.addWidget(self.m3_title, 1)
         b3_top.addWidget(self.m3_badge)
         b3_lay.addLayout(b3_top)
 
         self.m3_val = QLabel("--")
         self.m3_val.setTextFormat(Qt.RichText)
-        self.m3_val.setStyleSheet("font-size: 15.5pt; font-weight: bold; color: #E5E7EB; border: none; background: transparent;")
         b3_lay.addWidget(self.m3_val)
 
         self.m3_sub = QLabel("胜率 · KDA · 参团 · 伤占")
         self.m3_sub.setTextFormat(Qt.RichText)
         self.m3_sub.setWordWrap(True)
-        self.m3_sub.setStyleSheet("font-size: 8.5pt; color: #9CA3AF; border: none; background: transparent;")
         b3_lay.addWidget(self.m3_sub)
         b3_lay.addStretch(1)
 
@@ -2214,14 +2159,12 @@ class MainControlWindow(QMainWindow):
         b4_lay.setContentsMargins(14, 10, 14, 10)
         b4_lay.setSpacing(4)
         self.m4_title = QLabel("常用英雄")
-        self.m4_title.setStyleSheet("font-size: 8.8pt; color: #8B949E; border: none; background: transparent;")
         b4_lay.addWidget(self.m4_title)
 
         self.top_heroes_lay = QVBoxLayout()
         self.top_heroes_lay.setContentsMargins(0, 0, 0, 0)
         self.top_heroes_lay.setSpacing(4)
         self.m4_empty_lbl = QLabel("查分后展示")
-        self.m4_empty_lbl.setStyleSheet("font-size: 8.6pt; color: #6B7280; border: none; background: transparent;")
         self.top_heroes_lay.addWidget(self.m4_empty_lbl)
         b4_lay.addLayout(self.top_heroes_lay)
         b4_lay.addStretch(1)
@@ -2236,19 +2179,18 @@ class MainControlWindow(QMainWindow):
 
         # 4. 下半部：左侧近期对局列表 + 右侧单场 10 人详单
         splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(10)
+        splitter.setHandleWidth(9)
 
         left_wrap = QWidget()
         lw_lay = QVBoxLayout(left_wrap)
         lw_lay.setContentsMargins(0, 0, 0, 0)
         lw_lay.setSpacing(6)
         self.lbl_list_head = QLabel("近期对局")
-        self.lbl_list_head.setStyleSheet("font-size: 9.5pt; font-weight: bold; color: #9CA3AF;")
         lw_lay.addWidget(self.lbl_list_head)
 
         self.match_list = QListWidget()
         self.match_list.setWordWrap(True)
-        self.match_list.setSpacing(1)
+        self.match_list.setSpacing(2)
         self.match_list.setIconSize(QSize(34, 34))
         self.match_list.currentRowChanged.connect(self._on_match_selected)
         lw_lay.addWidget(self.match_list, 1)
@@ -2266,20 +2208,13 @@ class MainControlWindow(QMainWindow):
         self.lbl_team_avg = QLabel("选择左侧对局查看双方均分与车队详情（双击玩家查分）")
         self.lbl_team_avg.setWordWrap(True)
         self.lbl_team_avg.setTextFormat(Qt.RichText)
-        self.lbl_team_avg.setStyleSheet("font-size: 9.6pt; font-weight: bold; color: #E5E7EB; border: none;")
         tb_lay.addWidget(self.lbl_team_avg, 1)
 
         self.btn_reeval_match = QPushButton("重算本局")
-        self.btn_reeval_match.setObjectName("SecondaryBtn")
+        self.btn_reeval_match.setObjectName("CompactBtn")
         self.btn_reeval_match.setCursor(QCursor(Qt.PointingHandCursor))
         self.btn_reeval_match.setEnabled(False)
         self.btn_reeval_match.setToolTip("并发拉取本局 10 人近 40 场海斗，联立反解车队并升级低样本分（约 2~3 秒）")
-        self.btn_reeval_match.setStyleSheet(
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; "
-            "border-radius: 5px; padding: 4px 10px; font-size: 8.6pt; }"
-            "QPushButton:hover { background-color: #2B313C; border-color: #4B7BEC; }"
-            "QPushButton:disabled { color: #6B7280; background-color: #181B21; }"
-        )
         self.btn_reeval_match.clicked.connect(self._on_reeval_match_clicked)
         tb_lay.addWidget(self.btn_reeval_match)
         rw_lay.addWidget(self.team_banner)
@@ -2316,6 +2251,103 @@ class MainControlWindow(QMainWindow):
         total_w = self.width()
         splitter.setSizes([int(total_w * 0.35), int(total_w * 0.65)])
         root.addWidget(splitter, 1)
+
+        self.apply_theme(self._theme_id, persist=False)
+
+    # ---------------- 主界面双主题实时切换 ----------------
+    def _on_toggle_theme(self) -> None:
+        next_tid = "soft_light" if self._theme_id == "tech_dark" else "tech_dark"
+        self.apply_theme(next_tid, persist=True)
+
+    def apply_theme(self, theme_id: str, persist: bool = True) -> None:
+        """实时无缝切换「深色科技感 / 浅色可爱不花哨」全套主界面皮肤并持久化记忆"""
+        t = get_theme(theme_id)
+        self._theme_id = t["id"]
+        self._theme = t
+        if persist:
+            save_theme_id(self._theme_id)
+
+        self.central_widget.setStyleSheet(build_main_window_qss(t))
+        rc = t["radius_card"]
+        rb = t["radius_btn"]
+
+        self.app_ver_badge.setStyleSheet(
+            f"background: {t['badge_ver_bg']}; color: {t['badge_ver_fg']}; "
+            f"border: 1px solid {t['badge_ver_border']}; border-radius: {rb}px; "
+            f"padding: 2px 8px; font-size: 8.6pt; font-weight: bold;"
+        )
+        connected = bool(self.latest_snap and self.latest_snap.connected)
+        self.lcu_status_lbl.setStyleSheet(
+            f"font-size: 9.4pt; color: {t['fg_primary'] if connected else t['fg_secondary']}; background: transparent;"
+        )
+        self.picked_status_lbl.setStyleSheet(
+            f"font-size: 9.2pt; color: {t['fg_primary']}; background: transparent;"
+        )
+        self.btn_reset_picked.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {t['fg_secondary']}; border: 1px solid {t['btn_sec_border']}; "
+            f"border-radius: {rb}px; padding: 2px 9px; font-size: 8.6pt; }}"
+            f"QPushButton:hover {{ color: {t['fg_primary']}; border-color: {t['bg_input_focus']}; }}"
+        )
+        self.btn_theme.setText(t["switch_btn_text"])
+        self.btn_theme.setToolTip(t["switch_btn_tip"])
+        self.btn_theme.setStyleSheet(
+            f"QPushButton {{ background: {t['badge_theme_bg']}; color: {t['badge_theme_fg']}; "
+            f"border: 1px solid {t['badge_theme_border']}; border-radius: {rb}px; "
+            f"padding: 2px 10px; font-size: 8.6pt; font-weight: bold; }}"
+            f"QPushButton:hover {{ background: {t['badge_theme_hover']}; }}"
+        )
+
+        self.sw_champ.apply_theme(t)
+        self.sw_roster.apply_theme(t)
+        self.sw_ocr.apply_theme(t)
+
+        self.lbl_pool_status.setStyleSheet(f"font-size: 9pt; color: {t['fg_secondary']}; border: none; background: transparent;")
+        self.s_title.setStyleSheet(f"font-size: 10.6pt; font-weight: bold; color: {t['fg_primary']}; border: none; background: transparent;")
+        self.lbl_list_head.setStyleSheet(f"font-size: 9.5pt; font-weight: bold; color: {t['fg_secondary']}; background: transparent;")
+        self.lbl_team_avg.setStyleSheet(f"font-size: 9.6pt; font-weight: bold; color: {t['fg_primary']}; border: none; background: transparent;")
+
+        for lbl_t in (self.m2_title, self.m3_title, self.m4_title):
+            lbl_t.setStyleSheet(f"font-size: 8.8pt; color: {t['fg_secondary']}; border: none; background: transparent;")
+        self.m1_title.setStyleSheet(f"font-size: 8.9pt; font-weight: bold; color: {t['fg_secondary']}; border: none; background: transparent;")
+        self.m1_sub.setStyleSheet(f"font-size: 8.4pt; color: {t['fg_secondary']}; border: none; background: transparent;")
+        self.m2_val.setStyleSheet(f"font-size: 15.5pt; font-weight: bold; color: {t['fg_primary']}; border: none; background: transparent;")
+        self.m2_sub.setStyleSheet(f"font-size: 8.4pt; color: {t['fg_secondary']}; border: none; background: transparent;")
+        self.m3_val.setStyleSheet(f"font-size: 15.5pt; font-weight: bold; color: {t['fg_primary']}; border: none; background: transparent;")
+        self.m3_sub.setStyleSheet(f"font-size: 8.5pt; color: {t['fg_secondary']}; border: none; background: transparent;")
+
+        if not self.current_analysis:
+            acc, bg_c, bdr_c, b_bg, b_fg, v_fg = t["mmr_wait"]
+            self.box_mmr.setStyleSheet(
+                f"QFrame {{ background-color: {bg_c}; border: 1px solid {bdr_c}; "
+                f"border-left: 3.5px solid {acc}; border-radius: {rc}px; }}"
+            )
+            self.m1_badge.setStyleSheet(
+                f"background: {b_bg}; color: {b_fg}; border: none; border-radius: 5px; "
+                f"padding: 2px 8px; font-size: 8.2pt; font-weight: bold;"
+            )
+            self.m1_val.setStyleSheet(
+                f"font-size: 21pt; font-weight: bold; color: {v_fg}; border: none; background: transparent;"
+            )
+            self.m2_badge.setStyleSheet(
+                f"background: {t['badge_neutral_bg']}; color: {t['badge_neutral_fg']}; border: none; "
+                f"border-radius: 5px; padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
+            )
+            self.m3_badge.setStyleSheet(
+                f"background: {t['badge_neutral_bg']}; color: {t['fg_secondary']}; border: none; "
+                f"border-radius: 5px; padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
+            )
+            if self.m4_empty_lbl is not None:
+                try:
+                    self.m4_empty_lbl.setStyleSheet(
+                        f"font-size: 8.6pt; color: {t['fg_muted']}; border: none; background: transparent;"
+                    )
+                except RuntimeError:
+                    pass
+        else:
+            keep_row = self.match_list.currentRow()
+            self._render_profile_views(self.current_analysis, keep_selected_row=keep_row)
+
+        self._refresh_daily_button_style()
 
     # ---------------- 已选海克斯管理 ----------------
     def _add_picked_augment(self, aug_name: str) -> None:
@@ -2503,6 +2535,13 @@ class MainControlWindow(QMainWindow):
                 f"实时聚合：{p_games:,} 场（{_fmt_compact_num(p_games)}场）\n"
                 f"达标进度：英雄 {h_rec}/{h_tot} (高置信 {h_hi}) · 海克斯 {a_rec} 张 (高置信 {a_hi})"
             )
+        elif self.store.active_meta_patch and self.store.active_meta_games > 0:
+            s_augs = sum(1 for a in self.store.augments_by_name.values() if a.games >= 837)
+            patch_tip = (
+                f"【当季补丁聚合 patch_* (v{self.store.active_meta_patch} · 离线精简包)】\n"
+                f"内置聚合：{self.store.active_meta_games:,} 场（{_fmt_compact_num(self.store.active_meta_games)}场）\n"
+                f"达标进度：英雄 {self.store.live_heroes_count}/{len(self.store.heroes_by_id)} · 海克斯 {s_augs} 张"
+            )
         else:
             patch_tip = f"【当季补丁聚合 patch_* ({ver_short})】\n实时聚合：0 场（采集后自动实时累加）"
 
@@ -2562,19 +2601,22 @@ class MainControlWindow(QMainWindow):
         meta = self._get_ui_snap_meta()
         snap_ts = int(meta["built_at"]) if meta else 0
         eff_target, gap_days = self.daily_mgr.compute_effective_target(snap_ts)
+        t = self._theme
+        rb = t["radius_btn"]
         if cfg.enabled:
             self.btn_daily_auto.setText("日更:开")
             self.btn_daily_auto.setStyleSheet(
-                "QPushButton { background-color: #1D3550; color: #DCEBFF; border: 1px solid #3B6EA8; "
-                "border-radius: 5px; padding: 4px 10px; font-size: 8.9pt; font-weight: bold; }"
-                "QPushButton:hover { background-color: #254466; }"
+                f"QPushButton {{ background-color: {t['daily_on_bg']}; color: {t['daily_on_fg']}; "
+                f"border: 1px solid {t['daily_on_border']}; border-radius: {rb}px; padding: 4px 10px; "
+                f"font-size: 8.9pt; font-weight: bold; }}"
+                f"QPushButton:hover {{ background-color: {t['daily_on_hover']}; }}"
             )
         else:
             self.btn_daily_auto.setText("日更:关")
             self.btn_daily_auto.setStyleSheet(
-                "QPushButton { background-color: #21262F; color: #9CA3AF; border: 1px solid #30363D; "
-                "border-radius: 5px; padding: 4px 10px; font-size: 8.9pt; }"
-                "QPushButton:hover { background-color: #2B313C; }"
+                f"QPushButton {{ background-color: {t['btn_sec_bg']}; color: {t['fg_secondary']}; "
+                f"border: 1px solid {t['btn_sec_border']}; border-radius: {rb}px; padding: 4px 10px; font-size: 8.9pt; }}"
+                f"QPushButton:hover {{ background-color: {t['btn_sec_hover']}; }}"
             )
         self.btn_daily_auto.setToolTip(
             f"今日新增：{cfg.today_added_edges:,} / 本次目标 {eff_target:,} 场"
@@ -2736,14 +2778,7 @@ class MainControlWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("自动更新与定额采集设置")
         dlg.setMinimumWidth(460)
-        dlg.setStyleSheet(
-            "QDialog { background-color: #121418; color: #D1D5DB; font-family: 'Microsoft YaHei UI'; }"
-            "QLabel { color: #D1D5DB; font-size: 9.4pt; }"
-            "QCheckBox { color: #E5E7EB; font-size: 9.5pt; spacing: 8px; }"
-            "QSpinBox { background-color: #181B21; color: #E5E7EB; border: 1px solid #2E3440; border-radius: 5px; padding: 4px 8px; font-size: 9.6pt; }"
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; border-radius: 5px; padding: 6px 14px; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
+        dlg.setStyleSheet(build_dialog_qss(self._theme))
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
@@ -2776,7 +2811,7 @@ class MainControlWindow(QMainWindow):
             f"今日累计新增：{cfg.today_added_edges:,} 场  |  本次生效目标：{eff_target:,} 场（距上次重建 {gap_days} 天）\n"
             f"最近快照时间：{last_str}（20 小时内不重复自动重算；另支持 daily_update.py 命令行定时）"
         )
-        info_lbl.setStyleSheet("color: #9CA3AF; font-size: 8.8pt; padding-top: 4px;")
+        info_lbl.setStyleSheet(f"color: {self._theme['fg_secondary']}; font-size: 8.8pt; padding-top: 4px;")
         lay.addWidget(info_lbl)
 
         btn_row = QHBoxLayout()
@@ -2784,7 +2819,8 @@ class MainControlWindow(QMainWindow):
         btn_cancel = QPushButton("关闭")
         btn_save = QPushButton("保存")
         btn_save.setStyleSheet(
-            "background-color: #2D5A8E; color: #F0F4F8; border: none; border-radius: 5px; padding: 6px 16px; font-weight: bold;"
+            f"background-color: {self._theme['btn_pri_bg']}; color: {self._theme['btn_pri_fg']}; "
+            f"border: none; border-radius: {self._theme['radius_btn']}px; padding: 6px 16px; font-weight: bold;"
         )
         btn_row.addWidget(btn_run_now)
         btn_row.addStretch(1)
@@ -2843,13 +2879,7 @@ class MainControlWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("官网标尺校准（方案 A · 零排位分）")
         dlg.setMinimumWidth(520)
-        dlg.setStyleSheet(
-            "QDialog { background-color: #121418; color: #D1D5DB; font-family: 'Microsoft YaHei UI'; }"
-            "QLabel { color: #D1D5DB; font-size: 9.4pt; }"
-            "QPlainTextEdit { background-color: #181B21; color: #E5E7EB; border: 1px solid #2E3440; border-radius: 6px; padding: 8px; font-size: 9.6pt; }"
-            "QPushButton { background-color: #21262F; color: #D1D5DB; border: 1px solid #30363D; border-radius: 5px; padding: 6px 14px; }"
-            "QPushButton:hover { background-color: #2B313C; }"
-        )
+        dlg.setStyleSheet(build_dialog_qss(self._theme))
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
@@ -2873,13 +2903,16 @@ class MainControlWindow(QMainWindow):
         lay.addWidget(editor, 1)
 
         msg_lbl = QLabel("")
-        msg_lbl.setStyleSheet("color: #9CA3AF; font-size: 8.8pt;")
+        msg_lbl.setStyleSheet(f"color: {self._theme['fg_secondary']}; font-size: 8.8pt;")
         lay.addWidget(msg_lbl)
 
         btn_row = QHBoxLayout()
         btn_clear = QPushButton("清空校准")
         btn_save = QPushButton("保存并应用")
-        btn_save.setStyleSheet("background-color: #2D5A8E; color: #F0F4F8; border: none; border-radius: 5px; padding: 6px 16px; font-weight: bold;")
+        btn_save.setStyleSheet(
+            f"background-color: {self._theme['btn_pri_bg']}; color: {self._theme['btn_pri_fg']}; "
+            f"border: none; border-radius: {self._theme['radius_btn']}px; padding: 6px 16px; font-weight: bold;"
+        )
         btn_cancel = QPushButton("关闭")
         btn_row.addWidget(btn_clear)
         btn_row.addStretch(1)
@@ -2979,7 +3012,13 @@ class MainControlWindow(QMainWindow):
         self.btn_me.setEnabled(True)
         self.current_analysis = prof
         self.inp_search.setText(prof.display_name)
+        self._render_profile_views(prof, keep_selected_row=0)
 
+    def _render_profile_views(
+        self, prof: PlayerProfileAnalysis, keep_selected_row: Optional[int] = 0
+    ) -> None:
+        t = self._theme
+        rc = t["radius_card"]
         est = prof.estimate
         reg_badge = f" [{prof.region}]" if prof.region and prof.region != "LOCAL" else ""
         self.m1_title.setText(f"{prof.display_name}{reg_badge}")
@@ -2988,46 +3027,30 @@ class MainControlWindow(QMainWindow):
         if est.estimated_mmr is not None:
             mmr = est.estimated_mmr
             if est.is_historical:
-                accent = "#C9AD72"
-                bg_c = "#211E1A"
-                bdr_c = "#4A4131"
+                accent, bg_c, bdr_c, badge_bg, badge_fg, val_col = t["mmr_hist"]
                 badge_txt = f"历史参考 · {est.top_percent_text}"
-                badge_bg, badge_fg = "rgba(201, 173, 114, 38)", "#E8CFA0"
                 val_txt = f"~{mmr}"
-                val_col = "#E8CFA0"
             elif mmr >= 2600:
-                accent = "#DFC184"
-                bg_c = "#221F19"
-                bdr_c = "#524630"
+                accent, bg_c, bdr_c, badge_bg, badge_fg, val_col = t["mmr_top"]
                 badge_txt = f"{est.top_percent_text} · {est.tag}"
-                badge_bg, badge_fg = "rgba(223, 193, 132, 42)", "#F3D99B"
                 val_txt = f"{mmr}"
-                val_col = "#F3D99B"
             elif mmr >= 2000:
-                accent = "#5B9BF0"
-                bg_c = "#1A2230"
-                bdr_c = "#2F405B"
+                accent, bg_c, bdr_c, badge_bg, badge_fg, val_col = t["mmr_high"]
                 badge_txt = f"{est.top_percent_text} · {est.tag}"
-                badge_bg, badge_fg = "rgba(91, 155, 240, 38)", "#8AC0FF"
                 val_txt = f"{mmr}"
-                val_col = "#F8FAFC"
             else:
-                accent = "#56B886"
-                bg_c = "#18221F"
-                bdr_c = "#2B423A"
+                accent, bg_c, bdr_c, badge_bg, badge_fg, val_col = t["mmr_mid"]
                 badge_txt = f"{est.top_percent_text} · {est.tag}"
-                badge_bg, badge_fg = "rgba(86, 184, 134, 36)", "#7EE2B0"
                 val_txt = f"{mmr}"
-                val_col = "#F3F4F6"
 
             self.box_mmr.setStyleSheet(
                 f"QFrame {{ background-color: {bg_c}; border: 1px solid {bdr_c}; "
-                f"border-left: 3px solid {accent}; border-radius: 8px; }}"
+                f"border-left: 3.5px solid {accent}; border-radius: {rc}px; }}"
             )
             self.m1_badge.setText(badge_txt)
             self.m1_badge.setStyleSheet(
                 f"background: {badge_bg}; color: {badge_fg}; border: none; "
-                f"border-radius: 4px; padding: 2px 8px; font-size: 8.3pt; font-weight: bold;"
+                f"border-radius: 5px; padding: 2px 8px; font-size: 8.3pt; font-weight: bold;"
             )
             self.m1_val.setText(f"{val_txt} 分")
             self.m1_val.setStyleSheet(
@@ -3039,16 +3062,17 @@ class MainControlWindow(QMainWindow):
             self.m1_sub.setText(sub_main)
             self.box_mmr.setToolTip(est.anchor_source)
         else:
+            accent, bg_c, bdr_c, badge_bg, badge_fg, val_col = t["mmr_none"]
             self.box_mmr.setStyleSheet(
-                "QFrame { background-color: #1C2028; border: 1px solid #2A303B; "
-                "border-left: 3px solid #6B7280; border-radius: 8px; }"
+                f"QFrame {{ background-color: {bg_c}; border: 1px solid {bdr_c}; "
+                f"border-left: 3.5px solid {accent}; border-radius: {rc}px; }}"
             )
             self.m1_badge.setText("样本不足")
             self.m1_badge.setStyleSheet(
-                "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; padding: 2px 7px; font-size: 8.2pt;"
+                f"background: {badge_bg}; color: {badge_fg}; border: none; border-radius: 5px; padding: 2px 7px; font-size: 8.2pt;"
             )
             self.m1_val.setText("暂无评分")
-            self.m1_val.setStyleSheet("font-size: 18pt; font-weight: bold; color: #9CA3AF; border: none; background: transparent;")
+            self.m1_val.setStyleSheet(f"font-size: 18pt; font-weight: bold; color: {val_col}; border: none; background: transparent;")
             self.m1_sub.setText(est.anchor_source)
             self.box_mmr.setToolTip(est.anchor_source)
 
@@ -3057,16 +3081,16 @@ class MainControlWindow(QMainWindow):
             self.m2_val.setText(f"{est.ci_low} ~ {est.ci_high}")
             conf_lbl = est.confidence_label
             if conf_lbl == "较充足":
-                cbg, cfg = "rgba(86, 184, 134, 36)", "#7EE2B0"
+                cbg, cfg = t["conf_high"]
             elif conf_lbl == "历史参考":
-                cbg, cfg = "rgba(201, 173, 114, 38)", "#E8CFA0"
+                cbg, cfg = t["conf_hist"]
             elif conf_lbl == "一般":
-                cbg, cfg = "rgba(91, 155, 240, 34)", "#8AC0FF"
+                cbg, cfg = t["conf_mid"]
             else:
-                cbg, cfg = "#252B36", "#9CA3AF"
+                cbg, cfg = t["conf_low"]
             self.m2_badge.setText(f"数据{conf_lbl}")
             self.m2_badge.setStyleSheet(
-                f"background: {cbg}; color: {cfg}; border: none; border-radius: 4px; "
+                f"background: {cbg}; color: {cfg}; border: none; border-radius: 5px; "
                 f"padding: 2px 7px; font-size: 8.1pt; font-weight: bold;"
             )
             mates_txt = "常同队：" + "、".join(prof.frequent_mates[:2]) if prof.frequent_mates else "近期单排为主"
@@ -3074,32 +3098,33 @@ class MainControlWindow(QMainWindow):
         else:
             self.m2_val.setText("--")
             self.m2_badge.setText("不足")
+            cbg, cfg = t["conf_low"]
             self.m2_badge.setStyleSheet(
-                "background: #252B36; color: #9CA3AF; border: none; border-radius: 4px; padding: 2px 7px; font-size: 8.1pt;"
+                f"background: {cbg}; color: {cfg}; border: none; border-radius: 5px; padding: 2px 7px; font-size: 8.1pt;"
             )
             self.m2_sub.setText("近 30 天及历史海斗有效场次过少或位置抖动过大")
 
         # 卡 3：大号胜率着色 + 胜负场 + KDA/参团/伤占 + 场均评分胶囊
-        wr_col = "#56C28F" if prof.win_rate >= 0.55 else ("#E07A84" if prof.win_rate < 0.45 else "#F3F4F6")
+        wr_col = t["fg_win"] if prof.win_rate >= 0.55 else (t["fg_loss"] if prof.win_rate < 0.45 else t["fg_primary"])
         self.m3_val.setText(
             f"<span style='color:{wr_col}; font-size:17pt;'>{prof.win_rate:.0%}</span>"
-            f"<span style='color:#9CA3AF; font-size:10pt; font-weight:normal;'>  &nbsp;{prof.wins}胜 {prof.losses}负</span>"
+            f"<span style='color:{t['fg_secondary']}; font-size:10pt; font-weight:normal;'>  &nbsp;{prof.wins}胜 {prof.losses}负</span>"
         )
-        sc_col = "#F3D99B" if prof.avg_hex_score >= 75 else ("#8AC0FF" if prof.avg_hex_score >= 65 else "#D1D5DB")
+        sc_col = t["fg_gold"] if prof.avg_hex_score >= 75 else (t["fg_blue"] if prof.avg_hex_score >= 65 else t["fg_secondary"])
         self.m3_badge.setText(f"场均评分 {prof.avg_hex_score:.1f}")
         self.m3_badge.setStyleSheet(
-            f"background: rgba(255,255,255,14); color: {sc_col}; border: none; "
-            f"border-radius: 4px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
+            f"background: {t['mc_score_bg']}; color: {sc_col}; border: none; "
+            f"border-radius: 5px; padding: 2px 7px; font-size: 8.2pt; font-weight: bold;"
         )
         if prof.avg_kp > 0:
-            kp_c = "#DFC184" if prof.avg_kp >= 0.70 else "#D1D5DB"
+            kp_c = t["fg_gold"] if prof.avg_kp >= 0.70 else t["fg_primary"]
             self.m3_sub.setText(
-                f"KDA <b style='color:#E5E7EB;'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; "
+                f"KDA <b style='color:{t['fg_primary']};'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; "
                 f"参团 <b style='color:{kp_c};'>{prof.avg_kp:.0%}</b> &nbsp;·&nbsp; "
-                f"伤占 <b style='color:#D1D5DB;'>{prof.avg_dmg_share:.0%}</b>"
+                f"伤占 <b style='color:{t['fg_primary']};'>{prof.avg_dmg_share:.0%}</b>"
             )
         else:
-            self.m3_sub.setText(f"场均 KDA <b style='color:#E5E7EB;'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; 摘要模式")
+            self.m3_sub.setText(f"场均 KDA <b style='color:{t['fg_primary']};'>{prof.avg_kda:.2f}</b> &nbsp;·&nbsp; 摘要模式")
 
         # 卡 4：近期常用英雄（带真实圆角头像的 3 行紧凑列表）
         while self.top_heroes_lay.count():
@@ -3126,20 +3151,20 @@ class MainControlWindow(QMainWindow):
                 rl.addWidget(
                     AsyncIconLabel(
                         self.assets, "champion", hid, size=22, radius=4,
-                        fallback_text=hn, tooltip=hn, border_color="#384152",
+                        fallback_text=hn, tooltip=hn, border_color=t["tbl_item_bdr"],
                     )
                 )
                 n_lbl = QLabel(hn)
-                n_lbl.setStyleSheet("font-size: 9pt; font-weight: bold; color: #E5E7EB; background: transparent; border: none;")
+                n_lbl.setStyleSheet(f"font-size: 9pt; font-weight: bold; color: {t['fg_primary']}; background: transparent; border: none;")
                 rl.addWidget(n_lbl, 1)
-                w_col = "#56C28F" if h_wr >= 0.60 else ("#E07A84" if h_wr < 0.40 else "#CBD5E1")
+                w_col = t["fg_win"] if h_wr >= 0.60 else (t["fg_loss"] if h_wr < 0.40 else t["fg_secondary"])
                 s_lbl = QLabel(f"{g_cnt}场{w_cnt}胜 · 评{hs:.0f}")
                 s_lbl.setStyleSheet(f"font-size: 8.3pt; color: {w_col}; background: transparent; border: none;")
                 rl.addWidget(s_lbl)
                 self.top_heroes_lay.addWidget(row_w)
         else:
             empty_l = QLabel("近期无公开英雄记录")
-            empty_l.setStyleSheet("font-size: 8.6pt; color: #6B7280; background: transparent; border: none;")
+            empty_l.setStyleSheet(f"font-size: 8.6pt; color: {t['fg_muted']}; background: transparent; border: none;")
             self.top_heroes_lay.addWidget(empty_l)
 
         self.lbl_list_head.setText(
@@ -3147,16 +3172,20 @@ class MainControlWindow(QMainWindow):
         )
 
         # 左侧近期对局定制卡片列表
+        self.match_list.blockSignals(True)
         self.match_list.clear()
         for rec in prof.matches:
-            card = MatchCardWidget(rec, self.assets, self.store)
+            card = MatchCardWidget(rec, self.assets, self.store, theme=t)
             item = QListWidgetItem(self.match_list)
             item.setSizeHint(QSize(260, 82))
             self.match_list.addItem(item)
             self.match_list.setItemWidget(item, card)
+        self.match_list.blockSignals(False)
 
         if prof.matches:
-            self.match_list.setCurrentRow(0)
+            sel = 0 if (keep_selected_row is None or keep_selected_row < 0 or keep_selected_row >= len(prof.matches)) else keep_selected_row
+            self.match_list.setCurrentRow(sel)
+            self._on_match_selected(sel)
             self.btn_reeval_match.setEnabled(True)
         else:
             self.detail_table.setRowCount(0)
@@ -3188,7 +3217,7 @@ class MainControlWindow(QMainWindow):
         # 同步刷新左侧对应对局卡片的均分与组队段
         item = self.match_list.item(idx)
         if item is not None:
-            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store))
+            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store, theme=self._theme))
         if self.match_list.currentRow() == idx:
             self._render_match_detail_table(updated_rec)
 
@@ -3242,7 +3271,7 @@ class MainControlWindow(QMainWindow):
         # 刷新左侧对应卡片的组队段胶囊（例如发现朋友带第三方组成三排）
         item = self.match_list.item(target_idx)
         if item is not None:
-            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store))
+            self.match_list.setItemWidget(item, MatchCardWidget(updated_rec, self.assets, self.store, theme=self._theme))
         if self.match_list.currentRow() == target_idx:
             self._render_match_detail_table(updated_rec)
 
@@ -3261,10 +3290,11 @@ class MainControlWindow(QMainWindow):
         return "·".join(parts)
 
     def _render_match_detail_table(self, rec: AnalyzedMatchRecord) -> None:
+        t = self._theme
         all_rows: List[MatchParticipantRow] = rec.team_100 + rec.team_200
 
         blue_win = any(r.win for r in rec.team_100)
-        win_col = "#6CB6FF" if blue_win else "#F08C96"
+        win_col = t["fg_blue"] if blue_win else t["fg_red"]
         win_side_txt = "蓝胜" if blue_win else "红胜"
         b_avg_txt = str(rec.blue_avg_mmr) if rec.blue_avg_mmr is not None else "--"
         r_avg_txt = str(rec.red_avg_mmr) if rec.red_avg_mmr is not None else "--"
@@ -3274,31 +3304,31 @@ class MainControlWindow(QMainWindow):
         diff_txt = ""
         if rec.blue_avg_mmr is not None and rec.red_avg_mmr is not None:
             d = rec.blue_avg_mmr - rec.red_avg_mmr
-            diff_txt = f"<span style='color:#9CA3AF; font-weight:normal;'> ({'+' if d >= 0 else ''}{d})</span>"
+            diff_txt = f"<span style='color:{t['fg_secondary']}; font-weight:normal;'> ({'+' if d >= 0 else ''}{d})</span>"
 
         mode_short = rec.mode_label.replace("海克斯大乱斗", "海斗")
         b_pm = self._summarize_detail_parties(rec.team_100)
         r_pm = self._summarize_detail_parties(rec.team_200)
         pm_bits = []
         if b_pm:
-            pm_bits.append(f"<span style='color:#7CC0FF;'>蓝:{b_pm}</span>")
+            pm_bits.append(f"<span style='color:{t['fg_blue']};'>蓝:{b_pm}</span>")
         if r_pm:
-            pm_bits.append(f"<span style='color:#F08C96;'>红:{r_pm}</span>")
+            pm_bits.append(f"<span style='color:{t['fg_red']};'>红:{r_pm}</span>")
         pm_html = (
-            f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
-            + "<span style='color:#6B7280;'> · </span>".join(pm_bits)
+            f"<span style='color:{t['fg_muted']};'>  &nbsp;|&nbsp;  </span>"
+            + f"<span style='color:{t['fg_muted']};'> · </span>".join(pm_bits)
             if pm_bits else ""
         )
 
         self.lbl_team_avg.setText(
-            f"<span style='color:#6CB6FF; font-size:10.6pt;'>蓝 {b_avg_txt}</span>"
-            f"<span style='color:#8B949E; font-weight:normal;'> {b_cov}</span>"
-            f"<span style='color:#4B5563;'> &nbsp;vs&nbsp; </span>"
-            f"<span style='color:#F08C96; font-size:10.6pt;'>红 {r_avg_txt}</span>"
-            f"<span style='color:#8B949E; font-weight:normal;'> {r_cov}</span>{diff_txt}"
-            f"<span style='color:#4B5563;'>  &nbsp;|&nbsp;  </span>"
+            f"<span style='color:{t['fg_blue']}; font-size:10.6pt;'>蓝 {b_avg_txt}</span>"
+            f"<span style='color:{t['fg_secondary']}; font-weight:normal;'> {b_cov}</span>"
+            f"<span style='color:{t['fg_muted']};'> &nbsp;vs&nbsp; </span>"
+            f"<span style='color:{t['fg_red']}; font-size:10.6pt;'>红 {r_avg_txt}</span>"
+            f"<span style='color:{t['fg_secondary']}; font-weight:normal;'> {r_cov}</span>{diff_txt}"
+            f"<span style='color:{t['fg_muted']};'>  &nbsp;|&nbsp;  </span>"
             f"<span style='color:{win_col};'>{win_side_txt}</span>"
-            f"<span style='color:#9CA3AF; font-weight:normal;'> · {mode_short} · {rec.duration_str}</span>"
+            f"<span style='color:{t['fg_secondary']}; font-weight:normal;'> · {mode_short} · {rec.duration_str}</span>"
             f"{pm_html}"
         )
 
@@ -3307,17 +3337,18 @@ class MainControlWindow(QMainWindow):
         bold_font = QFont("Microsoft YaHei UI", 9, QFont.Bold)
         mmr_font = QFont("Microsoft YaHei UI", 10, QFont.Bold)
 
-        # 低饱和护眼红蓝方与本人高亮配色
-        bg_blue = QColor(19, 32, 49)
-        bg_red = QColor(43, 22, 28)
-        bg_self_blue = QColor(44, 54, 62)
-        bg_self_red = QColor(64, 43, 35)
+        # 按当前主题适配红蓝方与本人高亮配色
+        bg_blue = QColor(*t["tbl_blue_bg"])
+        bg_red = QColor(*t["tbl_red_bg"])
+        bg_self_blue = QColor(*t["tbl_self_blue_bg"])
+        bg_self_red = QColor(*t["tbl_self_red_bg"])
 
-        col_blue_txt = QColor("#6CB6FF")
-        col_red_txt = QColor("#F08C96")
-        col_main = QColor("#ECEFF4")
-        col_muted = QColor("#9CA3AF")
-        col_gold = QColor("#DFC184")
+        col_blue_txt = QColor(t["fg_blue"])
+        col_red_txt = QColor(t["fg_red"])
+        col_main = QColor(t["fg_primary"])
+        col_muted = QColor(t["fg_secondary"])
+        col_weak = QColor(t["fg_muted"])
+        col_gold = QColor(t["fg_gold"])
 
         for r_i, p in enumerate(all_rows):
             self.detail_table.setRowHeight(r_i, 45)
@@ -3354,9 +3385,9 @@ class MainControlWindow(QMainWindow):
             if p.is_target:
                 me_tag = QLabel("我")
                 me_tag.setStyleSheet(
-                    "background: rgba(223, 193, 132, 46); color: #F3D99B; "
-                    "border: 1px solid rgba(223, 193, 132, 130); border-radius: 3px; "
-                    "padding: 0px 3px; font-size: 7.8pt; font-weight: bold;"
+                    f"background: {t['tbl_me_bg']}; color: {t['tbl_me_fg']}; "
+                    f"border: 1px solid {t['tbl_me_bdr']}; border-radius: 4px; "
+                    f"padding: 0px 3px; font-size: 7.8pt; font-weight: bold;"
                 )
                 nl.addWidget(me_tag)
 
@@ -3365,18 +3396,17 @@ class MainControlWindow(QMainWindow):
             nm_lbl.setStyleSheet(
                 f"background: transparent; border: none; font-size: 9pt; "
                 f"font-weight: {'bold' if p.is_target else 'normal'}; "
-                f"color: {'#DFC184' if p.is_target else '#ECEFF4'};"
+                f"color: {t['fg_gold'] if p.is_target else t['fg_primary']};"
             )
             nl.addWidget(nm_lbl, 1)
 
             if p_grp > 0 and p_lbl:
-                p_bg, p_fg, p_bdr = _DETAIL_PARTY_PALETTES.get(
-                    p_grp, _DETAIL_PARTY_PALETTES[1]
-                )
+                dp = t["detail_party"]
+                p_bg, p_fg, p_bdr = dp.get(p_grp, dp[1])
                 pm_pill = QLabel(p_lbl)
                 pm_pill.setStyleSheet(
                     f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
-                    f"border-radius: 3px; padding: 0px 5px; font-size: 7.8pt; font-weight: bold;"
+                    f"border-radius: 4px; padding: 0px 5px; font-size: 7.8pt; font-weight: bold;"
                 )
                 nl.addWidget(pm_pill)
 
@@ -3391,13 +3421,13 @@ class MainControlWindow(QMainWindow):
                 AsyncIconLabel(
                     self.assets, "champion", p.hero_id, size=28, radius=5,
                     fallback_text=p.hero_name, tooltip=p.hero_name,
-                    border_color="#3B6EA8" if is_blue else "#9E4654",
+                    border_color=t["tbl_blue_icon_bdr"] if is_blue else t["tbl_red_icon_bdr"],
                 )
             )
             h_lbl = QLabel(p.hero_name)
             h_lbl.setStyleSheet(
                 f"background: transparent; border: none; font-size: 9pt; "
-                f"font-weight: {'bold' if p.is_target else 'normal'}; color: #ECEFF4;"
+                f"font-weight: {'bold' if p.is_target else 'normal'}; color: {t['fg_primary']};"
             )
             hl.addWidget(h_lbl, 1)
 
@@ -3407,10 +3437,10 @@ class MainControlWindow(QMainWindow):
                     c3 = QTableWidgetItem(f"{p.estimated_mmr} ·少")
                     c3.setTextAlignment(Qt.AlignCenter)
                     c3.setFont(bold_font)
-                    c3.setForeground(QBrush(QColor("#A3B1C2")))
+                    c3.setForeground(QBrush(col_muted))
                     c3.setToolTip(
                         f"离线静态快照仅采到 {p.snapshot_games} 场（小样本，若开黑可能未拆开）。\n"
-                        f"双击该玩家或点击右上角「精准重算本局10人」拉取 40 场深度联立反解。"
+                        f"双击该玩家或点击右上角「重算本局」拉取 40 场深度联立反解。"
                     )
                 else:
                     c3 = QTableWidgetItem(str(p.estimated_mmr))
@@ -3419,7 +3449,7 @@ class MainControlWindow(QMainWindow):
                     if p.estimated_mmr >= 2600:
                         c3.setForeground(QBrush(col_gold))
                     elif p.estimated_mmr >= 2000:
-                        c3.setForeground(QBrush(QColor("#8AC0FF")))
+                        c3.setForeground(QBrush(col_blue_txt))
                     else:
                         c3.setForeground(QBrush(col_main))
                     g_hint = f"（{p.snapshot_games}场）" if p.snapshot_games > 0 else ""
@@ -3433,7 +3463,7 @@ class MainControlWindow(QMainWindow):
             else:
                 c3 = QTableWidgetItem("暂无")
                 c3.setTextAlignment(Qt.AlignCenter)
-                c3.setForeground(QBrush(QColor("#6B7280")))
+                c3.setForeground(QBrush(col_weak))
 
             # 第 4 列：K/D/A + 参团率 KP%
             c4 = QTableWidgetItem("")
@@ -3444,9 +3474,9 @@ class MainControlWindow(QMainWindow):
             kl.setSpacing(1)
             k_top = QLabel(f"{p.kills} / {p.deaths} / {p.assists}")
             k_top.setAlignment(Qt.AlignCenter)
-            k_top.setStyleSheet("background: transparent; border: none; font-size: 9.3pt; font-weight: bold; color: #F3F4F6;")
+            k_top.setStyleSheet(f"background: transparent; border: none; font-size: 9.3pt; font-weight: bold; color: {t['fg_primary']};")
             kp_pct = int(round(p.kill_participation * 100))
-            kp_col = "#DFC184" if kp_pct >= 70 else "#9CA3AF"
+            kp_col = t["fg_gold"] if kp_pct >= 70 else t["fg_secondary"]
             kp_sub = QLabel(f"参团 {kp_pct}% · {p.kda_ratio:.1f}")
             kp_sub.setAlignment(Qt.AlignCenter)
             kp_sub.setStyleSheet(f"background: transparent; border: none; font-size: 8.1pt; color: {kp_col};")
@@ -3466,16 +3496,16 @@ class MainControlWindow(QMainWindow):
             sl.setContentsMargins(4, 0, 4, 0)
             sl.setAlignment(Qt.AlignCenter)
             if p.hex_score >= 78:
-                s_bg, s_fg = "rgba(223, 193, 132, 42)", "#F3D99B"
+                s_bg, s_fg = t["tbl_score_hi"]
             elif p.hex_score >= 65:
-                s_bg, s_fg = "rgba(108, 182, 255, 30)", "#93C5FD"
+                s_bg, s_fg = t["tbl_score_mid"]
             else:
-                s_bg, s_fg = "rgba(156, 163, 175, 22)", "#9CA3AF"
+                s_bg, s_fg = t["tbl_score_lo"]
             sc_pill = QLabel(f"{p.hex_score:.0f}")
             sc_pill.setAlignment(Qt.AlignCenter)
             sc_pill.setFixedWidth(34)
             sc_pill.setStyleSheet(
-                f"background: {s_bg}; color: {s_fg}; border: none; border-radius: 4px; "
+                f"background: {s_bg}; color: {s_fg}; border: none; border-radius: 5px; "
                 f"padding: 2px 0px; font-size: 9.2pt; font-weight: bold;"
             )
             sl.addWidget(sc_pill)
@@ -3492,8 +3522,8 @@ class MainControlWindow(QMainWindow):
                 for idx_a, aname in enumerate(p.augments[:6]):
                     aid = p.augment_ids[idx_a] if idx_a < len(p.augment_ids) else ""
                     aug_info = self.store.augments_by_name.get(aname)
-                    rbdr = {"棱彩": "#B784F2", "黄金": "#C9AD72", "白银": "#7B8798"}.get(
-                        aug_info.rarity if aug_info else "", "#64748B"
+                    rbdr = {"棱彩": "#B784F2", "黄金": "#C9AD72", "白银": "#94A3B8"}.get(
+                        aug_info.rarity if aug_info else "", t["tbl_item_bdr"]
                     )
                     bl.addWidget(
                         AsyncIconLabel(
@@ -3505,7 +3535,7 @@ class MainControlWindow(QMainWindow):
             if (p.augment_ids or p.augments) and (p.item_ids or p.items):
                 sep = QFrame()
                 sep.setFixedSize(1, 20)
-                sep.setStyleSheet("background: #333B48; border: none;")
+                sep.setStyleSheet(f"background: {t['tbl_sep']}; border: none;")
                 bl.addWidget(sep)
             if p.item_ids or p.items:
                 for idx_i, iname in enumerate(p.items[:6]):
@@ -3514,12 +3544,12 @@ class MainControlWindow(QMainWindow):
                         AsyncIconLabel(
                             self.assets, "item", iid, size=24, radius=3,
                             fallback_text=iname, tooltip=f"装备：{iname}",
-                            border_color="#353E4D",
+                            border_color=t["tbl_item_bdr"],
                         )
                     )
             if not p.augments and not p.items:
                 dash = QLabel("-")
-                dash.setStyleSheet("background: transparent; color: #6B7280; border: none;")
+                dash.setStyleSheet(f"background: transparent; color: {t['fg_muted']}; border: none;")
                 bl.addWidget(dash)
             bl.addStretch(1)
 
@@ -3551,7 +3581,7 @@ class MainControlWindow(QMainWindow):
         self.latest_snap = snap
         if not snap.connected:
             self.lcu_status_lbl.setText("未连接客户端")
-            self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #8B949E;")
+            self.lcu_status_lbl.setStyleSheet(f"font-size: 9.4pt; color: {self._theme['fg_secondary']}; background: transparent;")
             if self.champ_select_overlay.isVisible():
                 self.champ_select_overlay.hide()
             return
@@ -3602,7 +3632,7 @@ class MainControlWindow(QMainWindow):
         self.lcu_status_lbl.setText(
             f"{snap.my_name or '已连接'} · {phase_cn}{h_txt}"
         )
-        self.lcu_status_lbl.setStyleSheet("font-size: 9.4pt; color: #D1D5DB;")
+        self.lcu_status_lbl.setStyleSheet(f"font-size: 9.4pt; color: {self._theme['fg_primary']}; background: transparent;")
 
     def _on_mmr_report(self, report: MatchMmrReport) -> None:
         self.latest_mmr_report = report

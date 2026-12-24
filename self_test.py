@@ -1684,6 +1684,32 @@ def run_tests() -> None:
             f"   PASS: v2.0版本号与烬模式4卡全链路(真实PP-OCRv5 4/4命中={matched_4} {scan_4.elapsed_ms}ms | "
             f"4卡HUD宽度={win.augment_overlay.width()}px | Alt+4选牌OK)"
         )
+
+        # 18) v2.0 双主题无缝切换 + 现代无箭头胶囊滚动条 + 便携包离线补丁种子导出与接管校验
+        from data_loader import export_patch_meta_seed, load_patch_meta_seed
+        from ui_themes import build_main_window_qss, get_theme
+        qss_dark = build_main_window_qss(get_theme("tech_dark"))
+        qss_light = build_main_window_qss(get_theme("soft_light"))
+        assert "QScrollBar::handle:vertical" in qss_dark and "height: 0px" in qss_dark
+        assert "QScrollBar::handle:vertical" in qss_light and "#F4F6FB" in qss_light
+        win.apply_theme("soft_light", persist=False)
+        assert win._theme_id == "soft_light" and win.btn_theme.text() == "深色科技"
+        win.apply_theme("tech_dark", persist=False)
+        assert win._theme_id == "tech_dark" and win.btn_theme.text() == "浅色奶霜"
+
+        tmp_seed = os.path.join(os.path.dirname(tmp_daily_db), "_test_patch_seed.json.gz")
+        try:
+            sp_lbl, sp_g, sp_mb = export_patch_meta_seed(daily_db, tmp_seed, region="HN1", target_patch="16.24")
+            assert sp_lbl == "16.24" and sp_g == 520 and sp_mb > 0
+            loaded_sd = load_patch_meta_seed(tmp_seed)
+            assert loaded_sd is not None and loaded_sd["patch"] == "16.24" and loaded_sd["patch_games"] == 520
+            assert loaded_sd["hero_tot"][mf.id] == (312, 520)
+            print(
+                f"   PASS: v2.0双主题(科技深/浅色奶霜)与胶囊滑条 + 离线补丁种子导出还原({sp_lbl} {sp_g}场 {sp_mb*1024:.1f}KB)"
+            )
+        finally:
+            if os.path.exists(tmp_seed):
+                os.remove(tmp_seed)
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

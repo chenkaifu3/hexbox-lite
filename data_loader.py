@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import sys
@@ -35,6 +36,94 @@ DEFAULT_HEXBOX_ROOT = (
     else r"D:\HexBox"
 )
 LOCAL_UPDATES_DIR = os.path.join(_APP_DIR, "data_updates")
+PATCH_META_SEED_FILE = os.path.join(LOCAL_UPDATES_DIR, "patch_meta_seed.json.gz")
+
+
+def _parse_patch_tuple(p: str) -> Tuple[int, ...]:
+    parts = [x for x in str(p or "").strip().split(".") if x.isdigit()]
+    return tuple(int(x) for x in parts) if len(parts) >= 2 else (0, 0)
+
+
+def export_patch_meta_seed(
+    cache_db,
+    out_path: str = PATCH_META_SEED_FILE,
+    region: str = "HN1",
+    target_patch: str = "",
+) -> Tuple[str, int, float]:
+    """
+    将当季最新补丁聚合表 patch_* 导出为极简 gzip 压缩种子 (约 0.5~1.0 MB)，
+    供绿色便携包在新电脑开箱零采集即满血享有选英雄 / 成装 / 海克斯 / 双卡实采数据。
+    返回 (patch, patch_games, size_mb)。
+    """
+    pack = cache_db.load_patch_meta_stats(region, target_patch=target_patch, min_patch_games=500)
+    patch_lbl = str(pack.get("patch") or "")
+    patch_games = int(pack.get("patch_games") or 0)
+    if not patch_lbl or patch_games <= 0:
+        return "", 0, 0.0
+
+    # 将 tuple 键序列化为紧凑可还原结构
+    pair_ser = [[a1, a2, int(w), int(g)] for (a1, a2), (w, g) in (pack.get("pair_agg") or {}).items()]
+    hero_aug_ser = {}
+    for hid, amap in (pack.get("hero_aug") or {}).items():
+        hero_aug_ser[str(hid)] = {
+            str(aid): {str(si): [int(w), int(g)] for si, (w, g) in smap.items()}
+            for aid, smap in amap.items()
+        }
+    payload = {
+        "patch": patch_lbl,
+        "patch_games": patch_games,
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "hero_tot": {str(k): [int(v[0]), int(v[1])] for k, v in (pack.get("hero_tot") or {}).items()},
+        "hero_items": {
+            str(hid): {str(iid): [int(v[0]), int(v[1])] for iid, v in imap.items()}
+            for hid, imap in (pack.get("hero_items") or {}).items()
+        },
+        "hero_aug": hero_aug_ser,
+        "pair_agg": pair_ser,
+    }
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with gzip.open(out_path, "wb", compresslevel=6) as f:
+        f.write(raw_bytes)
+    size_mb = os.path.getsize(out_path) / (1024 * 1024)
+    return patch_lbl, patch_games, size_mb
+
+
+def load_patch_meta_seed(seed_path: str = PATCH_META_SEED_FILE) -> Optional[dict]:
+    """加载随便携包附带的精简离线补丁聚合种子 (patch_meta_seed.json.gz)"""
+    if not seed_path or not os.path.exists(seed_path):
+        return None
+    try:
+        with gzip.open(seed_path, "rb") as f:
+            raw = json.loads(f.read().decode("utf-8"))
+        if not isinstance(raw, dict) or not raw.get("patch"):
+            return None
+        hero_tot = {str(k): (int(v[0]), int(v[1])) for k, v in (raw.get("hero_tot") or {}).items()}
+        hero_items = {
+            str(hid): {str(iid): (int(v[0]), int(v[1])) for iid, v in imap.items()}
+            for hid, imap in (raw.get("hero_items") or {}).items()
+        }
+        hero_aug = {}
+        for hid, amap in (raw.get("hero_aug") or {}).items():
+            hero_aug[str(hid)] = {
+                str(aid): {int(si): (int(v[0]), int(v[1])) for si, v in smap.items()}
+                for aid, smap in amap.items()
+            }
+        pair_agg = {}
+        for row in raw.get("pair_agg") or []:
+            if isinstance(row, list) and len(row) == 4:
+                pair_agg[(str(row[0]), str(row[1]))] = (int(row[2]), int(row[3]))
+        return {
+            "patch": str(raw.get("patch") or ""),
+            "patch_games": int(raw.get("patch_games") or 0),
+            "hero_tot": hero_tot,
+            "hero_items": hero_items,
+            "hero_aug": hero_aug,
+            "pair_agg": pair_agg,
+            "from_seed": True,
+        }
+    except Exception:
+        return None
 
 # 常见英雄外号/简称 -> 官方称号补充映射，方便离线模拟搜索及跨接口对齐
 HERO_NICKNAME_MAP: Dict[str, str] = {
@@ -757,14 +846,35 @@ class HexDataStore:
         - 成装 65/35 与海克斯（英雄×轮次×双卡）同步切至当前补丁桶。
         """
         if not cache_db:
-            return {"patch": "", "patch_games": 0, "heroes_live": 0, "augs_qualified": 0, "pairs": 0}
-        reg = (region or "HN1").upper()
-        try:
-            cache_db.backfill_hero_item_agg_streaming(reg, item_prices=self.item_prices, batch_size=300)
-            cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
-            pack = cache_db.load_patch_meta_stats(reg, target_patch=self.game_version, min_patch_games=500)
-        except Exception:
-            return {"patch": "", "patch_games": 0, "heroes_live": 0, "augs_qualified": 0, "pairs": 0}
+            pack = load_patch_meta_seed()
+            if not pack:
+                return {"patch": "", "patch_games": 0, "heroes_live": 0, "augs_qualified": 0, "pairs": 0}
+        else:
+            reg = (region or "HN1").upper()
+            try:
+                cache_db.backfill_hero_item_agg_streaming(reg, item_prices=self.item_prices, batch_size=300)
+                cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
+                pack = cache_db.load_patch_meta_stats(reg, target_patch=self.game_version, min_patch_games=500)
+            except Exception:
+                pack = {"patch": "", "patch_games": 0, "hero_tot": {}, "hero_items": {}, "hero_aug": {}, "pair_agg": {}}
+
+            # 若存在便携包自带的精简补丁聚合种子 (patch_meta_seed.json.gz)，在本地未采集或样本较少时自动接管；
+            # 一旦本地采出更新的补丁或更多场次，自动以本地 SQLite 为准。
+            seed_pack = load_patch_meta_seed()
+            if seed_pack and int(seed_pack.get("patch_games") or 0) > 0:
+                db_p = str(pack.get("patch") or "")
+                db_g = int(pack.get("patch_games") or 0)
+                sd_p = str(seed_pack.get("patch") or "")
+                sd_g = int(seed_pack.get("patch_games") or 0)
+                use_seed = False
+                if not db_p:
+                    use_seed = True
+                elif _parse_patch_tuple(sd_p) > _parse_patch_tuple(db_p):
+                    use_seed = True
+                elif sd_p == db_p and sd_g > db_g:
+                    use_seed = True
+                if use_seed:
+                    pack = seed_pack
 
         patch_lbl = str(pack.get("patch") or "")
         patch_games = int(pack.get("patch_games") or 0)
