@@ -1522,6 +1522,49 @@ def run_tests() -> None:
             f"   PASS: v2.0选牌深度升级(AP女枪[{tag_ap_mf}] 炼狱={ev_ap_mf[0].final_score}>无尽={ev_ap_mf[1].final_score} | "
             f"+500G 1轮+{d_g_s1} vs 4轮+{d_g_s4} | 套装+{ev_set.synergy_delta:.0f} | SGP海克斯聚合={cnt_ag}场)"
         )
+
+        # 15) v2.0.1 按补丁分桶三合一聚合 (选英雄 + 成装 + 海克斯) 隔离与达标接管校验
+        from cache_store import normalize_patch_version
+        assert normalize_patch_version("16.24.8485056+branch.releases-16-24") == "16.24"
+        assert normalize_patch_version("16.25.100.1") == "16.25"
+        p24_games = []
+        for gi in range(520):
+            # 构造 520 场 16.24 对局（mf 出现 520 场胜 312 场=60%）以及 10 场 16.23 隔离局
+            wf = gi < 312
+            p24_games.append({
+                "gameId": 770000 + gi, "queueId": 2400, "gameDuration": 900,
+                "gameCreation": int(time.time() * 1000) - 3600_000,
+                "gameVersion": "16.24.848.5056",
+                "participants": [
+                    {
+                        "participantId": k + 1, "teamId": 100 if k < 5 else 200,
+                        "championId": int(mf.id) if k == 0 else (22 if k == 1 else (81 + k)),
+                        "stats": {
+                            "win": wf if k < 5 else (not wf),
+                            "item0": 3003 if k == 0 else 3089,
+                            "playerAugment1": int(aug_a_id) if (k == 0 and aug_a_id.isdigit()) else 0,
+                        },
+                    }
+                    for k in range(10)
+                ],
+            })
+        p24_games.append({
+            "gameId": 769999, "queueId": 2400, "gameDuration": 900,
+            "gameCreation": int(time.time() * 1000) - 3600_000,
+            "gameVersion": "16.23.100.1",
+            "participants": [
+                {"participantId": k + 1, "teamId": 100 if k < 5 else 200, "championId": int(mf.id) if k == 0 else (81 + k), "stats": {"win": False}}
+                for k in range(10)
+            ],
+        })
+        daily_db.accumulate_meta_stats_batch("HN1", p24_games)
+        pack24 = daily_db.load_patch_meta_stats("HN1", target_patch="16.24", min_patch_games=500)
+        assert pack24["patch"] == "16.24" and pack24["patch_games"] == 520, f"补丁分桶未严格隔离16.23: {pack24['patch']}/{pack24['patch_games']}"
+        assert pack24["hero_tot"][mf.id] == (312, 520), f"16.24桶英雄胜负统计误差: {pack24['hero_tot'].get(mf.id)}"
+        print(
+            f"   PASS: v2.0.1按补丁分桶三合一聚合(16.24纯净桶={pack24['patch_games']}场，严格隔离16.23 | "
+            f"女枪={pack24['hero_tot'][mf.id][0]}/{pack24['hero_tot'][mf.id][1]})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):

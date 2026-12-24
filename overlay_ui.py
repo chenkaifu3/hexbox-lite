@@ -55,6 +55,7 @@ from PyQt5.QtWidgets import (
 from asset_manager import GameAssetManager
 from daily_updater import DailyUpdateManager
 from data_loader import HeroInfo, HexDataStore
+from synergy_rules import build_hero_traits
 from hn1_crawler import CrawlerStatus, Hn1HexCrawler
 from lcu_client import GameSessionSnapshot, LcuConnector
 from mmr_estimator import (
@@ -592,7 +593,7 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
             )
             head_row.addWidget(
                 make_shadow_label(
-                    f"{my_hero.name}  [{my_hero.tier_grade} · HexScore {my_hero.strength_score:.0f}]\n"
+                    f"{my_hero.name}  [{my_hero.tier_grade} · HexScore {my_hero.strength_score:.0f} · {my_hero.data_source}]\n"
                     f"胜率 {my_hero.win_rate:.1%} (Wilson95下界 {my_hero.wilson_wr_low:.1%}){g_part}",
                     f"font-size: 9.6pt; font-weight: bold; color: {col};",
                     word_wrap=True,
@@ -642,6 +643,22 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
         # 严格优先将可推荐英雄 (>=837场) 排在低样本 (<837场) 前面
         pool_heroes.sort(key=lambda h: (1 if h.can_recommend else 0, h.strength_score), reverse=True)
 
+        # 分析己方已选队友（不含自己）的阵容结构短板，给替补席可补齐短板的英雄标注轻量提示（不篡改真实 HexScore）
+        ally_other_heroes = [
+            h for p in (snap.allies or [])
+            if not p.is_self and (h := (self.store.resolve_hero(p.champion_id) or self.store.resolve_hero(p.champion_name))) is not None
+        ]
+        need_tank = False
+        need_phys = False
+        need_magic = False
+        if len(ally_other_heroes) >= 3:
+            a_tanks = sum(1 for h in ally_other_heroes if build_hero_traits(h).get("hp_tank", 0.0) >= 0.70)
+            a_phys = sum(h.phys_ratio for h in ally_other_heroes) / float(len(ally_other_heroes))
+            a_magic = sum(h.magic_ratio for h in ally_other_heroes) / float(len(ally_other_heroes))
+            need_tank = a_tanks == 0
+            need_phys = a_magic >= 0.68 and a_phys <= 0.30
+            need_magic = a_phys >= 0.68 and a_magic <= 0.30
+
         if pool_heroes:
             bench_box = QFrame()
             bench_box.setStyleSheet(
@@ -652,9 +669,17 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
             bb_lay.setContentsMargins(10, 7, 10, 7)
             bb_lay.setSpacing(2)
 
+            gap_hints = []
+            if need_tank:
+                gap_hints.append("缺前排")
+            if need_phys:
+                gap_hints.append("缺物理")
+            if need_magic:
+                gap_hints.append("缺法伤")
+            gap_str = f" · 阵容{'/'.join(gap_hints)}" if gap_hints else ""
             bb_lay.addWidget(
                 make_shadow_label(
-                    f"可选池 / 替补席排行 ({len(pool_heroes)}) · 推荐≥837场 / 高置信≥3,347场",
+                    f"可选池 / 替补席排行 ({len(pool_heroes)}){gap_str}",
                     "font-size: 9pt; font-weight: bold; color: #9CA3AF;",
                 )
             )
@@ -662,14 +687,23 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
                 is_low = not bh.can_recommend
                 is_top = (not is_low) and (bh.tier_grade in ("T0", "T1"))
                 bcol = "#9CA3AF" if (is_low or bh.tier_grade == "T5") else ("#DFC184" if is_top else "#F3F4F6")
+                bh_traits = build_hero_traits(bh)
+                fit_tags: List[str] = []
+                if need_tank and bh_traits.get("hp_tank", 0.0) >= 0.70:
+                    fit_tags.append("补前排")
+                if need_phys and bh.phys_ratio >= 0.65:
+                    fit_tags.append("补物理")
+                if need_magic and bh.magic_ratio >= 0.65:
+                    fit_tags.append("补法伤")
+                fit_part = f" [{'+'.join(fit_tags)}]" if fit_tags else ""
                 if is_low:
-                    tip = f"  [低样本·仅观察 {_fmt_sample_count(bh.games)}]"
+                    tip = f"  [低样本·仅观察 {_fmt_sample_count(bh.games)}]{fit_part}"
                 elif is_top:
-                    tip = "  [高置信优先]" if bh.is_high_conf else "  [优先]"
+                    tip = f"  [高置信优先]{fit_part}" if bh.is_high_conf else f"  [优先]{fit_part}"
                 elif bh.is_high_conf:
-                    tip = "  [高置信]"
+                    tip = f"  [高置信]{fit_part}"
                 else:
-                    tip = ""
+                    tip = fit_part
                 brow = QHBoxLayout()
                 brow.setContentsMargins(0, 1, 0, 1)
                 brow.setSpacing(6)
@@ -2248,13 +2282,16 @@ class MainControlWindow(QMainWindow):
         except Exception:
             pass
         try:
-            self.store.aggregate_local_item_rankings(self.lcu.cache_db, "HN1")
+            self.store.refresh_local_meta_rankings(self.lcu.cache_db, "HN1")
         except Exception:
             pass
-        try:
-            self.store.aggregate_local_augment_rankings(self.lcu.cache_db, "HN1")
-        except Exception:
-            pass
+
+    def _refresh_meta_rankings_async(self) -> None:
+        threading.Thread(
+            target=lambda: self.store.refresh_local_meta_rankings(self.lcu.cache_db, "HN1"),
+            name="MetaRankRefresh",
+            daemon=True,
+        ).start()
 
     def _get_ui_snap_meta(self, force: bool = False) -> Optional[dict]:
         """UI 主线程极速元数据读取：跳过 20,000 点数组解析 + 30 秒内存缓存 + WAL 无锁"""
@@ -2338,6 +2375,7 @@ class MainControlWindow(QMainWindow):
 
     def _on_crawler_goal_reached(self, _sess_added: int) -> None:
         self.daily_mgr.record_added_edges(0, force_save=True)
+        self._refresh_meta_rankings_async()
         self._refresh_pool_status_label()
         QTimer.singleShot(1500, self._daily_update_tick)
 
@@ -2393,6 +2431,7 @@ class MainControlWindow(QMainWindow):
         if st.running and not st.paused:
             self.crawler.pause()
             self.daily_mgr.set_manual_paused_today(True)
+            self._refresh_meta_rankings_async()
             self.btn_crawl.setText("继续采集")
             self._refresh_daily_button_style()
         else:
@@ -2572,6 +2611,7 @@ class MainControlWindow(QMainWindow):
         if ok:
             self.ocr.refresh_vocab()
             self.assets.ensure_manifest_async(force=True)
+            self._refresh_meta_rankings_async()
         self._refresh_pool_status_label(msg)
 
     def _on_open_calibration_dialog(self) -> None:

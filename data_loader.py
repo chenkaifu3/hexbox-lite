@@ -262,6 +262,7 @@ class HeroInfo:
     sample_tier: str = "未标场次"
     can_recommend: bool = True
     is_high_conf: bool = False
+    data_source: str = "16.23 静态"
     starter_items: List[str] = field(default_factory=list)
     core_items: List[str] = field(default_factory=list)
     core_item_ids: List[str] = field(default_factory=list)
@@ -332,6 +333,9 @@ class HexDataStore:
         # (aug_name_a, aug_name_b) (有序) -> (wins, games)
         self.local_aug_pair_stats: Dict[Tuple[str, str], Tuple[int, int]] = {}
         self.local_aug_agg_games: int = 0
+        self.active_meta_patch: str = ""
+        self.active_meta_games: int = 0
+        self.live_heroes_count: int = 0
         # hero_id -> {'damage': [19 quantiles], 'taken': [...], 'heal': [...]}
         self.benchmarks: Dict[str, Dict[str, List[float]]] = {}
         self.item_names: Dict[str, str] = {}
@@ -743,6 +747,155 @@ class HexDataStore:
         self.local_hero_aug_stats = hero_aug_out
         self.local_aug_pair_stats = pair_out
         return agg_games_cnt
+
+    def refresh_local_meta_rankings(self, cache_db, region: str = "HN1") -> dict:
+        """
+        三合一版本感知实时聚合加载（选英雄 + 推荐成装 + 选海克斯）：
+        - 优先读取当前国服补丁主版本号 (如 16.24) 的纯净分桶统计，未来大更自动开新桶不混老补丁；
+        - 选英雄：某英雄在当前补丁本地实采达标 >=837 场时自动切换为本机艾欧尼亚实时胜率/选率/HexScore；
+          未满 837 场的老英雄平滑沿用静态先验，新英雄只要有场次即标低样本展示；
+        - 成装 65/35 与海克斯（英雄×轮次×双卡）同步切至当前补丁桶。
+        """
+        if not cache_db:
+            return {"patch": "", "patch_games": 0, "heroes_live": 0, "augs_qualified": 0, "pairs": 0}
+        reg = (region or "HN1").upper()
+        try:
+            cache_db.backfill_hero_item_agg_streaming(reg, item_prices=self.item_prices, batch_size=300)
+            cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
+            pack = cache_db.load_patch_meta_stats(reg, target_patch=self.game_version, min_patch_games=500)
+        except Exception:
+            return {"patch": "", "patch_games": 0, "heroes_live": 0, "augs_qualified": 0, "pairs": 0}
+
+        patch_lbl = str(pack.get("patch") or "")
+        patch_games = int(pack.get("patch_games") or 0)
+        hero_tot = pack.get("hero_tot") or {}
+        hero_items = pack.get("hero_items") or {}
+        hero_aug_raw = pack.get("hero_aug") or {}
+        pair_raw = pack.get("pair_agg") or {}
+
+        self.active_meta_patch = patch_lbl
+        self.active_meta_games = patch_games
+        self.local_aug_agg_games = patch_games
+
+        # 1) 选英雄自动接管（达标 >=837 场切当前补丁国服实采，新英雄直接标低样本展示）
+        tot_hero_picks = sum(v[1] for v in hero_tot.values())
+        denom_games = max(1, patch_games, tot_hero_picks // 10)
+        live_heroes_cnt = 0
+        src_tag = f"{patch_lbl} 实采" if patch_lbl else "本地实采"
+        for hid, (hw, hg) in hero_tot.items():
+            hero = self.heroes_by_id.get(str(hid))
+            if not hero or hg <= 0:
+                continue
+            is_new_hero_no_static = hero.games <= 0
+            if hg >= SAMPLE_MIN_RECOMMEND or is_new_hero_no_static:
+                wr = hw / float(hg)
+                pr = min(1.0, hg / float(denom_games))
+                s_tier, can_rec, hi_conf = classify_sample_tier(hg)
+                tg, sc, wl = calc_hero_tier_and_score(wr, pr, games=hg, wins=hw)
+                hero.win_rate = wr
+                hero.pick_rate = pr
+                hero.games = int(hg)
+                hero.wins = int(hw)
+                hero.sample_tier = s_tier
+                hero.can_recommend = can_rec
+                hero.is_high_conf = hi_conf
+                hero.tier_grade = tg
+                hero.strength_score = sc
+                hero.wilson_wr_low = wl
+                hero.data_source = src_tag
+                if hg >= SAMPLE_MIN_RECOMMEND:
+                    live_heroes_cnt += 1
+        self.live_heroes_count = live_heroes_cnt
+
+        # 2) 成装 65/35 HexScore 排行
+        item_out: Dict[str, List[ItemHexScoreResult]] = {}
+        for hid, imap in hero_items.items():
+            h_wins, h_games = hero_tot.get(hid, (0, 0))
+            if h_games <= 0:
+                continue
+            completed_entries = [
+                (iid, w, n) for iid, (w, n) in imap.items()
+                if n >= 3 and is_completed_item(iid, item_prices=self.item_prices)
+            ]
+            peer_weighted = [
+                (wilson_lower_bound(w, n), float(n))
+                for _iid, w, n in completed_entries
+                if n >= 5
+            ]
+            ranked: List[ItemHexScoreResult] = []
+            for iid, w, n in completed_entries:
+                disp = get_merged_item_display_name(iid, self.get_item_name(iid))
+                res = calc_item_hex_score(
+                    item_id=iid, display_name=disp, item_wins=w, item_games=n,
+                    hero_total_wins=h_wins, hero_total_games=h_games,
+                    hero_all_item_wilson_lows=peer_weighted,
+                )
+                ranked.append(res)
+            ranked.sort(key=lambda r: (1 if r.can_recommend else 0, r.hex_score, r.games), reverse=True)
+            if ranked:
+                item_out[hid] = ranked
+        self.local_hero_item_stats = item_out
+
+        # 3) 海克斯（英雄×轮次×双卡）胜率反哺
+        hero_aug_out: Dict[str, Dict[str, dict]] = {}
+        global_aug_records: Dict[str, List[Tuple[int, int, float]]] = {}
+        for hid, aug_map in hero_aug_raw.items():
+            hero = self.heroes_by_id.get(hid)
+            h_base_wr = float(hero.win_rate) if hero else 0.50
+            h_dict: Dict[str, dict] = {}
+            for aid, slot_map in aug_map.items():
+                aname = self.get_augment_name_by_id(aid)
+                if not aname or aname.startswith("海克斯#"):
+                    continue
+                tot_w = sum(v[0] for v in slot_map.values())
+                tot_g = sum(v[1] for v in slot_map.values())
+                if tot_g <= 0:
+                    continue
+                h_dict[aname] = {"total": (tot_w, tot_g), "slots": dict(slot_map), "hero_base_wr": h_base_wr}
+                global_aug_records.setdefault(aname, []).append((tot_w, tot_g, h_base_wr))
+            if h_dict:
+                hero_aug_out[hid] = h_dict
+
+        pool_mature = patch_games >= 150_000
+        augs_qualified = 0
+        for aname, recs in global_aug_records.items():
+            info = self.augments_by_name.get(aname)
+            if not info:
+                continue
+            tot_w = sum(r[0] for r in recs)
+            tot_g = sum(r[1] for r in recs)
+            if tot_g >= SAMPLE_MIN_RECOMMEND:
+                augs_qualified += 1
+            if tot_g >= SAMPLE_MIN_RECOMMEND or pool_mature:
+                hs_val, w_low, _lift, _n = calc_weighted_augment_hex_score(recs)
+                s_tier, can_rec, hi_conf = classify_sample_tier(tot_g)
+                info.games = tot_g
+                info.wins = tot_w
+                info.wilson_wr_low = w_low
+                info.hex_score = hs_val
+                info.sample_tier = s_tier
+                info.can_recommend = can_rec
+                info.is_high_conf = hi_conf
+
+        pair_out: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        for (a1, a2), (pw, pg) in pair_raw.items():
+            n1 = self.get_augment_name_by_id(a1)
+            n2 = self.get_augment_name_by_id(a2)
+            if not n1 or not n2 or n1.startswith("海克斯#") or n2.startswith("海克斯#") or n1 == n2:
+                continue
+            pk = (n1, n2) if n1 < n2 else (n2, n1)
+            prev = pair_out.get(pk)
+            pair_out[pk] = (pw, pg) if prev is None else (prev[0] + pw, prev[1] + pg)
+
+        self.local_hero_aug_stats = hero_aug_out
+        self.local_aug_pair_stats = pair_out
+        return {
+            "patch": patch_lbl,
+            "patch_games": patch_games,
+            "heroes_live": live_heroes_cnt,
+            "augs_qualified": augs_qualified,
+            "pairs": len(pair_out),
+        }
 
     def get_hero_recommended_items(self, hero_id: str, limit: int = 4) -> List[Tuple[str, str, str]]:
         """

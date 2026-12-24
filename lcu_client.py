@@ -504,7 +504,8 @@ class LcuConnector:
                 if not isinstance(c, dict):
                     continue
                 cid = int(c.get("id") or -1)
-                if cid <= 0:
+                # 过滤末日人机 / 特殊模式虚拟英雄 ID (>= 1000)，仅同步正常可用英雄
+                if cid <= 0 or cid >= 1000:
                     continue
                 champions.append({
                     "id": str(cid),
@@ -713,6 +714,7 @@ class LcuConnector:
             "gameDuration": int(info.get("gameDuration") or 0),
             "gameMode": str(info.get("gameMode") or ""),
             "queueId": int(info.get("queueId") or 0),
+            "gameVersion": str(info.get("gameVersion") or ""),
             "participantIdentities": identities,
             "participants": participants,
         }

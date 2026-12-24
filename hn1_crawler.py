@@ -535,10 +535,10 @@ class Hn1HexCrawler:
                     g_obj = gid_to_game.get(int(gid_ins))
                     if g_obj is not None:
                         newly_games.append(g_obj)
-                # 零额外请求旁路增量沉淀国服「英雄×海克斯×轮次」与双卡组合真实胜率
+                # 零额外请求三合一旁路增量沉淀国服当季补丁「英雄胜率/选率 + 成装 + 海克斯×轮次/双卡」真实胜率
                 if newly_games:
                     try:
-                        self.cache_db.accumulate_augment_stats_batch(self.region, newly_games)
+                        self.cache_db.accumulate_meta_stats_batch(self.region, newly_games)
                     except Exception:
                         pass
             if crawled_marks:
