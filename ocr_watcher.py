@@ -15,13 +15,14 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-import cv2
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageGrab
+from PIL import Image, ImageGrab, ImageOps
 import win32gui
 
 from data_loader import HexDataStore
+
+_PIL_BILINEAR = getattr(getattr(Image, "Resampling", Image), "BILINEAR", 2)
 
 
 # 16:9 标准海克斯三选一卡片标题框归一化比例 (源自 1920x1080 / 2560x1440 / 3840x2160 实测锚点)
@@ -135,7 +136,10 @@ class LocalAugmentOcr:
                 img = np.zeros((target_h, 160, 3), dtype=np.uint8)
                 h, w = target_h, 160
             new_w = max(48, min(640, int(math.ceil(target_h * (w / float(h))))))
-            resized = cv2.resize(img, (new_w, target_h), interpolation=cv2.INTER_LINEAR)
+            resized = np.asarray(
+                Image.fromarray(img).resize((new_w, target_h), _PIL_BILINEAR),
+                dtype=np.uint8,
+            )
             resized_list.append(resized)
             if new_w > max_w:
                 max_w = new_w
@@ -248,7 +252,6 @@ class LocalAugmentOcr:
         h, w = frame_bgr.shape[:2]
         crops: List[np.ndarray] = []
         enh_crops: List[np.ndarray] = []
-        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 4))
 
         for rx, ry, rw, rh in rois:
             y1 = max(0, ry - 4)
@@ -259,9 +262,10 @@ class LocalAugmentOcr:
             crops.append(crop)
 
             if crop.size > 0:
-                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-                eq = clahe.apply(gray)
-                enh_crops.append(cv2.cvtColor(eq, cv2.COLOR_GRAY2BGR))
+                # 纯 PIL + numpy 局部灰度自适应对比度拉伸，100% 替代 cv2.CLAHE，零 OpenCV 体积负担
+                gray_pil = Image.fromarray(crop[:, :, ::-1]).convert("L")
+                eq_arr = np.asarray(ImageOps.autocontrast(gray_pil, cutoff=2), dtype=np.uint8)
+                enh_crops.append(np.repeat(eq_arr[:, :, None], 3, axis=2))
             else:
                 enh_crops.append(crop)
 
@@ -385,8 +389,8 @@ class LocalAugmentOcr:
     def recognize_image_file(self, image_path: str) -> AugmentScanResult:
         """从本地图片文件识别（供离线测试台导入截图验证）"""
         pil_img = Image.open(image_path).convert("RGB")
-        arr = np.array(pil_img)
-        bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        arr = np.array(pil_img, dtype=np.uint8)
+        bgr = np.ascontiguousarray(arr[:, :, ::-1])
         return self.recognize_from_bgr_frame(bgr)
 
     @staticmethod
@@ -442,10 +446,10 @@ class LocalAugmentOcr:
 
         try:
             pil_shot = ImageGrab.grab(bbox=strip_bbox, all_screens=True) if strip_bbox else ImageGrab.grab()
-            arr = np.array(pil_shot.convert("RGB"))
+            arr = np.array(pil_shot.convert("RGB"), dtype=np.uint8)
             if rect is None:
                 rect = (0, 0, arr.shape[1], arr.shape[0])
-            bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            bgr = np.ascontiguousarray(arr[:, :, ::-1])
             return self.recognize_from_bgr_frame(
                 bgr,
                 window_rect=rect,

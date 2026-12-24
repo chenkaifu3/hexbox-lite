@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-HexBox-Lite 最精简绿色免安装版一键打包脚本 v1.9.2 (build_portable.py)
+HexBox-Lite 最精简绿色免安装版一键打包脚本 v2.0 (build_portable.py)
 产物：
-  release/HexBox-Lite_v1.9.2_HN1_Portable.zip
+  release/HexBox-Lite_v2.0_HN1_Portable.zip
 核心精简特性：
   1. 双击 HexBox-Lite.exe 即用，无需目标电脑安装 Python 或 D:\\HexBox；
-  2. 采用紧凑只读二进制离线快照 snapshot_hn1.bin（16 字节定长 UUID 排序 + 28B/人 + mmap 零内存二分秒查），
-     111 万+ 有效快照玩家仅 ~31 MB（较 SQLite 版直降 ~87% 体积，零锁表、零 WAL 损坏风险）；
-  3. 仅打包必需中文 OCR 模型 (PP-OCRv5_mobile_rec.onnx) 与 ~800 KB 静态游戏数据；
-  4. 自动裁剪未用到的 opencv_videoio_ffmpeg 与无用 Qt 插件/翻译/QML，并将便携版自动爬虫默认设为关闭；
-  5. 打包前自动清除旧版产物，打包后自动清理临时 build/ 与 .spec 文件，支持 --snapshot-only 单独导出最新 .bin。
+  2. 采用 v2 极简紧凑只读二进制离线快照 snapshot_hn1.bin（10B blake2b-80 排序 + 16B/人 + mmap 零内存二分秒查），
+     337 万有效快照玩家仅 ~51.4 MB（压缩后 ~45 MB，零锁表、零 WAL 损坏风险）；
+  3. 仅打包必需中文 OCR 模型 (PP-OCRv5_mobile_rec.onnx)、~800 KB 静态游戏数据与 ~500 KB 当季补丁实采包；
+  4. 彻底移除 OpenCV (cv2) 依赖改用内置 PIL+numpy，并自动裁剪无用 Qt 插件/翻译/QML，便携版默认关闭自动挂机爬虫；
+  5. 打包前自动清除旧版产物，打包后自动清理临时 build/ 与 .spec 文件，支持 --snapshot-only 单独导出最新离线包。
 """
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ REQUIRED_MODEL_FILES = [
 ]
 
 EXCLUDES = [
+    "cv2",
     "scipy",
     "matplotlib",
     "pandas",
@@ -160,8 +161,8 @@ def run_pyinstaller() -> None:
         "--hidden-import", "win32api",
         "--hidden-import", "win32con",
         "--hidden-import", "onnxruntime",
-        "--hidden-import", "cv2",
         "--hidden-import", "PIL",
+        "--hidden-import", "PIL.ImageOps",
         "--hidden-import", "httpx",
         "--hidden-import", "psutil",
         "--hidden-import", "hex_score",
@@ -320,7 +321,7 @@ def write_readme(
         "2. 只读二进制离线快照（snapshot_hn1.bin）：\n"
         f"   - 内置艾欧尼亚 (HN1) {edges_m:,} 场稀疏对称 Lanczos + 正态隐空间全局车队 CG 重建的\n"
         f"     {rec_cnt:,} 名有效活跃玩家离线快照（含 {sc_cnt:,} 名正式有分玩家）及 9 点纯单排官网标尺校准，\n"
-        f"     采用 28 字节定长排序 + mmap 零内存秒查（仅 {bin_mb:.1f} MB，单局查分 < 0.5 ms）。\n"
+        f"     采用 16 字节极简定长排序 + mmap 零内存秒查（仅 {bin_mb:.1f} MB，单局查分 < 0.5 ms）。\n"
         "   - 首次启动自动创建轻量级本地缓存库，默认关闭后台挂机采集（如需在本机自动滚动更新，点击主界面\n"
         "     「日更:关」即可一键开启）；游戏更新时启动客户端后台自动静默同步新版本资产。\n"
         f"{seed_desc}"
@@ -356,7 +357,7 @@ def build_zip(zip_path: str) -> float:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="HexBox-Lite 最精简只读二进制绿色版打包工具")
-    ap.add_argument("--snapshot-only", action="store_true", help="仅导出 ~31MB 只读二进制 snapshot_hn1.bin 到 release/")
+    ap.add_argument("--snapshot-only", action="store_true", help="仅导出只读二进制 snapshot_hn1.bin 与 patch_meta_seed.json.gz 到 release/")
     ap.add_argument("--keep-dist", action="store_true", help="打包完毕后保留 dist/HexBox-Lite 解压目录供本地验证")
     args = ap.parse_args()
 

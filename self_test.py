@@ -1149,8 +1149,9 @@ def run_tests() -> None:
         assert added_tally[0] >= 2, f"增量回调计数异常: {added_tally}"
         print(f"   PASS: 漏日补额(3d->{t3}, 5d->{t5}) | 局内拦截重建 | 锚点优先保鲜 | 定额自动停采(+{added_tally[0]}场)")
 
-        # 7) 紧凑只读二进制离线快照 (mmap 28B/rec) 导出、空壳 SQLite 零内存秒查 & 本地新快照优先切换
-        from binary_snapshot import export_binary_snapshot
+        # 7) 紧凑只读二进制离线快照 (v2 16B/rec mmap) 导出、空壳 SQLite 零内存秒查 & 本地新快照优先切换
+        from binary_snapshot import BIN_MAGIC_V2, REC_SIZE, BinarySnapshotReader, export_binary_snapshot
+        assert REC_SIZE == 16, f"v2 快照单条记录应为 16 字节: {REC_SIZE}"
 
         bin_dir = tempfile.mkdtemp(prefix="hexbox_bin_test_")
         try:
@@ -1182,6 +1183,13 @@ def run_tests() -> None:
             sdb.close()
             rc_bin, sc_bin, ed_bin = export_binary_snapshot(src_bin_db, dst_bin, region="HN1", min_games=3)
             assert rc_bin == 3 and sc_bin == 2 and ed_bin == 100000, f"二进制导出计数异常: {rc_bin},{sc_bin},{ed_bin}"
+            with open(dst_bin, "rb") as _bf:
+                assert _bf.read(8) == BIN_MAGIC_V2, "导出文件魔数必须为 HXSN0002"
+            _rd_chk = BinarySnapshotReader(dst_bin)
+            try:
+                assert _rd_chk._version == 2 and _rd_chk._rec_size == 16 and _rd_chk.record_count == 3
+            finally:
+                _rd_chk.close()
 
             shell_db = HaidouCacheDB(shell_db_path)
             bmeta = shell_db.get_snapshot_meta("HN1")
@@ -1190,12 +1198,17 @@ def run_tests() -> None:
                 "HN1",
                 [
                     "0a87eabd-0453-587d-9b9d-0dddd00b7348",
+                    "572e37f8-2e57-5ac0-b290-43b023ca75cb",
                     "ba81d62a-238b-5bf8-a546-eabfbb2293f1",
                     "9a80d8f2-143b-5c6b-a73f-7e243c4a401b",
                 ],
             )
-            assert bscores["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["mmr"] == 2450
-            assert bscores["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["confidence_label"] == "较充足"
+            _s1 = bscores["0a87eabd-0453-587d-9b9d-0dddd00b7348"]
+            assert _s1["mmr"] == 2450 and abs(_s1["axis_val"] - 1.25) < 1e-3
+            assert abs(_s1["ci_low"] - 2360) <= 4 and abs(_s1["ci_high"] - 2540) <= 4
+            assert _s1["confidence_label"] == "较充足" and _s1["games_count"] == 28
+            _s2 = bscores["572e37f8-2e57-5ac0-b290-43b023ca75cb"]
+            assert _s2["mmr"] == 1120 and abs(_s2["axis_val"] - (-0.85)) < 1e-3 and _s2["games_count"] == 9
             assert bscores["ba81d62a-238b-5bf8-a546-eabfbb2293f1"]["mmr"] is None
             assert bscores["ba81d62a-238b-5bf8-a546-eabfbb2293f1"]["confidence_label"] == "抖动过大"
             assert "9a80d8f2-143b-5c6b-a73f-7e243c4a401b" not in bscores
@@ -1214,7 +1227,7 @@ def run_tests() -> None:
             )
             assert shell_db.get_snapshot_scores_batch("HN1", ["0a87eabd-0453-587d-9b9d-0dddd00b7348"])["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["mmr"] == 2600
             shell_db.close()
-            print(f"   PASS: 只读二进制离线快照(28B/rec mmap)导出、空壳秒查、抖动过滤与新本地快照自动接管全绿!")
+            print(f"   PASS: 只读二进制离线快照(v2 16B/rec mmap)导出、零分差秒查、抖动过滤与新本地快照自动接管全绿!")
         finally:
             shutil.rmtree(bin_dir, ignore_errors=True)
 
@@ -1632,9 +1645,8 @@ def run_tests() -> None:
             f"左卡组队段=三排/单排 | 右表蓝={blue_labels[:3]} 红={red_labels[:4]})"
         )
 
-        # 17) v2.0 软件大版本号 + 烬模式 4 张选牌真实 ONNX OCR 端到端识别与 4 卡 HUD/Alt+4 验证
+        # 17) v2.0 软件大版本号 + 烬模式 4 张选牌真实 ONNX OCR 端到端识别与 4 卡 HUD/Alt+4 验证（纯 PIL+numpy 无 cv2）
         from PIL import Image, ImageDraw, ImageFont
-        import cv2
         from overlay_ui import APP_VERSION
         assert APP_VERSION == "v2.0" and APP_VERSION in win.windowTitle()
         assert hasattr(win, "app_ver_badge") and APP_VERSION in win.app_ver_badge.text()
@@ -1658,7 +1670,7 @@ def run_tests() -> None:
             tw = bbox[2] - bbox[0]
             th = bbox[3] - bbox[1]
             draw.text((cx_4 - tw // 2, 454 - th // 2 - 2), txt_4, fill=(242, 245, 250), font=fnt)
-        bgr_4 = cv2.cvtColor(np.array(syn_img), cv2.COLOR_RGB2BGR)
+        bgr_4 = np.ascontiguousarray(np.array(syn_img, dtype=np.uint8)[:, :, ::-1])
         scan_4 = ocr.recognize_from_bgr_frame(bgr_4, window_rect=(0, 0, 1920, 1080))
         assert scan_4.is_offer_screen and scan_4.card_count == 4 and len(scan_4.slots) == 4, (
             f"烬模式4卡真实OCR未识别: {scan_4}"
