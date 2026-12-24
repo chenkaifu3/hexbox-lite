@@ -1790,6 +1790,8 @@ class MainControlWindow(QMainWindow):
         self._crawler_resume_after_rebuild: bool = False
         self._ui_snap_meta_cache: Optional[dict] = None
         self._ui_snap_meta_ts: float = 0.0
+        self._ui_patch_prog_cache: Optional[dict] = None
+        self._ui_patch_prog_ts: float = 0.0
         self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
@@ -2421,36 +2423,67 @@ class MainControlWindow(QMainWindow):
         except Exception:
             return self._ui_snap_meta_cache
 
+    def _get_ui_patch_progress(self, force: bool = False) -> dict:
+        """UI 主线程极速读取当季补丁聚合表 patch_* 实时场次与达标进度（5 秒内存节流 + WAL 无锁）"""
+        now_m = time.monotonic()
+        if not force and self._ui_patch_prog_cache is not None and (now_m - self._ui_patch_prog_ts) < 5.0:
+            return self._ui_patch_prog_cache
+        try:
+            prog = self.lcu.cache_db.get_patch_meta_progress_fast("HN1", target_patch=self.store.game_version)
+            self._ui_patch_prog_cache = prog
+            self._ui_patch_prog_ts = now_m
+            return prog
+        except Exception:
+            return self._ui_patch_prog_cache or {}
+
     def _format_pool_summary_and_tip(
-        self, total_edges: int, active_players: int, meta: Optional[dict], tail_msg: str
+        self,
+        total_edges: int,
+        active_players: int,
+        meta: Optional[dict],
+        tail_msg: str,
+        force_patch: bool = False,
     ) -> Tuple[str, str]:
         ver_short = _fmt_short_patch(self.store.game_version)
         if meta:
             snap_short = f"快照 {_fmt_compact_num(meta['scored_players'])}人"
             ts_str = datetime.fromtimestamp(meta["built_at"]).strftime("%m-%d %H:%M")
             snap_tip = (
-                f"快照：{meta['scored_players']:,} 有分人 | "
+                f"当前快照：{meta['scored_players']:,} 有分人 | "
                 f"LCC {meta.get('lcc_ratio', 1.0):.0%} · λ2={meta['lambda2']:.3f} · "
                 f"win_t={meta.get('win_t_stat', 0.0):.1f} · 收敛 {meta.get('axis_agreement', 0.0):.2f} ({ts_str})"
             )
         else:
             snap_short = "未建快照"
-            snap_tip = "尚未构建区域谱快照"
+            snap_tip = "当前快照：尚未构建"
 
         line = f"HN1 {_fmt_compact_num(total_edges)}场 · {snap_short} · {ver_short}"
         if tail_msg:
             line += f" · {tail_msg}"
 
-        meta_patch = self.store.active_meta_patch
-        meta_part = (
-            f"\n实采补丁统计：v{meta_patch} ({self.store.active_meta_games:,} 场 · {self.store.live_heroes_count} 英雄达标)"
-            if meta_patch and self.store.active_meta_games > 0
-            else ""
-        )
+        prog = self._get_ui_patch_progress(force=force_patch)
+        p_ver = prog.get("patch") or self.store.active_meta_patch or normalize_patch_version(self.store.game_version)
+        p_games = int(prog.get("patch_games") or 0)
+        if p_games > 0:
+            h_rec = int(prog.get("heroes_rec") or 0)
+            h_tot = int(prog.get("heroes_total") or 0)
+            h_hi = int(prog.get("heroes_hi") or 0)
+            a_rec = int(prog.get("augs_rec") or 0)
+            a_hi = int(prog.get("augs_hi") or 0)
+            patch_tip = (
+                f"【当季补丁聚合 patch_* (v{p_ver} · 选英雄/出装/海克斯)】\n"
+                f"实时聚合：{p_games:,} 场（{_fmt_compact_num(p_games)}场）\n"
+                f"达标进度：英雄 {h_rec}/{h_tot} (高置信 {h_hi}) · 海克斯 {a_rec} 张 (高置信 {a_hi})"
+            )
+        else:
+            patch_tip = f"【当季补丁聚合 patch_* ({ver_short})】\n实时聚合：0 场（采集后自动实时累加）"
+
         tip = (
-            f"艾欧尼亚(HN1)近30天海斗池：{total_edges:,} 场 / {active_players:,} 活跃人\n"
-            f"{snap_tip}\n"
-            f"游戏版本：{self.store.game_version or '基础包'}{meta_part}"
+            f"【全服超图池 hyperedges_v1 (近30天 · 隐藏分)】\n"
+            f"近30天对局：{total_edges:,} 场（{_fmt_compact_num(total_edges)}场） / {active_players:,} 活跃人\n"
+            f"{snap_tip}\n\n"
+            f"{patch_tip}\n"
+            f"客户端版本：{self.store.game_version or '基础包'}"
         )
         return line, tip
 
@@ -2480,9 +2513,12 @@ class MainControlWindow(QMainWindow):
             int(st.get("active_players_ge3") or 0),
             meta,
             tail,
+            force_patch=force_meta,
         )
         self.lbl_pool_status.setText(line)
         self.lbl_pool_status.setToolTip(tip)
+        if hasattr(self, "btn_crawl"):
+            self.btn_crawl.setToolTip(tip)
         self._refresh_daily_button_style()
 
     def _refresh_daily_button_style(self) -> None:
@@ -2598,6 +2634,8 @@ class MainControlWindow(QMainWindow):
         )
         self.lbl_pool_status.setText(line)
         self.lbl_pool_status.setToolTip(tip)
+        if hasattr(self, "btn_crawl"):
+            self.btn_crawl.setToolTip(tip)
         self._refresh_daily_button_style()
 
     def _trigger_snapshot_rebuild(self, is_auto: bool = False) -> None:

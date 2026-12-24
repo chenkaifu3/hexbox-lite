@@ -1432,6 +1432,90 @@ class HaidouCacheDB:
             "crawled_players": crawled_cnt,
         }
 
+    def get_patch_meta_progress_fast(self, region: str = "HN1", target_patch: str = "") -> dict:
+        """
+        毫秒级无锁只读查询当季补丁聚合表 patch_* 的实时最新进度，供采集状态条与按钮悬浮提示实时展示。
+        """
+        reg = (region or "HN1").upper()
+        want_p = normalize_patch_version(target_patch)
+        conn = self._open_readonly_conn()
+        try:
+            rows = conn.execute(
+                "SELECT patch, COUNT(*) FROM patch_meta_games_v1 WHERE region = ? GROUP BY patch",
+                (reg,),
+            ).fetchall()
+            patch_counts = {str(p): int(c or 0) for p, c in rows}
+            chosen = ""
+            if want_p and want_p in patch_counts:
+                chosen = want_p
+            elif patch_counts:
+                cands = [
+                    (tuple(int(x) for x in p.split(".")), p)
+                    for p in patch_counts
+                    if p != "ALL" and "." in p and all(x.isdigit() for x in p.split("."))
+                ]
+                if cands:
+                    cands.sort(reverse=True)
+                    chosen = cands[0][1]
+            if not chosen:
+                return {
+                    "patch": want_p or "",
+                    "patch_games": 0,
+                    "heroes_total": 0,
+                    "heroes_rec": 0,
+                    "heroes_hi": 0,
+                    "augs_total": 0,
+                    "augs_rec": 0,
+                    "augs_hi": 0,
+                }
+            h_row = conn.execute(
+                """
+                SELECT COUNT(*),
+                       SUM(CASE WHEN games >= 837 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN games >= 3347 THEN 1 ELSE 0 END)
+                FROM patch_hero_tot_v1
+                WHERE region = ? AND patch = ?
+                """,
+                (reg, chosen),
+            ).fetchone()
+            a_row = conn.execute(
+                """
+                SELECT COUNT(*),
+                       SUM(CASE WHEN tg >= 837 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN tg >= 3347 THEN 1 ELSE 0 END)
+                FROM (
+                    SELECT SUM(games) AS tg
+                    FROM patch_hero_aug_v1
+                    WHERE region = ? AND patch = ?
+                    GROUP BY aug_id
+                )
+                """,
+                (reg, chosen),
+            ).fetchone()
+            return {
+                "patch": chosen,
+                "patch_games": int(patch_counts.get(chosen, 0)),
+                "heroes_total": int((h_row[0] if h_row else 0) or 0),
+                "heroes_rec": int((h_row[1] if h_row else 0) or 0),
+                "heroes_hi": int((h_row[2] if h_row else 0) or 0),
+                "augs_total": int((a_row[0] if a_row else 0) or 0),
+                "augs_rec": int((a_row[1] if a_row else 0) or 0),
+                "augs_hi": int((a_row[2] if a_row else 0) or 0),
+            }
+        except Exception:
+            return {
+                "patch": want_p or "",
+                "patch_games": 0,
+                "heroes_total": 0,
+                "heroes_rec": 0,
+                "heroes_hi": 0,
+                "augs_total": 0,
+                "augs_rec": 0,
+                "augs_hi": 0,
+            }
+        finally:
+            conn.close()
+
     def get_hyperedge_stats(self, region: str, cutoff_ms: int, batch_size: int = 5000) -> dict:
         """独立只读连接流式统计超边池概况（不持主锁、不一次性 fetchall）"""
         reg = (region or "HN1").upper()

@@ -1566,6 +1566,13 @@ def run_tests() -> None:
         pack24 = daily_db.load_patch_meta_stats("HN1", target_patch="16.24", min_patch_games=500)
         assert pack24["patch"] == "16.24" and pack24["patch_games"] == 520, f"补丁分桶未严格隔离16.23: {pack24['patch']}/{pack24['patch_games']}"
         assert pack24["hero_tot"][mf.id] == (312, 520), f"16.24桶英雄胜负统计误差: {pack24['hero_tot'].get(mf.id)}"
+        prog24 = daily_db.get_patch_meta_progress_fast("HN1", target_patch="16.24.848.5056")
+        assert prog24["patch"] == "16.24" and prog24["patch_games"] == 520, f"补丁实时进度查询异常: {prog24}"
+        win._refresh_pool_status_label(force_meta=True)
+        tip_txt = win.lbl_pool_status.toolTip()
+        assert "hyperedges_v1" in tip_txt and "patch_*" in tip_txt and win.btn_crawl.toolTip() == tip_txt, (
+            f"采集悬浮信息未包含 hyperedges_v1 与 patch_* 实时数据: {tip_txt}"
+        )
         print(
             f"   PASS: v2.0.1按补丁分桶三合一聚合(16.24纯净桶={pack24['patch_games']}场，严格隔离16.23 | "
             f"女枪={pack24['hero_tot'][mf.id][0]}/{pack24['hero_tot'][mf.id][1]})"
