@@ -1476,6 +1476,7 @@ def run_tests() -> None:
         from overlay_ui import _fmt_short_patch, MatchCardWidget
         assert _fmt_short_patch("16.24.8485056+branch.releases-16-24.code.publictencent.content.release") == "v16.24"
         assert not hasattr(win, "btn_sync_ver"), "同步游戏版本按钮应已移除并改为后台自动执行"
+        assert not hasattr(win, "btn_calib"), "官网标尺校准按钮应已移除"
         assert hasattr(win, "_trigger_auto_version_sync"), "缺少启动后台自动版本同步方法"
         assert len(win.lbl_pool_status.text()) < 90, f"主界面数据池状态条文案过长: {win.lbl_pool_status.text()}"
 

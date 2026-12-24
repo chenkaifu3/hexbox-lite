@@ -2041,12 +2041,6 @@ class MainControlWindow(QMainWindow):
         self.btn_rebuild.clicked.connect(self._on_rebuild_snapshot_clicked)
         pb_lay.addWidget(self.btn_rebuild)
 
-        self.btn_calib = QPushButton("标尺校准")
-        self.btn_calib.setObjectName("CompactBtn")
-        self.btn_calib.setCursor(QCursor(Qt.PointingHandCursor))
-        self.btn_calib.clicked.connect(self._on_open_calibration_dialog)
-        pb_lay.addWidget(self.btn_calib)
-
         self.btn_daily_auto = QPushButton("日更:开")
         self.btn_daily_auto.setObjectName("CompactBtn")
         self.btn_daily_auto.setCursor(QCursor(Qt.PointingHandCursor))
@@ -2874,103 +2868,6 @@ class MainControlWindow(QMainWindow):
             self._refresh_pool_status_label(msg)
         elif msg:
             self._refresh_pool_status_label(msg)
-
-    def _on_open_calibration_dialog(self) -> None:
-        """方案 A：极简官网真值标尺校准弹窗（零排位分、零主观硬编码参数）"""
-        dlg = QDialog(self)
-        dlg.setWindowTitle("官网标尺校准（方案 A · 零排位分）")
-        dlg.setMinimumWidth(520)
-        dlg.setStyleSheet(build_dialog_qss(self._theme))
-        lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
-
-        cal = self.estimator.get_scale_calibration("HN1")
-        st_txt = (
-            f"当前状态：已生效（命中 {cal.matched_count} 个官网锚点 · 斜率 {cal.slope:.3f}）"
-            if cal.active
-            else "当前状态：未校准（严格输出原始纯无监督谱分解分）"
-        )
-        lay.addWidget(QLabel(
-            "输入 2~5 个在 hexdata.com.cn 官网查到的艾欧尼亚(HN1)玩家名与海斗分，每行一条。\n"
-            "注：当本区已采集达数百万场时，纯无监督全员等权原生分已自然对齐（建议保持未校准免受日内波动干扰）。\n" + st_txt
-        ))
-
-        editor = QPlainTextEdit()
-        existing = self.estimator.load_calibration_anchors("HN1")
-        if existing:
-            editor.setPlainText("\n".join(f"{a.get('display_name', '')} {a.get('official_mmr', '')}" for a in existing))
-        editor.setPlaceholderText("示例：\n玩家甲#12345 2420\n玩家乙#67890 1760")
-        lay.addWidget(editor, 1)
-
-        msg_lbl = QLabel("")
-        msg_lbl.setStyleSheet(f"color: {self._theme['fg_secondary']}; font-size: 8.8pt;")
-        lay.addWidget(msg_lbl)
-
-        btn_row = QHBoxLayout()
-        btn_clear = QPushButton("清空校准")
-        btn_save = QPushButton("保存并应用")
-        btn_save.setStyleSheet(
-            f"background-color: {self._theme['btn_pri_bg']}; color: {self._theme['btn_pri_fg']}; "
-            f"border: none; border-radius: {self._theme['radius_btn']}px; padding: 6px 16px; font-weight: bold;"
-        )
-        btn_cancel = QPushButton("关闭")
-        btn_row.addWidget(btn_clear)
-        btn_row.addStretch(1)
-        btn_row.addWidget(btn_cancel)
-        btn_row.addWidget(btn_save)
-        lay.addLayout(btn_row)
-
-        def _do_clear():
-            self.estimator.save_calibration_anchors("HN1", [])
-            self._refresh_pool_status_label("已恢复原始谱分")
-            dlg.accept()
-            if self.current_analysis:
-                self.trigger_profile_query(
-                    self.current_analysis.display_name, puuid=self.current_analysis.puuid, force_refresh=False
-                )
-
-        def _do_save():
-            lines = [ln.strip() for ln in editor.toPlainText().splitlines() if ln.strip()]
-            parsed = []
-            errors = []
-            for ln in lines:
-                parts = ln.replace(",", " ").replace("，", " ").replace("\t", " ").split()
-                if len(parts) < 2:
-                    errors.append(f"格式无效：{ln}")
-                    continue
-                score_str = parts[-1]
-                name_str = " ".join(parts[:-1]).strip()
-                if not score_str.isdigit():
-                    errors.append(f"分数不是整数：{ln}")
-                    continue
-                info = self.lcu.lookup_player_by_name(name_str)
-                if not info or not info.get("puuid"):
-                    errors.append(f"未找到玩家 ID（请先连客户端或先查过一次该玩家）：{name_str}")
-                    continue
-                parsed.append({
-                    "puuid": info["puuid"],
-                    "display_name": info["display_name"],
-                    "official_mmr": int(score_str),
-                })
-            if errors:
-                msg_lbl.setText("；".join(errors[:2]))
-                return
-            new_cal = self.estimator.save_calibration_anchors("HN1", parsed)
-            if new_cal.active:
-                self._refresh_pool_status_label(f"官网标尺已校准（命中 {new_cal.matched_count} 点）")
-                dlg.accept()
-                if self.current_analysis:
-                    self.trigger_profile_query(
-                        self.current_analysis.display_name, puuid=self.current_analysis.puuid, force_refresh=False
-                    )
-            else:
-                msg_lbl.setText("已保存，但这些玩家暂未出现在当前本地快照中，请先采集或重建快照后再查。")
-
-        btn_clear.clicked.connect(_do_clear)
-        btn_save.clicked.connect(_do_save)
-        btn_cancel.clicked.connect(dlg.reject)
-        dlg.exec_()
 
     # ---------------- 隐藏分查询与极简战绩渲染 ----------------
     def on_search_clicked(self) -> None:
