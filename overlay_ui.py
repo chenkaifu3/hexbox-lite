@@ -882,29 +882,29 @@ class AugmentOverlayWindow(InteractiveHudBase):
         shell_lay.setContentsMargins(0, 0, 0, 0)
         shell_lay.setSpacing(5)
 
-        # 顶部纤细半透明拖拽标题栏 + 动态流派标签 + 核心装图标 + 关闭按钮
+        # 顶部纤细高对比半透明拖拽标题栏 + 动态流派标签 + 核心装图标 + 关闭按钮
         header_bar = QFrame()
         header_bar.setObjectName("AugHeader")
         header_bar.setStyleSheet(
             "QFrame#AugHeader {"
-            "  background-color: rgba(12, 16, 24, 218);"
-            "  border: 1px solid rgba(148, 163, 184, 62);"
+            "  background-color: rgba(9, 13, 21, 240);"
+            "  border: 1px solid rgba(148, 163, 184, 96);"
             "  border-radius: 7px;"
             "}"
         )
         top_row = QHBoxLayout(header_bar)
-        top_row.setContentsMargins(10, 4, 8, 4)
-        top_row.setSpacing(7)
+        top_row.setContentsMargins(11, 5, 9, 5)
+        top_row.setSpacing(8)
 
         grip = QLabel("⋮⋮")
-        grip.setStyleSheet("background: transparent; border: none; color: #64748B; font-size: 12px; font-weight: bold;")
+        grip.setStyleSheet("background: transparent; border: none; color: #94A3B8; font-size: 13px; font-weight: bold;")
         grip.setToolTip("按住面板可自由拖动位置")
         top_row.addWidget(grip)
 
         self.header_lbl = QLabel("")
         self.header_lbl.setMinimumWidth(0)
         self.header_lbl.setStyleSheet(
-            "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #E2E8F0;"
+            "background: transparent; border: none; font-size: 13.5px; font-weight: bold; color: #F8FAFC;"
         )
         top_row.addWidget(self.header_lbl, 1)
 
@@ -914,7 +914,7 @@ class AugmentOverlayWindow(InteractiveHudBase):
         top_row.addLayout(self.build_icons_row)
 
         hint_lbl = QLabel("可拖动 · F9")
-        hint_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #7C889B;")
+        hint_lbl.setStyleSheet("background: transparent; border: none; font-size: 12px; color: #B8C4D4;")
         top_row.addWidget(hint_lbl)
 
         self.btn_close = self._make_close_button("关闭选牌面板（本轮不再弹出，按 F9 可重扫）")
@@ -1011,49 +1011,56 @@ class AugmentOverlayWindow(InteractiveHudBase):
             rec_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
             if rec_items:
                 lbl_b = QLabel("出装:")
-                lbl_b.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #94A3B8;")
+                lbl_b.setStyleSheet("background: transparent; border: none; font-size: 12px; font-weight: bold; color: #CBD5E1;")
                 self.build_icons_row.addWidget(lbl_b)
                 for iid, iname, _note in rec_items:
                     self.build_icons_row.addWidget(
                         AsyncIconLabel(
-                            self.assets, "item", iid, size=19, radius=3,
-                            fallback_text=iname, tooltip=iname, border_color="#3E4756"
+                            self.assets, "item", iid, size=22, radius=3,
+                            fallback_text=iname, tooltip=iname, border_color="#4B5568"
                         )
                     )
 
         for ev in evals:
             col_box = QFrame()
             if ev.is_best and not ev.is_low_sample:
-                top_bdr = "border: 1px solid rgba(223, 193, 132, 175); border-top: 2.5px solid #DFC184;"
-                card_bg = "rgba(28, 31, 40, 226)"
+                top_bdr = "border: 1.5px solid rgba(246, 200, 103, 215); border-top: 3px solid #F6C867;"
+                card_bg = "rgba(18, 22, 32, 242)"
             elif ev.is_low_sample:
-                top_bdr = "border: 1px solid rgba(100, 116, 139, 95);"
-                card_bg = "rgba(18, 22, 30, 198)"
+                top_bdr = "border: 1px solid rgba(118, 134, 158, 128);"
+                card_bg = "rgba(12, 16, 24, 226)"
             else:
-                top_bdr = "border: 1px solid rgba(71, 85, 105, 115);"
-                card_bg = "rgba(21, 26, 35, 218)"
+                top_bdr = "border: 1px solid rgba(118, 140, 172, 140);"
+                card_bg = "rgba(12, 16, 25, 236)"
             col_box.setStyleSheet(
-                f"QFrame {{ background-color: {card_bg}; border-radius: 7px; {top_bdr} }}"
+                f"QFrame {{ background-color: {card_bg}; border-radius: 8px; {top_bdr} }}"
             )
             cl = QVBoxLayout(col_box)
-            cl.setContentsMargins(9, 7, 9, 7)
-            cl.setSpacing(4)
+            cl.setContentsMargins(11, 9, 11, 9)
+            cl.setSpacing(5)
 
             if ev.is_low_sample:
-                sc_col = "#94A3B8"
+                sc_col = "#CBD5E1"
                 best_tag = ""
             else:
-                sc_col = "#F0D18D" if ev.is_best else ("#F0808A" if ev.final_score < 50 else "#F8FAFC")
+                if ev.is_best:
+                    sc_col = "#FFD97D"
+                elif ev.final_score < 50:
+                    sc_col = "#FF8A96"
+                elif ev.final_score >= 70:
+                    sc_col = "#7DD3FC"
+                else:
+                    sc_col = "#FFFFFF"
                 best_tag = "首选 · " if ev.is_best else ""
 
-            # 顶部：真实海克斯图标 + 分数/等级 + 名称与快捷键
+            # 顶部：真实海克斯图标 + 大号分数/等级 + 名称与快捷键
             top_line = QHBoxLayout()
             top_line.setContentsMargins(0, 0, 0, 0)
-            top_line.setSpacing(7)
-            rarity_bdr = {"棱彩": "#C084FC", "黄金": "#DFC184", "白银": "#94A3B8"}.get(ev.rarity, "#475569")
+            top_line.setSpacing(8)
+            rarity_bdr = {"棱彩": "#D8B4FE", "黄金": "#F6C867", "白银": "#CBD5E1"}.get(ev.rarity, "#64748B")
             top_line.addWidget(
                 AsyncIconLabel(
-                    self.assets, "augment", ev.augment_id, size=30, radius=5,
+                    self.assets, "augment", ev.augment_id, size=36, radius=5,
                     fallback_text=ev.augment_name, aug_name=ev.augment_name,
                     tooltip=f"{ev.augment_name} ({ev.rarity})", border_color=rarity_bdr
                 )
@@ -1063,22 +1070,26 @@ class AugmentOverlayWindow(InteractiveHudBase):
             title_col.setSpacing(2)
             sc_lbl = QLabel(f"{best_tag}{ev.final_score:.1f}  [{ev.grade}]")
             sc_lbl.setStyleSheet(
-                f"background: transparent; border: none; font-size: 14px; font-weight: bold; color: {sc_col};"
+                f"background: transparent; border: none; font-size: 18px; font-weight: bold; color: {sc_col};"
             )
             title_col.addWidget(sc_lbl)
 
             slot_key = f"Alt+{ev.slot_index + 1}"
             sample_tag = f" · {_fmt_sample_count(ev.games)}" if ev.games > 0 else ""
-            nm_lbl = QLabel(f"{ev.augment_name} [{slot_key}]{sample_tag}")
+            nm_lbl = QLabel(
+                f"<span style='color:#FFFFFF;'>{ev.augment_name}</span>"
+                f"<span style='color:#CBD5E1; font-weight:normal;'> [{slot_key}]{sample_tag}</span>"
+            )
+            nm_lbl.setTextFormat(Qt.RichText)
             nm_lbl.setWordWrap(True)
             nm_lbl.setStyleSheet(
-                "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #F1F5F9;"
+                "background: transparent; border: none; font-size: 13.5px; font-weight: bold; color: #FFFFFF;"
             )
             title_col.addWidget(nm_lbl)
             top_line.addLayout(title_col, 1)
             cl.addLayout(top_line)
 
-            # 五维分解 + 经济/属性修正 + Wilson95 相对基准摘要
+            # 五维分解 + 经济/属性修正 + Wilson95 相对基准摘要（高对比清晰配色）
             meta_parts = [
                 f"英雄{ev.hero_delta:+.0f}",
                 f"轮次{ev.stage_delta:+.0f}",
@@ -1091,19 +1102,21 @@ class AugmentOverlayWindow(InteractiveHudBase):
                 meta_parts.insert(0, f"基准{ev.vs_base_lift:+.1f}%")
             meta_lbl = QLabel(" · ".join(meta_parts))
             meta_lbl.setWordWrap(True)
-            meta_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #94A3B8;")
+            meta_lbl.setStyleSheet(
+                "background: transparent; border: none; font-size: 12.5px; color: #D6E0EC;"
+            )
             cl.addWidget(meta_lbl)
 
             for raw_r in ev.reasons[:2]:
                 r_txt = clean_reason_text(raw_r).replace("⚠", "[冲突]").strip()
                 rc = (
-                    "#F0808A"
+                    "#FF8A96"
                     if ("冲突" in raw_r or "⚠" in raw_r)
-                    else ("#94A3B8" if "低样本" in raw_r else ("#E8CA87" if ev.is_best else "#DCE3EC"))
+                    else ("#CBD5E1" if "低样本" in raw_r else ("#FDE68A" if ev.is_best else "#F1F5F9"))
                 )
                 r_lbl = QLabel(r_txt)
                 r_lbl.setWordWrap(True)
-                r_lbl.setStyleSheet(f"background: transparent; border: none; font-size: 11px; color: {rc};")
+                r_lbl.setStyleSheet(f"background: transparent; border: none; font-size: 13px; color: {rc};")
                 cl.addWidget(r_lbl)
 
             self.cards_layout.addWidget(col_box, 1)
@@ -1124,11 +1137,11 @@ class RosterOverlayWindow(InteractiveHudBase):
         super().__init__()
         self.assets = assets
         self.setWindowTitle("HexBox-Lite 双方预估海斗分 HUD")
-        target_w = 334
+        target_w = 372
         screen = QApplication.primaryScreen()
         if screen:
             geo = screen.availableGeometry()
-            target_w = max(312, min(348, int(geo.width() * 0.185)))
+            target_w = max(344, min(384, int(geo.width() * 0.20)))
         self.setFixedWidth(target_w)
         self._build_ui()
         self._position_left_hud()
@@ -1136,7 +1149,7 @@ class RosterOverlayWindow(InteractiveHudBase):
     def _position_left_hud(self, phys_win_rect: Optional[Tuple[int, int, int, int]] = None) -> None:
         """
         默认定位到游戏窗口左上角偏下（y ≈ 26% 窗口高，紧接上方选牌面板下缘且靠最左侧），
-        与屏幕上方选牌推荐面板及正中三张海克斯卡横纵双轴物理隔离、零重叠；
+        与屏幕上方选牌推荐面板及正中海克斯卡横纵双轴物理隔离、零重叠；
         用户手动拖动后严格尊重自定义位置。
         """
         if self._user_dragged:
@@ -1148,13 +1161,13 @@ class RosterOverlayWindow(InteractiveHudBase):
                 _hwnd, rect = win_info
         if rect:
             lx, ly, lw, lh = phys_to_logical_rect(*rect)
-            # 按游戏窗口逻辑宽度动态适配紧凑宽，始终不超过左卡起始边界 (~22% 宽)
-            fit_w = max(306, min(348, int(round(lw * 0.19))))
+            # 按游戏窗口逻辑宽度动态适配清晰舒适宽度，兼顾放大字体与左卡安全边界
+            fit_w = max(344, min(384, int(round(lw * 0.20))))
             if fit_w != self.width():
                 self.setFixedWidth(fit_w)
                 self.adjustSize()
             tx = lx + 12
-            ty = ly + max(186, int(round(lh * 0.26)))
+            ty = ly + max(196, int(round(lh * 0.265)))
             max_y = ly + max(110, lh - max(200, self.height()) - 14)
             self.move(max(0, tx), max(ly + 80, min(ty, max_y)))
             return
@@ -1163,7 +1176,7 @@ class RosterOverlayWindow(InteractiveHudBase):
         if screen:
             geo = screen.availableGeometry()
             tx = geo.x() + 14
-            ty = geo.y() + max(186, int(round(geo.height() * 0.255)))
+            ty = geo.y() + max(196, int(round(geo.height() * 0.26)))
             max_y = geo.y() + max(110, geo.height() - max(200, self.height()) - 16)
             self.move(tx, max(geo.y() + 80, min(ty, max_y)))
 
@@ -1177,14 +1190,14 @@ class RosterOverlayWindow(InteractiveHudBase):
         self.shell.setStyleSheet(
             "QFrame#RosterShell {"
             "  font-family: 'Microsoft YaHei UI';"
-            "  background-color: rgba(14, 18, 25, 214);"
-            "  border: 1px solid rgba(148, 163, 184, 70);"
+            "  background-color: rgba(11, 15, 22, 232);"
+            "  border: 1px solid rgba(148, 163, 184, 92);"
             "  border-radius: 9px;"
             "}"
             "QLabel { font-family: 'Microsoft YaHei UI'; }"
         )
         shell_lay = QVBoxLayout(self.shell)
-        shell_lay.setContentsMargins(0, 0, 0, 7)
+        shell_lay.setContentsMargins(0, 0, 0, 8)
         shell_lay.setSpacing(6)
 
         # 顶栏：拖拽抓手 + 双方均分对比摘要 + F8提示 + ×关闭按钮
@@ -1192,17 +1205,17 @@ class RosterOverlayWindow(InteractiveHudBase):
         header.setObjectName("RosterHeader")
         header.setStyleSheet(
             "QFrame#RosterHeader {"
-            "  background-color: rgba(10, 13, 20, 230);"
-            "  border-bottom: 1px solid rgba(148, 163, 184, 42);"
+            "  background-color: rgba(8, 11, 18, 242);"
+            "  border-bottom: 1px solid rgba(148, 163, 184, 58);"
             "  border-top-left-radius: 8px; border-top-right-radius: 8px;"
             "}"
         )
         h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(8, 5, 6, 5)
-        h_lay.setSpacing(5)
+        h_lay.setContentsMargins(9, 6, 7, 6)
+        h_lay.setSpacing(6)
 
         grip = QLabel("⋮⋮")
-        grip.setStyleSheet("background: transparent; border: none; color: #64748B; font-size: 12px; font-weight: bold;")
+        grip.setStyleSheet("background: transparent; border: none; color: #94A3B8; font-size: 13px; font-weight: bold;")
         grip.setToolTip("按住面板可自由拖动位置")
         h_lay.addWidget(grip)
 
@@ -1210,14 +1223,14 @@ class RosterOverlayWindow(InteractiveHudBase):
         self.summary_lbl.setTextFormat(Qt.RichText)
         self.summary_lbl.setMinimumWidth(0)
         self.summary_lbl.setStyleSheet(
-            "background: transparent; border: none; font-size: 12px; font-weight: bold; color: #E2E8F0;"
+            "background: transparent; border: none; font-size: 14px; font-weight: bold; color: #F8FAFC;"
         )
         h_lay.addWidget(self.summary_lbl, 1)
 
         f8_lbl = QLabel("F8")
         f8_lbl.setStyleSheet(
-            "background: rgba(255, 255, 255, 14); color: #94A3B8; border: none; "
-            "border-radius: 3px; padding: 1px 4px; font-size: 10px; font-weight: bold;"
+            "background: rgba(255, 255, 255, 20); color: #CBD5E1; border: none; "
+            "border-radius: 3px; padding: 1px 5px; font-size: 11px; font-weight: bold;"
         )
         h_lay.addWidget(f8_lbl)
 
@@ -1229,7 +1242,7 @@ class RosterOverlayWindow(InteractiveHudBase):
         body = QWidget()
         body.setStyleSheet("background: transparent;")
         body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(7, 0, 7, 0)
+        body_lay.setContentsMargins(8, 0, 8, 0)
         body_lay.setSpacing(7)
 
         self.ally_box = QVBoxLayout()
@@ -1263,48 +1276,48 @@ class RosterOverlayWindow(InteractiveHudBase):
 
         # 阵营标题栏（蓝方冷蓝 / 红方珊瑚红）+ 开黑构成汇总胶囊
         if is_ally:
-            hdr_bg = "rgba(22, 49, 86, 224)"
-            hdr_bar = "#4E9AF1"
-            hdr_col = "#8AC5FF"
-            row_base_bg = "rgba(18, 33, 55, 202)"
-            row_border = "#3B78C2"
-            icon_bdr = "#3E6B9E"
+            hdr_bg = "rgba(21, 50, 88, 238)"
+            hdr_bar = "#58A6FF"
+            hdr_col = "#A5D6FF"
+            row_base_bg = "rgba(17, 34, 58, 226)"
+            row_border = "#4486D4"
+            icon_bdr = "#4A7BB2"
         else:
-            hdr_bg = "rgba(74, 24, 35, 224)"
-            hdr_bar = "#E05A6D"
-            hdr_col = "#F7A1AC"
-            row_base_bg = "rgba(52, 20, 29, 202)"
-            row_border = "#B84A5A"
-            icon_bdr = "#944350"
+            hdr_bg = "rgba(78, 24, 36, 238)"
+            hdr_bar = "#F06A7E"
+            hdr_col = "#FFB3BE"
+            row_base_bg = "rgba(55, 20, 30, 226)"
+            row_border = "#C95567"
+            icon_bdr = "#A34C5A"
 
         sec_hdr = QFrame()
         sec_hdr.setStyleSheet(
-            f"QFrame {{ background-color: {hdr_bg}; border-left: 3px solid {hdr_bar}; "
+            f"QFrame {{ background-color: {hdr_bg}; border-left: 3.5px solid {hdr_bar}; "
             f"border-radius: 5px; }}"
         )
         sh_lay = QHBoxLayout(sec_hdr)
-        sh_lay.setContentsMargins(7, 3, 7, 3)
-        sh_lay.setSpacing(5)
+        sh_lay.setContentsMargins(8, 4, 8, 4)
+        sh_lay.setSpacing(6)
 
         scored_cnt = sum(1 for p in players if p.estimated_mmr is not None)
         title_txt = f"{side_name} 均分 {avg_mmr}" if players else f"{side_name}"
         t_lbl = QLabel(title_txt)
         t_lbl.setStyleSheet(
-            f"background: transparent; border: none; font-size: 12px; font-weight: bold; color: {hdr_col};"
+            f"background: transparent; border: none; font-size: 13.5px; font-weight: bold; color: {hdr_col};"
         )
         sh_lay.addWidget(t_lbl)
 
         if players:
             cnt_lbl = QLabel(f"{scored_cnt}/{len(players)}")
-            cnt_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #94A3B8;")
+            cnt_lbl.setStyleSheet("background: transparent; border: none; font-size: 11.5px; color: #CBD5E1;")
             sh_lay.addWidget(cnt_lbl)
 
         sh_lay.addStretch(1)
 
         # 队内车队配色：车队1=琥珀金, 车队2=亮紫罗兰
         party_palettes = {
-            1: ("#F5B942", "rgba(245, 185, 66, 52)", "#FDE08D", "rgba(245, 185, 66, 165)"),
-            2: ("#C084FC", "rgba(192, 132, 252, 52)", "#E9D5FF", "rgba(192, 132, 252, 165)"),
+            1: ("#F6C867", "rgba(246, 200, 103, 62)", "#FDE68A", "rgba(246, 200, 103, 195)"),
+            2: ("#C084FC", "rgba(192, 132, 252, 62)", "#F3E8FF", "rgba(192, 132, 252, 195)"),
         }
         party_summary = self._summarize_team_parties(players)
         if party_summary:
@@ -1313,12 +1326,12 @@ class RosterOverlayWindow(InteractiveHudBase):
                 pill = QLabel(p_lbl)
                 pill.setStyleSheet(
                     f"background: {p_bg}; color: {p_fg}; border: 1px solid {p_bdr}; "
-                    f"border-radius: 3px; padding: 1px 5px; font-size: 10px; font-weight: bold;"
+                    f"border-radius: 3px; padding: 1px 6px; font-size: 11px; font-weight: bold;"
                 )
                 sh_lay.addWidget(pill)
         elif players:
             solo_lbl = QLabel("全单排")
-            solo_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #7C889B;")
+            solo_lbl.setStyleSheet("background: transparent; border: none; font-size: 11px; color: #A6B4C6;")
             sh_lay.addWidget(solo_lbl)
 
         layout.addWidget(sec_hdr)
@@ -1326,7 +1339,7 @@ class RosterOverlayWindow(InteractiveHudBase):
         if not players:
             wait_lbl = QLabel("等待进入对局读条获取双方名单...")
             wait_lbl.setStyleSheet(
-                "background: transparent; border: none; font-size: 11px; color: #94A3B8; padding: 4px 6px;"
+                "background: transparent; border: none; font-size: 12px; color: #CBD5E1; padding: 5px 7px;"
             )
             layout.addWidget(wait_lbl)
             return
@@ -1341,18 +1354,18 @@ class RosterOverlayWindow(InteractiveHudBase):
             if grp_id > 0:
                 p_bar, p_pill_bg, p_pill_fg, p_pill_bdr = party_palettes.get(grp_id, party_palettes[1])
                 if p.is_self:
-                    bg = "rgba(56, 48, 28, 222)"
+                    bg = "rgba(58, 49, 26, 236)"
                 elif grp_id == 1:
-                    bg = "rgba(33, 44, 60, 214)" if is_ally else "rgba(66, 31, 34, 214)"
+                    bg = "rgba(32, 46, 66, 232)" if is_ally else "rgba(70, 31, 36, 232)"
                 else:
-                    bg = "rgba(37, 34, 62, 214)" if is_ally else "rgba(62, 26, 48, 214)"
+                    bg = "rgba(38, 35, 68, 232)" if is_ally else "rgba(66, 26, 52, 232)"
                 left_css = f"border-left: 3.5px solid {p_bar};"
                 avatar_bdr = p_bar
             else:
                 p_pill_bg = p_pill_fg = p_pill_bdr = ""
-                bg = "rgba(52, 46, 28, 218)" if p.is_self else row_base_bg
-                left_css = f"border-left: 2.5px solid {'#DFC184' if p.is_self else row_border};"
-                avatar_bdr = "#DFC184" if p.is_self else icon_bdr
+                bg = "rgba(54, 47, 26, 234)" if p.is_self else row_base_bg
+                left_css = f"border-left: 3px solid {'#F6C867' if p.is_self else row_border};"
+                avatar_bdr = "#F6C867" if p.is_self else icon_bdr
 
             row_frame.setStyleSheet(
                 f"QFrame {{ background-color: {bg}; border-radius: 5px; {left_css} }}"
@@ -1364,30 +1377,30 @@ class RosterOverlayWindow(InteractiveHudBase):
             )
 
             outer = QHBoxLayout(row_frame)
-            outer.setContentsMargins(6, 3, 7, 3)
-            outer.setSpacing(6)
+            outer.setContentsMargins(7, 4, 8, 4)
+            outer.setSpacing(7)
 
             outer.addWidget(
                 AsyncIconLabel(
-                    self.assets, "champion", p.hero_id, size=24, radius=4,
+                    self.assets, "champion", p.hero_id, size=28, radius=5,
                     fallback_text=p.hero_name, border_color=avatar_bdr
                 )
             )
 
             rl = QVBoxLayout()
             rl.setContentsMargins(0, 0, 0, 0)
-            rl.setSpacing(1)
+            rl.setSpacing(2)
 
             # 第一行：[我] + 英雄·简名 + 醒目开黑胶囊 + 右对齐大号海斗分
             line1 = QHBoxLayout()
             line1.setContentsMargins(0, 0, 0, 0)
-            line1.setSpacing(4)
+            line1.setSpacing(5)
 
             if p.is_self:
                 me_pill = QLabel("我")
                 me_pill.setStyleSheet(
-                    "background: rgba(223, 193, 132, 55); color: #FDE68A; border: 1px solid rgba(223, 193, 132, 160); "
-                    "border-radius: 3px; padding: 0px 3px; font-size: 10px; font-weight: bold;"
+                    "background: rgba(246, 200, 103, 62); color: #FDE68A; border: 1px solid rgba(246, 200, 103, 185); "
+                    "border-radius: 3px; padding: 0px 4px; font-size: 11px; font-weight: bold;"
                 )
                 line1.addWidget(me_pill)
 
@@ -1398,8 +1411,8 @@ class RosterOverlayWindow(InteractiveHudBase):
             nm_lbl = QLabel(f"{p.hero_name} · {short_name}")
             nm_lbl.setMinimumWidth(0)
             nm_lbl.setStyleSheet(
-                f"background: transparent; border: none; font-size: 12px; font-weight: bold; "
-                f"color: {'#FDE68A' if p.is_self else '#F1F5F9'};"
+                f"background: transparent; border: none; font-size: 13.5px; font-weight: bold; "
+                f"color: {'#FDE68A' if p.is_self else '#FFFFFF'};"
             )
             line1.addWidget(nm_lbl, 1)
 
@@ -1407,28 +1420,28 @@ class RosterOverlayWindow(InteractiveHudBase):
                 pm_pill = QLabel(pm_lbl)
                 pm_pill.setStyleSheet(
                     f"background: {p_pill_bg}; color: {p_pill_fg}; border: 1px solid {p_pill_bdr}; "
-                    f"border-radius: 3px; padding: 0px 4px; font-size: 10px; font-weight: bold;"
+                    f"border-radius: 3px; padding: 0px 5px; font-size: 11px; font-weight: bold;"
                 )
                 line1.addWidget(pm_pill)
 
             if p.estimated_mmr is not None:
                 if p.is_historical:
                     sc_str = f"~{p.estimated_mmr}"
-                    sc_col = "#CBD5E1"
+                    sc_col = "#E2E8F0"
                 else:
                     sc_str = str(p.estimated_mmr)
                     sc_col = (
-                        "#F5D07E"
+                        "#FFD97D"
                         if p.estimated_mmr >= 2600
-                        else ("#93C5FD" if p.estimated_mmr >= 2000 else "#F8FAFC")
+                        else ("#8CCBFF" if p.estimated_mmr >= 2000 else "#FFFFFF")
                     )
             else:
                 sc_str = "--"
-                sc_col = "#7C889B"
+                sc_col = "#94A3B8"
 
             sc_lbl = QLabel(sc_str)
             sc_lbl.setStyleSheet(
-                f"background: transparent; border: none; font-size: 13px; font-weight: bold; color: {sc_col};"
+                f"background: transparent; border: none; font-size: 15.5px; font-weight: bold; color: {sc_col};"
             )
             line1.addWidget(sc_lbl)
             rl.addLayout(line1)
@@ -1436,13 +1449,13 @@ class RosterOverlayWindow(InteractiveHudBase):
             # 第二行：场次/胜率/KDA/评分 + 右对齐百分位/状态
             line2 = QHBoxLayout()
             line2.setContentsMargins(0, 0, 0, 0)
-            line2.setSpacing(4)
+            line2.setSpacing(5)
             g_prefix = "史" if p.is_historical else ""
             stat_lbl = QLabel(
                 f"{g_prefix}{p.recent_games}场 · 胜{p.win_rate:.0%} · KDA {p.avg_kda:.1f} · 评{p.hex_perf_score:.0f}"
             )
             stat_lbl.setMinimumWidth(0)
-            stat_lbl.setStyleSheet("background: transparent; border: none; font-size: 10px; color: #94A3B8;")
+            stat_lbl.setStyleSheet("background: transparent; border: none; font-size: 11.5px; color: #C8D3E0;")
             line2.addWidget(stat_lbl, 1)
 
             pct_txt = "历史参考" if (p.is_historical and p.estimated_mmr is not None) else (
@@ -1450,8 +1463,8 @@ class RosterOverlayWindow(InteractiveHudBase):
             )
             pct_lbl = QLabel(pct_txt)
             pct_lbl.setStyleSheet(
-                f"background: transparent; border: none; font-size: 10px; "
-                f"color: {'#E2C585' if (p.estimated_mmr or 0) >= 2600 else '#A5B4C7'};"
+                f"background: transparent; border: none; font-size: 11.5px; font-weight: bold; "
+                f"color: {'#F3D99B' if (p.estimated_mmr or 0) >= 2600 else '#C8D3E0'};"
             )
             line2.addWidget(pct_lbl)
             rl.addLayout(line2)
@@ -1794,6 +1807,9 @@ class MainControlWindow(QMainWindow):
         self._ui_patch_prog_ts: float = 0.0
         self._ui_last_known_edges: int = 0
         self._ui_last_known_active: int = 0
+        self._meta_refresh_pending_edges: int = 0
+        self._last_meta_refresh_ts: float = time.monotonic()
+        self._meta_refreshing: bool = False
         self.daily_mgr = DailyUpdateManager()
 
         self.crawler_status_sig.connect(self._on_crawler_status)
@@ -2406,11 +2422,21 @@ class MainControlWindow(QMainWindow):
             pass
 
     def _refresh_meta_rankings_async(self) -> None:
-        threading.Thread(
-            target=lambda: self.store.refresh_local_meta_rankings(self.lcu.cache_db, "HN1"),
-            name="MetaRankRefresh",
-            daemon=True,
-        ).start()
+        if self._meta_refreshing:
+            return
+        self._meta_refreshing = True
+        self._meta_refresh_pending_edges = 0
+        self._last_meta_refresh_ts = time.monotonic()
+
+        def _worker() -> None:
+            try:
+                self.store.refresh_local_meta_rankings(self.lcu.cache_db, "HN1")
+            except Exception:
+                pass
+            finally:
+                self._meta_refreshing = False
+
+        threading.Thread(target=_worker, name="MetaRankRefresh", daemon=True).start()
 
     def _get_ui_snap_meta(self, force: bool = False) -> Optional[dict]:
         """UI 主线程极速元数据读取：跳过 20,000 点数组解析 + 30 秒内存缓存 + WAL 无锁"""
@@ -2557,7 +2583,14 @@ class MainControlWindow(QMainWindow):
         )
 
     def _on_crawler_edges_added(self, delta: int) -> None:
-        self.daily_mgr.record_added_edges(int(delta), force_save=False)
+        d_int = int(delta)
+        self.daily_mgr.record_added_edges(d_int, force_save=False)
+        if d_int > 0:
+            self._meta_refresh_pending_edges += d_int
+            elapsed = time.monotonic() - self._last_meta_refresh_ts
+            # 边采边玩自动热刷新英雄/成装/海克斯内存榜单（每新增 >=2000 场且间隔 >=2 分钟，或满 10 分钟），零卡顿无需重建
+            if (self._meta_refresh_pending_edges >= 2000 and elapsed >= 120.0) or elapsed >= 600.0:
+                self._refresh_meta_rankings_async()
 
     def _on_crawler_goal_reached(self, _sess_added: int) -> None:
         self.daily_mgr.record_added_edges(0, force_save=True)

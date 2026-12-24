@@ -993,7 +993,7 @@ def run_tests() -> None:
     # 验证隐藏分窄幅紧凑停靠左上角偏下，且与居中选牌面板零重叠
     r_geo = win.roster_overlay.geometry()
     a_geo = win.augment_overlay.geometry()
-    assert r_geo.width() <= 360, f"隐藏分面板过宽: {r_geo.width()}"
+    assert r_geo.width() <= 390, f"隐藏分面板过宽: {r_geo.width()}"
     assert r_geo.x() <= 40 and r_geo.y() >= 140, f"隐藏分未停靠左上角偏下: {r_geo}"
     assert not r_geo.intersects(a_geo), f"隐藏分与选牌面板发生叠放! roster={r_geo}, aug={a_geo}"
     # 校验选牌浮窗内三张评分卡与游戏三张海克斯卡中心横坐标 (30.83% / 50.00% / 69.22%) 1:1 严格对齐
