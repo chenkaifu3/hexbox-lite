@@ -1398,6 +1398,49 @@ def run_tests() -> None:
             f"   PASS: v1.9.7隐空间高斯化奇对称(asym={max_asym:.1e}, P1={p01_z:+.2f}, P99={p99_z:+.2f}) "
             f"& 溢出自然半格封顶({sc_ov[1]:.0f})"
         )
+
+        # 13) v1.9.8 零点分损提速等价性校验（向量化刻度尺 / 5-bit 闭包 / 稀疏切片零误差 / 1步残差一致）
+        from mmr_estimator import (
+            haidou_score_from_top_percent_vec,
+            _build_party_unit_sparse,
+            _slice_party_unit_sparse,
+        )
+        grid_p = np.concatenate([
+            np.geomspace(1e-5, 1.0, 200),
+            np.linspace(1.0001, 99.999, 500),
+        ])
+        v_scores = haidou_score_from_top_percent_vec(grid_p)
+        s_scores = np.array([haidou_score_from_top_percent(float(p)) for p in grid_p], dtype=np.float64)
+        max_vec_err = float(np.max(np.abs(v_scores - s_scores)))
+        assert max_vec_err < 1e-11, f"向量化刻度尺与标量版存在偏差: max_err={max_vec_err}"
+
+        sp_full = _build_party_unit_sparse(
+            pinfo2["tw"], pinfo2["tl"], pinfo2["w_psize"], pinfo2["l_psize"],
+            pinfo2["w_reach"], pinfo2["l_reach"], 101,
+            w_rep=pinfo2["w_rep"], l_rep=pinfo2["l_rep"],
+        )
+        m_sub = (np.arange(pinfo2["tw"].shape[0]) % 5) != 0
+        sp_sliced = _slice_party_unit_sparse(sp_full, m_sub)
+        sp_rebuilt = _build_party_unit_sparse(
+            pinfo2["tw"][m_sub], pinfo2["tl"][m_sub], pinfo2["w_psize"][m_sub], pinfo2["l_psize"][m_sub],
+            None, None, 101,
+            w_rep=pinfo2["w_rep"][m_sub], l_rep=pinfo2["l_rep"][m_sub],
+        )
+        diff_nnz = int((sp_sliced[0] - sp_rebuilt[0]).nnz)
+        assert diff_nnz == 0 and np.array_equal(sp_sliced[2], sp_rebuilt[2]) and np.array_equal(sp_sliced[3], sp_rebuilt[3]), (
+            f"5折稀疏矩阵切片与从头建图不一致: diff_nnz={diff_nnz}"
+        )
+        st_chk = {}
+        _ax_st, _ = _solve_party_corrected_axis(
+            pinfo2["tw"], pinfo2["tl"], pinfo2["w_psize"], pinfo2["l_psize"],
+            None, None, 101, act2, seed=42, num_iters=80,
+            unit_sparse=sp_full, w_rep=pinfo2["w_rep"], l_rep=pinfo2["l_rep"], out_stats=st_chk,
+        )
+        assert st_chk.get("stage1_agreement", 0.0) > 0.999, f"1步不动点残差检验偏低: {st_chk}"
+        print(
+            f"   PASS: v1.9.8提速严格等价性(向量化误差={max_vec_err:.1e} | 5折切片diff_nnz=0 | "
+            f"1步残差={st_chk['stage1_agreement']:.5f})"
+        )
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):
