@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-HexBox-Lite 最精简绿色免安装版一键打包脚本 v2.0 (build_portable.py)
+HexBox-Lite 最精简绿色免安装版一键打包脚本 v2.1 (build_portable.py)
 产物：
-  release/HexBox-Lite_v2.0_HN1_Portable.zip
+  release/HexBox-Lite_v2.1_HN1_Portable.zip
 核心精简特性：
   1. 双击 HexBox-Lite.exe 即用，无需目标电脑安装 Python 或 D:\\HexBox；
   2. 采用 v2 极简紧凑只读二进制离线快照 snapshot_hn1.bin（10B blake2b-80 排序 + 16B/人 + mmap 零内存二分秒查），
@@ -23,7 +23,7 @@ import time
 import zipfile
 
 
-APP_VERSION = "v2.0"
+APP_VERSION = "v2.1"
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 HEXBOX_SRC = r"D:\HexBox"
 DIST_DIR = os.path.join(ROOT_DIR, "dist", "HexBox-Lite")
@@ -270,19 +270,19 @@ def copy_assets() -> None:
             raise FileNotFoundError(f"Missing required model file: {src}")
         shutil.copy2(src, os.path.join(models_dst, fn))
 
-    for fn in ("hexdata_calibration.json", "client_sync_override.json"):
+    for fn in ("client_sync_override.json",):
         src = os.path.join(ROOT_DIR, "data_updates", fn)
         if os.path.exists(src):
             shutil.copy2(src, os.path.join(updates_dst, fn))
 
-    # 绿色便携版默认关闭自动挂机爬虫（开箱零带宽占用秒查只读二进制快照；需要时可在主界面一键打开）
+    # 绿色便携版默认关闭自动挂机爬虫与自动重建（防止小库误重建顶掉内置数百万场只读快照；开箱零带宽秒查）
     portable_daily_cfg = {
         "enabled": False,
         "daily_target_edges": 80000,
         "catchup_enabled": True,
         "catchup_per_day_edges": 45000,
         "max_catchup_edges": 160000,
-        "auto_rebuild": True,
+        "auto_rebuild": False,
         "min_rebuild_interval_hours": 20.0,
         "today_date": "",
         "today_added_edges": 0,
@@ -319,18 +319,20 @@ def write_readme(
         "1. 使用方式：解压整个文件夹后，直接双击 HexBox-Lite.exe 即可运行（无需安装 Python）。\n"
         "   主界面右上角支持「科技深 / 浅色奶霜」一键切换主题并自动记忆。\n"
         "2. 只读二进制离线快照（snapshot_hn1.bin）：\n"
-        f"   - 内置艾欧尼亚 (HN1) {edges_m:,} 场稀疏对称 Lanczos + 正态隐空间全局车队 CG 重建的\n"
-        f"     {rec_cnt:,} 名有效活跃玩家离线快照（含 {sc_cnt:,} 名正式有分玩家）及 9 点纯单排官网标尺校准，\n"
+        f"   - 内置艾欧尼亚 (HN1) {edges_m:,} 场稀疏对称 Lanczos + 正态隐空间全局车队 CG（全 LCC 无监督分母）重建的\n"
+        f"     {rec_cnt:,} 名有效活跃玩家离线快照（含 {sc_cnt:,} 名正式有分玩家），\n"
         f"     采用 16 字节极简定长排序 + mmap 零内存秒查（仅 {bin_mb:.1f} MB，单局查分 < 0.5 ms）。\n"
-        "   - 首次启动自动创建轻量级本地缓存库，默认关闭后台挂机采集（如需在本机自动滚动更新，点击主界面\n"
-        "     「日更:关」即可一键开启）；游戏更新时启动客户端后台自动静默同步新版本资产。\n"
+        "   - 首次启动自动创建轻量级本地缓存库，默认关闭后台挂机采集与自动重建（内建只读快照防退化保护，防止本地小库误覆盖数百万场离线快照；\n"
+        "     如需在本机自动滚动更新，点击主界面「日更:关」即可一键开启）；游戏更新时启动客户端后台自动静默同步新版本资产。\n"
         f"{seed_desc}"
-        "4. 后续极速跨机更新离线数据（无需重新打包整包）：\n"
+        "4. 选人 / 选牌 / 动态出装全套辅助：\n"
+        "   - 支持选人英雄梯度与下步出装、局内常规 3 卡与烬模式 4 卡选牌评分、以及 F8 侧边栏底部实时 2999 背包动态出装推荐（流派锁纯 + 海克斯联动 + 敌方针对）。\n"
+        "5. 后续极速跨机更新离线数据（无需重新打包整包）：\n"
         "   - 主电脑更新后执行 python build_portable.py --snapshot-only，会自动在 release/ 导出：\n"
         "     ① snapshot_hn1.bin（最新隐藏分只读二进制快照）\n"
-        "     ② patch_meta_seed.json.gz（最新当季补丁选英雄/出装/海克斯精简包，约 1 MB）\n"
+        "     ② patch_meta_seed.json.gz（最新当季补丁选英雄/动态出装/海克斯精简包，约 1~2 MB）\n"
         "   - 直接把这 2 个文件覆盖拷进便携包根目录与 data_updates/ 目录，重启即刻生效！\n"
-        "5. 局内浮窗与快捷键：\n"
+        "6. 局内浮窗与快捷键：\n"
         "   - 隐藏分面板默认停靠游戏左上角偏下、选牌面板居中偏上（同时支持常规 3 卡与烬模式 4 卡），均可拖动与点 × 关闭；\n"
         "   - F8：局内随时唤出/隐藏双方隐藏分面板；\n"
         "   - F9：手动重扫当前海克斯卡片；\n"
@@ -362,9 +364,21 @@ def main() -> None:
     args = ap.parse_args()
 
     sys.path.insert(0, ROOT_DIR)
+    import sqlite3
+    from pathlib import Path
     from binary_snapshot import export_binary_snapshot
     from cache_store import HaidouCacheDB
     from data_loader import DEFAULT_HEXBOX_ROOT, HexDataStore, export_patch_meta_seed
+
+    class _ReadOnlyCacheProxy:
+        """零写锁只读代理：供导出 patch_meta_seed 时并发读取正在挂机采集的 haidou_cache.db"""
+        def __init__(self, db_path: str):
+            self.db_path = db_path
+        def _open_readonly_conn(self) -> sqlite3.Connection:
+            c = sqlite3.connect(f"file:{Path(self.db_path).as_posix()}?mode=ro", uri=True)
+            c.execute("PRAGMA busy_timeout=15000;")
+            return c
+        load_patch_meta_stats = HaidouCacheDB.load_patch_meta_stats
 
     src_db = os.path.join(ROOT_DIR, "haidou_cache.db")
     store_tmp = HexDataStore(DEFAULT_HEXBOX_ROOT)
@@ -377,11 +391,7 @@ def main() -> None:
         rec_cnt, sc_cnt, edges_m = export_binary_snapshot(src_db, out_bin, region="HN1", min_games=3)
         mb = os.path.getsize(out_bin) / (1024 * 1024)
         out_seed = os.path.join(RELEASE_DIR, "patch_meta_seed.json.gz")
-        cdb = HaidouCacheDB(src_db)
-        try:
-            sp, sg, smb = export_patch_meta_seed(cdb, out_seed, region="HN1", target_patch=target_ver)
-        finally:
-            cdb.close()
+        sp, sg, smb = export_patch_meta_seed(_ReadOnlyCacheProxy(src_db), out_seed, region="HN1", target_patch=target_ver)
         print(
             f"[OK] Exported {out_bin} ({mb:.2f} MB) in {time.perf_counter() - t0:.1f}s | "
             f"{rec_cnt:,} records ({sc_cnt:,} scored, from {edges_m:,} edges)\n"
@@ -401,11 +411,7 @@ def main() -> None:
     print(f"      Exported binary snapshot: {bin_mb:.2f} MB | {rec_cnt:,} active records ({sc_cnt:,} scored, from {edges_m:,} edges)")
 
     dst_seed = os.path.join(DIST_DIR, "data_updates", "patch_meta_seed.json.gz")
-    cdb = HaidouCacheDB(src_db)
-    try:
-        seed_patch, seed_games, seed_mb = export_patch_meta_seed(cdb, dst_seed, region="HN1", target_patch=target_ver)
-    finally:
-        cdb.close()
+    seed_patch, seed_games, seed_mb = export_patch_meta_seed(_ReadOnlyCacheProxy(src_db), dst_seed, region="HN1", target_patch=target_ver)
     print(f"      Exported patch meta seed: {seed_mb:.2f} MB | patch v{seed_patch} ({seed_games:,} games)")
 
     write_readme(bin_mb, rec_cnt, sc_cnt, edges_m, seed_patch=seed_patch, seed_games=seed_games, seed_mb=seed_mb)

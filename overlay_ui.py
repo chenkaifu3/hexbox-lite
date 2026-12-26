@@ -53,10 +53,10 @@ from PyQt5.QtWidgets import (
 )
 
 from asset_manager import GameAssetManager
-from cache_store import normalize_patch_version
+from cache_store import META_HIGH_MMR_MIN_GAMES, normalize_patch_version
 from daily_updater import DailyUpdateManager
 from data_loader import HeroInfo, HexDataStore
-from synergy_rules import build_hero_traits
+from synergy_rules import is_hero_tank
 from hn1_crawler import CrawlerStatus, Hn1HexCrawler
 from lcu_client import GameSessionSnapshot, LcuConnector
 from mmr_estimator import (
@@ -68,7 +68,7 @@ from mmr_estimator import (
     PlayerProfileAnalysis,
 )
 from ocr_watcher import AugmentScanResult, LocalAugmentOcr
-from reco_engine import AugmentRecoEngine, CardEvaluation
+from reco_engine import AugmentRecoEngine, CardEvaluation, ItemRecommendation
 from ui_themes import (
     build_dialog_qss,
     build_main_window_qss,
@@ -78,7 +78,7 @@ from ui_themes import (
 )
 
 
-APP_VERSION = "v2.0"
+APP_VERSION = "v2.1"
 
 WM_HOTKEY = 0x0312
 WM_MOUSEACTIVATE = 0x0021
@@ -609,12 +609,18 @@ class MatchCardWidget(QFrame):
 
 
 class ChampSelectOverlayWindow(ClickThroughHudBase):
-    """选英雄界面透明底胜率与评分等级 HUD（含英雄真实头像 + 女神泪合并推荐出装图标）"""
+    """选英雄界面透明底胜率与评分等级 HUD（含英雄真实头像 + 纯数据分流派推荐出装图标）"""
 
-    def __init__(self, store: HexDataStore, assets: Optional[GameAssetManager] = None):
+    def __init__(
+        self,
+        store: HexDataStore,
+        assets: Optional[GameAssetManager] = None,
+        reco: Optional[AugmentRecoEngine] = None,
+    ):
         super().__init__()
         self.store = store
         self.assets = assets
+        self.reco = reco
         self.setWindowTitle("HexBox-Lite 选人胜率评级 HUD")
         self.setMinimumWidth(350)
         self.setMaximumWidth(450)
@@ -685,17 +691,30 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
             )
             mb_lay.addLayout(head_row)
 
-            rec_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
+            dyn_items = self.reco.recommend_items(my_hero, limit=4) if self.reco else []
+            if dyn_items:
+                rec_items = [
+                    (
+                        it.item_id,
+                        it.display_name,
+                        f"{it.display_name} [HexScore {it.score:.1f}]" + (f"\n{it.reason}" if it.reason else ""),
+                    )
+                    for it in dyn_items
+                ]
+                style_lbl = f"推荐({dyn_items[0].style_tag[:2]}):" if dyn_items[0].style_tag else "推荐装:"
+            else:
+                rec_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
+                style_lbl = "推荐装:"
             if rec_items:
                 item_row = QHBoxLayout()
                 item_row.setContentsMargins(0, 2, 0, 0)
                 item_row.setSpacing(5)
-                item_row.addWidget(make_shadow_label("推荐装:", "font-size: 8.4pt; color: #9CA3AF;"))
-                for iid, iname, _note in rec_items:
+                item_row.addWidget(make_shadow_label(style_lbl, "font-size: 8.4pt; color: #9CA3AF;"))
+                for iid, iname, tip_txt in rec_items:
                     item_row.addWidget(
                         AsyncIconLabel(
                             self.assets, "item", iid, size=22, radius=3,
-                            fallback_text=iname, tooltip=iname, border_color="#3A4252"
+                            fallback_text=iname, tooltip=tip_txt or iname, border_color="#3A4252"
                         )
                     )
                 item_row.addWidget(
@@ -734,8 +753,9 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
         need_tank = False
         need_phys = False
         need_magic = False
+        pub_hero_meta = getattr(self.store, "public_hero_meta", {}) or {}
         if len(ally_other_heroes) >= 3:
-            a_tanks = sum(1 for h in ally_other_heroes if build_hero_traits(h).get("hp_tank", 0.0) >= 0.70)
+            a_tanks = sum(1 for h in ally_other_heroes if is_hero_tank(h, pub_hero_meta.get(h.id)))
             a_phys = sum(h.phys_ratio for h in ally_other_heroes) / float(len(ally_other_heroes))
             a_magic = sum(h.magic_ratio for h in ally_other_heroes) / float(len(ally_other_heroes))
             need_tank = a_tanks == 0
@@ -770,9 +790,8 @@ class ChampSelectOverlayWindow(ClickThroughHudBase):
                 is_low = not bh.can_recommend
                 is_top = (not is_low) and (bh.tier_grade in ("T0", "T1"))
                 bcol = "#9CA3AF" if (is_low or bh.tier_grade == "T5") else ("#DFC184" if is_top else "#F3F4F6")
-                bh_traits = build_hero_traits(bh)
                 fit_tags: List[str] = []
-                if need_tank and bh_traits.get("hp_tank", 0.0) >= 0.70:
+                if need_tank and is_hero_tank(bh, pub_hero_meta.get(bh.id)):
                     fit_tags.append("补前排")
                 if need_phys and bh.phys_ratio >= 0.65:
                     fit_tags.append("补物理")
@@ -1001,6 +1020,7 @@ class AugmentOverlayWindow(InteractiveHudBase):
         ocr_ms: Optional[float] = None,
         phys_win_rect: Optional[Tuple[int, int, int, int]] = None,
         live_level: Optional[int] = None,
+        rec_items: Optional[List[ItemRecommendation]] = None,
     ) -> None:
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
@@ -1022,14 +1042,27 @@ class AugmentOverlayWindow(InteractiveHudBase):
             f"{hname}{style_str} · {lv_str}第{stage}轮{mode_4_str}  |  已选：{picked_str}  (Alt+{keys_str})"
         )
 
-        # 顶栏紧凑展示本英雄推荐核心出装真实图标（女神泪三系已合并）
-        if my_hero and self.store:
-            rec_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
-            if rec_items:
+        # 顶栏紧凑展示动态实时推荐的下一步成装（自动剔除已出/互斥，联动流派/海克斯/敌方阵容）
+        if rec_items:
+            lbl_b = QLabel("下步出装:")
+            lbl_b.setStyleSheet("background: transparent; border: none; font-size: 12px; font-weight: bold; color: #CBD5E1;")
+            self.build_icons_row.addWidget(lbl_b)
+            for it in rec_items[:4]:
+                tip_txt = f"{it.display_name} [HexScore {it.score:.1f}]" + (f"\n{it.reason}" if it.reason else "")
+                bdr_c = "#F6C867" if it.is_aug_bound else ("#64748B" if it.is_low_sample else "#4B5568")
+                self.build_icons_row.addWidget(
+                    AsyncIconLabel(
+                        self.assets, "item", it.item_id, size=22, radius=3,
+                        fallback_text=it.display_name, tooltip=tip_txt, border_color=bdr_c
+                    )
+                )
+        elif my_hero and self.store:
+            fallback_items = self.store.get_hero_recommended_items(my_hero.id, limit=4)
+            if fallback_items:
                 lbl_b = QLabel("出装:")
                 lbl_b.setStyleSheet("background: transparent; border: none; font-size: 12px; font-weight: bold; color: #CBD5E1;")
                 self.build_icons_row.addWidget(lbl_b)
-                for iid, iname, _note in rec_items:
+                for iid, iname, _note in fallback_items:
                     self.build_icons_row.addWidget(
                         AsyncIconLabel(
                             self.assets, "item", iid, size=22, radius=3,
@@ -1061,8 +1094,10 @@ class AugmentOverlayWindow(InteractiveHudBase):
             else:
                 if ev.is_best:
                     sc_col = "#FFD97D"
-                elif ev.final_score < 50:
+                elif ev.grade == "陷阱慎选":
                     sc_col = "#FF8A96"
+                elif ev.grade == "保守(样本偏少)":
+                    sc_col = "#CBD5E1"
                 elif ev.final_score >= 70:
                     sc_col = "#7DD3FC"
                 else:
@@ -1105,15 +1140,13 @@ class AugmentOverlayWindow(InteractiveHudBase):
             top_line.addLayout(title_col, 1)
             cl.addLayout(top_line)
 
-            # 五维分解 + 经济/属性修正 + Wilson95 相对基准摘要（高对比清晰配色）
+            # 四维分解 + 相对基准摘要（高对比清晰配色）
             meta_parts = [
                 f"英雄{ev.hero_delta:+.0f}",
                 f"轮次{ev.stage_delta:+.0f}",
                 f"联动{ev.synergy_delta:+.0f}",
                 f"克制{ev.matchup_delta:+.0f}",
             ]
-            if abs(ev.econ_bonus_delta) >= 0.5:
-                meta_parts.append(f"经/属{ev.econ_bonus_delta:+.1f}")
             if ev.vs_base_lift is not None:
                 meta_parts.insert(0, f"基准{ev.vs_base_lift:+.1f}%")
             meta_lbl = QLabel(" · ".join(meta_parts))
@@ -1272,6 +1305,28 @@ class RosterOverlayWindow(InteractiveHudBase):
         body_lay.addLayout(self.enemy_box)
         shell_lay.addWidget(body)
 
+        # 底部紧凑「下一步动态出装」单行条（按 F8 逛商店随时查看，无推荐时自动隐藏零占位）
+        self.next_items_frame = QFrame()
+        self.next_items_frame.setStyleSheet(
+            "QFrame { background: rgba(16, 22, 34, 210); border-top: 1px solid rgba(148, 163, 184, 52); "
+            "border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }"
+        )
+        ni_lay = QHBoxLayout(self.next_items_frame)
+        ni_lay.setContentsMargins(9, 5, 9, 5)
+        ni_lay.setSpacing(6)
+        self.next_items_lbl = QLabel("下步出装")
+        self.next_items_lbl.setStyleSheet(
+            "background: transparent; border: none; font-size: 11.5px; font-weight: bold; color: #CBD5E1;"
+        )
+        ni_lay.addWidget(self.next_items_lbl)
+        self.next_items_row = QHBoxLayout()
+        self.next_items_row.setContentsMargins(0, 0, 0, 0)
+        self.next_items_row.setSpacing(5)
+        ni_lay.addLayout(self.next_items_row)
+        ni_lay.addStretch(1)
+        self.next_items_frame.hide()
+        shell_lay.addWidget(self.next_items_frame)
+
         outer.addWidget(self.shell)
 
     @staticmethod
@@ -1316,7 +1371,8 @@ class RosterOverlayWindow(InteractiveHudBase):
         sh_lay.setSpacing(6)
 
         scored_cnt = sum(1 for p in players if p.estimated_mmr is not None)
-        title_txt = f"{side_name} 均分 {avg_mmr}" if players else f"{side_name}"
+        avg_txt = str(avg_mmr) if avg_mmr is not None else "--"
+        title_txt = f"{side_name} 均分 {avg_txt}" if players else f"{side_name}"
         t_lbl = QLabel(title_txt)
         t_lbl.setStyleSheet(
             f"background: transparent; border: none; font-size: 13.5px; font-weight: bold; color: {hdr_col};"
@@ -1386,9 +1442,10 @@ class RosterOverlayWindow(InteractiveHudBase):
             row_frame.setStyleSheet(
                 f"QFrame {{ background-color: {bg}; border-radius: 5px; {left_css} }}"
             )
+            mmr_tip = str(p.estimated_mmr) if p.estimated_mmr is not None else "暂无"
             row_frame.setToolTip(
                 f"{p.hero_name} · {p.display_name}\n"
-                f"海斗分：{p.estimated_mmr or '暂无'} ({p.top_percent_text})  {p.tag}\n"
+                f"海斗分：{mmr_tip} ({p.top_percent_text})  {p.tag}\n"
                 f"{p.anchor_source}"
             )
 
@@ -1489,27 +1546,59 @@ class RosterOverlayWindow(InteractiveHudBase):
             layout.addWidget(row_frame)
 
     def update_report(self, report: MatchMmrReport) -> None:
+        a_txt = str(report.ally_avg_mmr) if report.ally_avg_mmr is not None else "--"
+        e_txt = str(report.enemy_avg_mmr) if report.enemy_avg_mmr is not None else "--"
         if report.enemies:
-            diff = int(report.ally_avg_mmr - report.enemy_avg_mmr)
-            diff_col = "#6EE7B7" if diff >= 0 else "#F7A1AC"
-            sign = "+" if diff >= 0 else ""
+            if report.ally_avg_mmr is not None and report.enemy_avg_mmr is not None:
+                diff = int(report.ally_avg_mmr - report.enemy_avg_mmr)
+                diff_col = "#6EE7B7" if diff >= 0 else "#F7A1AC"
+                sign = "+" if diff >= 0 else ""
+                diff_html = (
+                    f"<span style='color:#64748B;'> (</span>"
+                    f"<span style='color:{diff_col};'>{sign}{diff}</span>"
+                    f"<span style='color:#64748B;'>)</span>"
+                )
+            else:
+                diff_html = ""
             self.summary_lbl.setText(
-                f"<span style='color:#7CC0FF;'>己 {report.ally_avg_mmr}</span>"
+                f"<span style='color:#7CC0FF;'>己 {a_txt}</span>"
                 f"<span style='color:#64748B;'> vs </span>"
-                f"<span style='color:#F7A1AC;'>敌 {report.enemy_avg_mmr}</span>"
-                f"<span style='color:#64748B;'> (</span>"
-                f"<span style='color:{diff_col};'>{sign}{diff}</span>"
-                f"<span style='color:#64748B;'>)</span>"
+                f"<span style='color:#F7A1AC;'>敌 {e_txt}</span>"
+                f"{diff_html}"
             )
         else:
             self.summary_lbl.setText(
-                f"<span style='color:#7CC0FF;'>选人 · 己方均分 {report.ally_avg_mmr}</span>"
+                f"<span style='color:#7CC0FF;'>选人 · 己方均分 {a_txt}</span>"
             )
 
         self._fill_team_section(self.ally_box, "己方", report.ally_avg_mmr, report.allies, True)
         self._fill_team_section(self.enemy_box, "敌方", report.enemy_avg_mmr, report.enemies, False)
         self.adjustSize()
         self._position_left_hud()
+
+    def update_next_items(self, rec_items: List[ItemRecommendation]) -> None:
+        """在 F8 侧边栏底部紧凑刷新「下一步动态出装」图标栏（悬停展示流派/海克斯/敌方针对理由）"""
+        while self.next_items_row.count():
+            it = self.next_items_row.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        if not rec_items:
+            self.next_items_frame.hide()
+            return
+        st_tag = rec_items[0].style_tag
+        short_st = f"({st_tag[:2]})" if st_tag else ""
+        self.next_items_lbl.setText(f"下步出装{short_st}:")
+        for rec in rec_items[:5]:
+            tip = f"{rec.display_name} [HexScore {rec.score:.1f}]" + (f"\n{rec.reason}" if rec.reason else "")
+            bdr = "#F6C867" if rec.is_aug_bound else ("#64748B" if rec.is_low_sample else "#4B5568")
+            self.next_items_row.addWidget(
+                AsyncIconLabel(
+                    self.assets, "item", rec.item_id, size=24, radius=4,
+                    fallback_text=rec.display_name, tooltip=tip, border_color=bdr
+                )
+            )
+        self.next_items_frame.show()
+        self.adjustSize()
 
 
 class FeatureSwitchCard(QFrame):
@@ -1656,6 +1745,7 @@ class LcuPollWorker(QThread):
 
 
 class SnapshotRebuildWorker(QThread):
+    progress_msg = pyqtSignal(str)
     finished_ok = pyqtSignal(dict)
     failed_err = pyqtSignal(str)
 
@@ -1666,7 +1756,10 @@ class SnapshotRebuildWorker(QThread):
 
     def run(self) -> None:
         try:
-            meta = self.estimator.rebuild_region_snapshot(self.region)
+            meta = self.estimator.rebuild_region_snapshot(
+                self.region,
+                progress_cb=lambda m: self.progress_msg.emit(str(m)),
+            )
             self.finished_ok.emit(meta)
         except Exception as e:
             self.failed_err.emit(str(e))
@@ -1693,7 +1786,7 @@ class VersionSyncWorker(QThread):
 
 
 class MatchPartyWorker(QThread):
-    """右侧选中单场战绩后异步补齐蓝红双方车队分组（鸽巢原理轻请求，~0.3s）"""
+    """右侧选中单场战绩后异步补齐蓝红双方车队分组 + 顺手刷新低采样/满1天单排路人分（~0.3~0.5s）"""
     finished_ok = pyqtSignal(str, int, object)
 
     def __init__(self, lcu: LcuConnector, estimator: MmrEstimator, profile_puuid: str, rec: AnalyzedMatchRecord):
@@ -1782,6 +1875,7 @@ class MainControlWindow(QMainWindow):
         self.ocr = ocr
         self.lcu = lcu
         self.estimator = estimator
+        self.store.sync_cache_meta_context(self.lcu.cache_db)
 
         self.setWindowTitle(f"HexBox-Lite {APP_VERSION}")
         self._apply_responsive_window_geometry()
@@ -1809,6 +1903,11 @@ class MainControlWindow(QMainWindow):
         self._version_worker: Optional[VersionSyncWorker] = None
         self._party_workers: set[MatchPartyWorker] = set()
         self._party_pending_gids: set[int] = set()
+        self._party_debounce_target: Optional[Tuple[str, AnalyzedMatchRecord]] = None
+        self._party_debounce_timer = QTimer(self)
+        self._party_debounce_timer.setSingleShot(True)
+        self._party_debounce_timer.setInterval(200)
+        self._party_debounce_timer.timeout.connect(self._flush_pending_party_resolve)
         self._auto_synced_version: bool = False
         self._crawler_resume_after_rebuild: bool = False
         self._ui_snap_meta_cache: Optional[dict] = None
@@ -1844,7 +1943,7 @@ class MainControlWindow(QMainWindow):
             daemon=True,
         ).start()
 
-        self.champ_select_overlay = ChampSelectOverlayWindow(self.store, self.assets)
+        self.champ_select_overlay = ChampSelectOverlayWindow(self.store, self.assets, self.reco)
         self.augment_overlay = AugmentOverlayWindow(self.store, self.assets)
         self.augment_overlay.closed_by_user.connect(self._on_augment_closed_by_user)
         self.roster_overlay = RosterOverlayWindow(self.assets)
@@ -1908,6 +2007,7 @@ class MainControlWindow(QMainWindow):
         self.ocr_timer.stop()
         self.click_watch_timer.stop()
         self.daily_timer.stop()
+        self._party_debounce_timer.stop()
         self.crawler.stop()
         self.worker.stop()
         self.worker.wait(1500)
@@ -2335,6 +2435,30 @@ class MainControlWindow(QMainWindow):
             joined = " / ".join(self.picked_augments)
             self.picked_status_lbl.setText(f"本局已选海克斯：{joined}")
             self.btn_reset_picked.show()
+        self._refresh_roster_next_items()
+
+    def _refresh_roster_next_items(self, live_state: Optional[object] = None, query_live: bool = False) -> None:
+        """结合 2999 实时背包、已选海克斯与敌方 5 人刷新 F8 底部下一步推荐出装条"""
+        if not self.current_my_hero:
+            self.roster_overlay.update_next_items([])
+            return
+        ls = live_state
+        if ls is None and query_live:
+            try:
+                ls = self.lcu.get_live_active_player_state(item_prices=self.store.item_prices)
+            except Exception:
+                ls = None
+        try:
+            rec_it = self.reco.recommend_items(
+                self.current_my_hero,
+                selected_augments=self.picked_augments,
+                enemy_heroes=self.current_enemies,
+                live_state=ls,
+                limit=5,
+            )
+            self.roster_overlay.update_next_items(rec_it)
+        except Exception:
+            pass
 
     def _on_alt_pick_slot(self, slot_idx: int) -> None:
         if 0 <= slot_idx < len(self._active_offer_names):
@@ -2488,22 +2612,40 @@ class MainControlWindow(QMainWindow):
 
         prog = self._get_ui_patch_progress(force=force_patch)
         p_ver = prog.get("patch") or self.store.active_meta_patch or normalize_patch_version(self.store.game_version)
+        p_is_hi = str(p_ver).endswith("@H")
+        p_ver_disp = f"{str(p_ver)[:-2]} · 中高分正常局≥1500" if p_is_hi else str(p_ver)
         p_games = int(prog.get("patch_games") or 0)
         if p_games > 0:
             h_rec = int(prog.get("heroes_rec") or 0)
             h_tot = int(prog.get("heroes_total") or 0)
             h_hi = int(prog.get("heroes_hi") or 0)
+            a_tot = int(prog.get("augs_total") or 0)
             a_rec = int(prog.get("augs_rec") or 0)
             a_hi = int(prog.get("augs_hi") or 0)
+            a_disp = f"{a_rec}/{a_tot}" if a_tot > 0 else f"{a_rec}"
+            base_g = int(prog.get("base_games") or 0)
+            fallback_note = ""
+            if p_is_hi and p_games < META_HIGH_MMR_MIN_GAMES and base_g >= 500:
+                base_p = str(p_ver)[:-2]
+                fallback_note = (
+                    f"\n生效兜底：暂用 v{base_p} ({_fmt_compact_num(base_g)}场)，"
+                    f"满 {_fmt_compact_num(META_HIGH_MMR_MIN_GAMES)}场 自动切换"
+                )
             patch_tip = (
-                f"【当季补丁聚合 patch_* (v{p_ver} · 选英雄/出装/海克斯)】\n"
+                f"【当季补丁聚合 patch_* (v{p_ver_disp})】\n"
                 f"实时聚合：{p_games:,} 场（{_fmt_compact_num(p_games)}场）\n"
-                f"达标进度：英雄 {h_rec}/{h_tot} (高置信 {h_hi}) · 海克斯 {a_rec} 张 (高置信 {a_hi})"
+                f"达标进度：英雄 {h_rec}/{h_tot} (高置信 {h_hi}) · 海克斯 {a_disp} 达标 (高置信 {a_hi})"
+                f"{fallback_note}"
             )
         elif self.store.active_meta_patch and self.store.active_meta_games > 0:
             s_augs = sum(1 for a in self.store.augments_by_name.values() if a.games >= 837)
+            ap_disp = (
+                f"{self.store.active_meta_patch[:-2]} · 中高分离线包"
+                if self.store.active_meta_patch.endswith("@H")
+                else f"{self.store.active_meta_patch} · 离线精简包"
+            )
             patch_tip = (
-                f"【当季补丁聚合 patch_* (v{self.store.active_meta_patch} · 离线精简包)】\n"
+                f"【当季补丁聚合 patch_* (v{ap_disp})】\n"
                 f"内置聚合：{self.store.active_meta_games:,} 场（{_fmt_compact_num(self.store.active_meta_games)}场）\n"
                 f"达标进度：英雄 {self.store.live_heroes_count}/{len(self.store.heroes_by_id)} · 海克斯 {s_augs} 张"
             )
@@ -2705,9 +2847,14 @@ class MainControlWindow(QMainWindow):
         prefix = "自动日更" if is_auto else "手动"
         self._refresh_pool_status_label(f"{prefix}重建快照中...")
         self._snapshot_worker = SnapshotRebuildWorker(self.estimator, region="HN1")
+        self._snapshot_worker.progress_msg.connect(self._on_snapshot_progress)
         self._snapshot_worker.finished_ok.connect(self._on_snapshot_rebuilt)
         self._snapshot_worker.failed_err.connect(self._on_snapshot_failed)
         self._snapshot_worker.start()
+
+    def _on_snapshot_progress(self, msg: str) -> None:
+        self._refresh_pool_status_label(msg)
+        self.btn_rebuild.setToolTip(msg)
 
     def _on_rebuild_snapshot_clicked(self) -> None:
         self._trigger_snapshot_rebuild(is_auto=False)
@@ -2832,6 +2979,7 @@ class MainControlWindow(QMainWindow):
 
     def _on_version_synced(self, ok: bool, msg: str) -> None:
         if ok:
+            self.store.sync_cache_meta_context(self.lcu.cache_db)
             self.ocr.refresh_vocab()
             self.assets.ensure_manifest_async(force=True)
             self._refresh_meta_rankings_async()
@@ -2875,6 +3023,8 @@ class MainControlWindow(QMainWindow):
         self.lbl_team_avg.setText(err_msg)
 
     def _on_profile_loaded(self, prof: PlayerProfileAnalysis) -> None:
+        self._party_debounce_timer.stop()
+        self._party_debounce_target = None
         self.btn_search.setEnabled(True)
         self.btn_search.setText("查询")
         self.btn_me.setEnabled(True)
@@ -3064,7 +3214,7 @@ class MainControlWindow(QMainWindow):
         rec: AnalyzedMatchRecord = self.current_analysis.matches[idx]
         self._render_match_detail_table(rec)
 
-        # 若尚未解析本局红蓝双方完整车队且客户端在线，后台轻线程约 0.3s 补全双方车队并原位刷新
+        # 若尚未解析本局红蓝双方完整车队与路人分且客户端在线，200ms 防抖后后台静默补全并原位刷新
         gid_int = int(rec.game_id or 0)
         if (
             gid_int > 0
@@ -3073,19 +3223,42 @@ class MainControlWindow(QMainWindow):
             and self.latest_snap
             and self.latest_snap.connected
         ):
-            self._party_pending_gids.add(gid_int)
-            pw = MatchPartyWorker(
-                self.lcu, self.estimator, self.current_analysis.puuid, rec
+            self._party_debounce_target = (self.current_analysis.puuid, rec)
+            self._party_debounce_timer.start(200)
+        else:
+            self._party_debounce_timer.stop()
+            self._party_debounce_target = None
+
+    def _flush_pending_party_resolve(self) -> None:
+        pending = self._party_debounce_target
+        self._party_debounce_target = None
+        if not pending or not self.current_analysis:
+            return
+        profile_puuid, rec = pending
+        if self.current_analysis.puuid != profile_puuid:
+            return
+        gid_int = int(rec.game_id or 0)
+        if (
+            gid_int <= 0
+            or rec.parties_resolved
+            or gid_int in self._party_pending_gids
+            or not self.latest_snap
+            or not self.latest_snap.connected
+        ):
+            return
+        self._party_pending_gids.add(gid_int)
+        pw = MatchPartyWorker(
+            self.lcu, self.estimator, profile_puuid, rec
+        )
+        self._party_workers.add(pw)
+        pw.finished_ok.connect(self._on_match_parties_resolved)
+        pw.finished.connect(
+            lambda _w=pw, _g=gid_int: (
+                self._party_workers.discard(_w),
+                self._party_pending_gids.discard(_g),
             )
-            self._party_workers.add(pw)
-            pw.finished_ok.connect(self._on_match_parties_resolved)
-            pw.finished.connect(
-                lambda _w=pw, _g=gid_int: (
-                    self._party_workers.discard(_w),
-                    self._party_pending_gids.discard(_g),
-                )
-            )
-            pw.start()
+        )
+        pw.start()
 
     def _on_match_parties_resolved(
         self, profile_puuid: str, game_id: int, updated_rec: AnalyzedMatchRecord
@@ -3475,11 +3648,12 @@ class MainControlWindow(QMainWindow):
             self.champ_select_overlay.update_champ_select(self.latest_snap, self.ally_mmr_cache)
 
         self.roster_overlay.update_report(report)
+        self._refresh_roster_next_items(query_live=bool(report.enemies))
         if self.sw_roster.enabled and report.enemies:
             self.roster_overlay.show_topmost()
 
     def toggle_roster_overlay(self) -> None:
-        """无论主界面自动弹出开关是否关闭，F8 均可随时在局内强制置顶唤出/隐藏隐藏分面板"""
+        """无论主界面自动弹出开关是否关闭，F8 均可随时在局内强制置顶唤出/隐藏隐藏分面板（并实时刷新下一步出装）"""
         now = time.monotonic()
         if (now - self._last_f8_ts) < 0.35:
             return
@@ -3487,6 +3661,7 @@ class MainControlWindow(QMainWindow):
         if self.roster_overlay.isVisible():
             self.roster_overlay.hide()
         else:
+            self._refresh_roster_next_items(query_live=True)
             self.roster_overlay._position_left_hud()
             self.roster_overlay.show_topmost()
 
@@ -3560,6 +3735,14 @@ class MainControlWindow(QMainWindow):
             stage=stage,
             live_state=live_state,
         )
+        dyn_rec_items = self.reco.recommend_items(
+            self.current_my_hero,
+            selected_augments=self.picked_augments,
+            enemy_heroes=self.current_enemies,
+            live_state=live_state,
+            limit=4,
+        ) if self.current_my_hero else []
+        self._refresh_roster_next_items(live_state=live_state, query_live=False)
         self.augment_overlay.update_evaluations(
             evals,
             my_hero=self.current_my_hero,
@@ -3568,6 +3751,7 @@ class MainControlWindow(QMainWindow):
             ocr_ms=res.elapsed_ms,
             phys_win_rect=res.window_rect,
             live_level=(live_state.level if live_state is not None else None),
+            rec_items=dyn_rec_items,
         )
         if self.roster_overlay.isVisible() and not self.roster_overlay._user_dragged:
             self.roster_overlay._position_left_hud(res.window_rect)

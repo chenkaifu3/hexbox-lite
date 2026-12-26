@@ -511,14 +511,24 @@ class LcuConnector:
                     "id": str(cid),
                     "name": str(c.get("name") or "").strip(),
                     "title": str(c.get("title") or "").strip(),
+                    "roles": list(c.get("roles") or []),
                 })
 
         items: Dict[str, str] = {}
+        item_prices: Dict[str, int] = {}
+        item_categories: Dict[str, List[str]] = {}
         i_raw = self.get_json("/lol-game-data/assets/v1/items.json")
         if isinstance(i_raw, list):
             for it in i_raw:
                 if isinstance(it, dict) and it.get("id") and it.get("name"):
-                    items[str(it["id"])] = str(it["name"]).strip()
+                    iid_s = str(it["id"])
+                    items[iid_s] = str(it["name"]).strip()
+                    pr_v = int(it.get("priceTotal") or 0)
+                    if pr_v > 0:
+                        item_prices[iid_s] = pr_v
+                    cats_v = [str(x) for x in (it.get("categories") or []) if x]
+                    if cats_v:
+                        item_categories[iid_s] = cats_v
 
         augments: Dict[str, str] = {}
         augment_rarities: Dict[str, str] = {}
@@ -544,6 +554,8 @@ class LcuConnector:
             "game_version": version,
             "champions": champions,
             "items": items,
+            "item_prices": item_prices,
+            "item_categories": item_categories,
             "augments": augments,
             "augment_rarities": augment_rarities,
         }
@@ -694,6 +706,10 @@ class LcuConnector:
                 "totalDamageShieldedOnTeammates": int(p.get("totalDamageShieldedOnTeammates") or 0),
                 "timeCCingOthers": int(p.get("timeCCingOthers") or 0),
                 "goldEarned": int(p.get("goldEarned") or 0),
+                "gameEndedInEarlySurrender": bool(p.get("gameEndedInEarlySurrender")),
+                "gameEndedInIGNBSurrender": bool(p.get("gameEndedInIGNBSurrender")),
+                "teamEarlySurrendered": bool(p.get("teamEarlySurrendered")),
+                "wasAfk": bool(p.get("wasAfk")),
             }
             for i in range(7):
                 stats[f"item{i}"] = int(p.get(f"item{i}") or 0)
@@ -715,6 +731,7 @@ class LcuConnector:
             "gameMode": str(info.get("gameMode") or ""),
             "queueId": int(info.get("queueId") or 0),
             "gameVersion": str(info.get("gameVersion") or ""),
+            "endOfGameResult": str(info.get("endOfGameResult") or ""),
             "participantIdentities": identities,
             "participants": participants,
         }

@@ -33,6 +33,22 @@ TEAR_ITEM_MERGE_MAP: Dict[str, str] = {
     "3121": "3119",  # 末日寒冬 -> 凛冬之临
 }
 
+# 大乱斗/海斗平衡变体 ID -> 标准商店装备 ID 归并映射（消除同装双 ID 分裂统计与 0 场幽灵）
+ITEM_VARIANT_ALIAS_MAP: Dict[str, str] = {
+    "126697": "6697",  # 狂妄（海斗变体 -> 标准 ID）
+    "123430": "3430",  # 毁坏仪式
+    "124011": "4011",  # 花晓之剑
+    "4010": "8010",    # 放血者的诅咒（旧 ID -> 16.24 实采 ID）
+}
+
+# 商店不可常规购买的任务白送 / 专属合体特装黑名单（如金铲铲任务、巫师帽任务、终极九头蛇、虚空献祭）
+NON_SHOP_SPECIAL_ITEM_IDS: Set[str] = {
+    "994403",  # 金铲铲（任务白送，商店不可购）
+    "228002",  # 沃格勒特的巫师帽（任务合体）
+    "226668",  # 终极九头蛇（专属合体）
+    "223069",  # 虚空献祭（专属合体）
+}
+
 TEAR_MERGED_DISPLAY_NAMES: Dict[str, str] = {
     "3003": "大天使/炽天使",
     "3004": "魔宗/魔切",
@@ -51,15 +67,37 @@ EXCLUDED_NON_COMPLETED_ITEM_IDS: Set[str] = {
     "3173", "3174", "3175", "3176",
     # 出门大乱斗守护者散件与女神泪基础散件
     "3070", "3112", "3184", "3185",
+    # 0金币英雄专属免费消耗品/道具（派克「你也有份」金币包、卡莉丝塔黑色长矛）
+    "3400", "3599", "3600",
 }
 
 
 def normalize_tear_item_id(item_id: str | int) -> str:
-    """将女神泪叠满形态统一归一化到合成路线主 ID"""
+    """将女神泪叠满形态与海斗大乱斗平衡变体 ID (12xxxx) 统一归一化到主装备 ID"""
     sid = str(item_id or "").strip()
     if not sid or sid == "0":
         return ""
+    sid = ITEM_VARIANT_ALIAS_MAP.get(sid, sid)
     return TEAR_ITEM_MERGE_MAP.get(sid, sid)
+
+
+def is_shop_purchasable_item(item_id: str | int, item_prices: Optional[Dict[str, int]] = None) -> bool:
+    """判定是否为商店常规可购成装（剔除金铲铲 994403、22xxxx 合体特装与天价 >=4500 特装）"""
+    raw_sid = str(item_id or "").strip()
+    nid = normalize_tear_item_id(raw_sid)
+    if not nid or raw_sid in NON_SHOP_SPECIAL_ITEM_IDS or nid in NON_SHOP_SPECIAL_ITEM_IDS:
+        return False
+    if raw_sid.isdigit() and int(raw_sid) >= 200000:
+        return False
+    if nid.isdigit() and int(nid) >= 200000:
+        return False
+    if item_prices:
+        pr = item_prices.get(nid)
+        if pr is None:
+            pr = item_prices.get(raw_sid)
+        if pr is not None and int(pr) >= 4500:
+            return False
+    return True
 
 
 def get_merged_item_display_name(item_id: str | int, fallback_name: str = "") -> str:
@@ -69,13 +107,21 @@ def get_merged_item_display_name(item_id: str | int, fallback_name: str = "") ->
     return fallback_name or (f"装备#{nid}" if nid else "")
 
 
-def is_completed_item(item_id: str | int, item_prices: Optional[Dict[str, int]] = None) -> bool:
-    """判定是否为成装（剔除散件、鞋子、消耗品，优先结合价格表 >=2000 金币）"""
+def is_completed_item(
+    item_id: str | int,
+    item_prices: Optional[Dict[str, int]] = None,
+    item_categories: Optional[Dict[str, Sequence[str]]] = None,
+) -> bool:
+    """判定是否为成装（剔除散件、鞋子、消耗品，优先结合分类与价格表 >=2000 金币）"""
     nid = normalize_tear_item_id(item_id)
     if not nid or nid in EXCLUDED_NON_COMPLETED_ITEM_IDS:
         return False
     if nid in TEAR_MERGED_DISPLAY_NAMES:
         return True
+    if item_categories:
+        cats = item_categories.get(nid) or item_categories.get(str(item_id))
+        if cats and ("Consumable" in cats or "Boots" in cats):
+            return False
     if item_prices:
         price = item_prices.get(nid)
         if price is not None:
@@ -318,3 +364,219 @@ def calc_item_hex_score(
         can_recommend=can_rec,
         is_high_conf=hi_conf,
     )
+
+
+# ---------------- 客观 4 档装备流派分类器（采集端与 2999 局内实时端 100% 同口径） ----------------
+BUILD_STYLE_LABELS: Dict[str, str] = {
+    "AP": "AP法强流",
+    "AD": "AD物理流",
+    "TANK": "坦克承伤流",
+    "SUP": "软辅奶盾流",
+}
+
+# 离线兜底常见核心成装映射（仅在未同步国服官方 items.json categories 时生效）
+_FALLBACK_ITEM_STYLE: Dict[str, Tuple[Tuple[str, float], ...]] = {
+    # AP 纯输出 / 法穿
+    "3089": (("AP", 1.1),), "4645": (("AP", 1.0),), "4646": (("AP", 1.0),),
+    "6655": (("AP", 1.0),), "3118": (("AP", 1.0),), "3135": (("AP", 1.0),),
+    "3137": (("AP", 1.0),), "3157": (("AP", 1.0),), "3100": (("AP", 1.0),),
+    "3102": (("AP", 0.9),), "3165": (("AP", 1.0),), "3003": (("AP", 1.0),),
+    "2503": (("AP", 1.0),), "4628": (("AP", 1.0),), "3115": (("AP", 1.0),),
+    # AP 带血量半肉法装
+    "6653": (("AP", 0.85), ("TANK", 0.25)), "4633": (("AP", 0.80), ("TANK", 0.30)),
+    "3116": (("AP", 0.80), ("TANK", 0.25)), "3152": (("AP", 0.85), ("TANK", 0.20)),
+    "6657": (("AP", 0.80), ("TANK", 0.30)), "4629": (("AP", 0.85), ("TANK", 0.20)),
+    # 软辅奶盾装
+    "6617": (("SUP", 1.2), ("AP", 0.25)), "3504": (("SUP", 1.2), ("AP", 0.25)),
+    "6616": (("SUP", 1.2), ("AP", 0.25)), "3107": (("SUP", 1.2),),
+    "3222": (("SUP", 1.2),), "6620": (("SUP", 1.1), ("AP", 0.25)),
+    "6621": (("SUP", 1.2), ("AP", 0.30)), "2065": (("SUP", 1.0), ("AP", 0.25)),
+    "3190": (("SUP", 0.7), ("TANK", 0.5)), "4005": (("SUP", 1.0), ("AP", 0.25)),
+    "2530": (("SUP", 1.15), ("TANK", 0.20)),  # 歌之权冠（S16 软辅装）
+    "4011": (("SUP", 1.15), ("AP", 0.30)),    # 花晓之剑
+    # 坦克承伤装
+    "3084": (("TANK", 1.1),), "3083": (("TANK", 1.0),), "2502": (("TANK", 1.0),),
+    "3075": (("TANK", 1.0),), "6665": (("TANK", 1.0),), "3065": (("TANK", 1.0),),
+    "3119": (("TANK", 1.0),), "3143": (("TANK", 1.0),), "2504": (("TANK", 1.0),),
+    "6664": (("TANK", 1.0),), "3110": (("TANK", 1.0),), "3068": (("TANK", 1.0),),
+    "3742": (("TANK", 1.0),), "4401": (("TANK", 1.0),), "8020": (("TANK", 0.9),),
+    "3001": (("TANK", 0.9),), "3050": (("TANK", 0.9),), "3109": (("TANK", 0.9),),
+    "2501": (("TANK", 0.85), ("AD", 0.30)), "3748": (("TANK", 0.65), ("AD", 0.45)),
+    # AD 暴击 / 特效 / 穿甲 / 战士
+    "3031": (("AD", 1.1),), "6676": (("AD", 1.0),), "3032": (("AD", 1.0),),
+    "3508": (("AD", 1.0),), "3094": (("AD", 1.0),), "3046": (("AD", 1.0),),
+    "3085": (("AD", 1.0),), "3036": (("AD", 1.0),), "3033": (("AD", 1.0),),
+    "3072": (("AD", 1.0),), "3153": (("AD", 1.0),), "6672": (("AD", 1.0),),
+    "3124": (("AD", 0.9), ("AP", 0.2)), "3302": (("AD", 1.0),), "3091": (("AD", 0.85),),
+    "3004": (("AD", 1.0),), "6697": (("AD", 1.0),), "6696": (("AD", 1.0),),
+    "6694": (("AD", 1.0),), "3142": (("AD", 1.0),), "6692": (("AD", 1.0),),
+    "6698": (("AD", 1.0),), "6701": (("AD", 1.0),), "3814": (("AD", 0.9),),
+    "3074": (("AD", 1.0),), "6699": (("AD", 1.0),), "3179": (("AD", 1.0),),
+    "3078": (("AD", 0.8), ("TANK", 0.3)), "3071": (("AD", 0.75), ("TANK", 0.35)),
+    "3161": (("AD", 0.75), ("TANK", 0.35)), "6610": (("AD", 0.75), ("TANK", 0.35)),
+    "3053": (("AD", 0.65), ("TANK", 0.45)), "6333": (("AD", 0.80), ("TANK", 0.25)),
+    "3156": (("AD", 0.80), ("TANK", 0.25)), "6631": (("AD", 0.75), ("TANK", 0.35)),
+}
+
+# 局内早期散件快速提示（用于 2999 第 1~2 轮未合大件前即时感知出装路线）
+_SUP_COMPONENT_IDS: Set[str] = {"3114", "4642"}  # 禁忌雕像、班德尔玻璃镜
+_AP_COMPONENT_IDS: Set[str] = {
+    "3802", "3145", "1058", "3108", "1026", "2508", "3147", "4630", "3916", "3113", "4632",
+}  # 遗失的章节、发电机、大棒、法典、爆裂魔杖、命定灰烬、幽魂面具、枯萎珠宝、湮灭宝珠、以太精魂、翠绿屏障
+_AD_COMPONENT_IDS: Set[str] = {
+    "3134", "6670", "3133", "3035", "3077", "3086", "1038", "1037", "3123", "3051", "3155", "6690",
+}  # 锯齿短匕、正午箭袋、战锤、轻语、提亚马特、狂热、大剑、十字镐、死刑宣告、缚炉之斧、饮魔刀、剑翎
+_TANK_COMPONENT_IDS: Set[str] = {
+    "6660", "1011", "3076", "3082", "3211", "3024", "3801", "3067", "3066",
+}  # 斑比的熔渣、巨人腰带、棘刺背心、守望者铠甲、幽魂斗篷、冰川圆盾、晶体护腕、燃烧宝石、带翼月板甲
+
+
+def _score_completed_item_style(
+    item_id: str,
+    item_categories: Optional[Dict[str, Sequence[str]]] = None,
+    item_prices: Optional[Dict[str, int]] = None,
+) -> Tuple[Tuple[str, float], ...]:
+    nid = normalize_tear_item_id(item_id)
+    if not nid:
+        return ()
+    if item_categories:
+        cats_raw = item_categories.get(nid) or item_categories.get(str(item_id))
+        if cats_raw:
+            cats = {str(c) for c in cats_raw}
+            price = int((item_prices or {}).get(nid) or (item_prices or {}).get(str(item_id)) or 2800)
+            has_ap = "SpellDamage" in cats
+            # 区分真正物理攻击/物穿/暴击与纯法系攻击特效（修复巫妖之祸/纳什之牙因含 OnHit/AttackSpeed 误判成 AD 混装）
+            has_ad_hard = bool(cats & {"Damage", "CriticalStrike", "ArmorPenetration"})
+            has_ad_any = has_ad_hard or bool(cats & {"AttackSpeed", "OnHit"})
+            has_def = bool(cats & {"Health", "Armor", "SpellBlock", "HealthRegen"})
+            has_mreg = "ManaRegen" in cats
+            has_mpen = "MagicPenetration" in cats
+            # 软辅奶盾装：低价 (<=2550) + 回蓝且非纯法穿输出装，或明确软辅专属花晓之剑(4011)/歌之权冠(2530)
+            if nid == "4011":
+                return (("SUP", 1.15), ("AP", 0.30))
+            if nid == "2530":
+                return (("SUP", 1.15), ("TANK", 0.20))
+            if has_mreg and price <= 2550 and not has_mpen and not ("Damage" in cats or "CriticalStrike" in cats):
+                return (("SUP", 1.2), ("AP", 0.25)) if has_ap else (("SUP", 1.2),)
+            if has_ap and not has_ad_hard:
+                return (("AP", 0.85), ("TANK", 0.25)) if has_def else (("AP", 1.0),)
+            if has_ad_any and not has_ap:
+                return (("AD", 0.75), ("TANK", 0.35)) if has_def else (("AD", 1.0),)
+            if has_ap and has_ad_hard:
+                return (("AP", 0.55), ("AD", 0.55))
+            if has_def:
+                return (("TANK", 1.0),)
+    return _FALLBACK_ITEM_STYLE.get(nid, ())
+
+
+def classify_build_style(
+    item_ids: Iterable[str | int],
+    item_categories: Optional[Dict[str, Sequence[str]]] = None,
+    item_prices: Optional[Dict[str, int]] = None,
+    live_state: Optional[object] = None,
+) -> str:
+    """
+    100% 客观的 4 档装备流派分类器 (AP / AD / TANK / SUP，未明确成型返回 "")：
+    - 采集终局聚合 (live_state=None)：仅统计已合成成装，要求主导流派得分 >= 1.5 且占比 >= 58%，确保流派桶纯净；
+    - 2999 局内实时 (live_state!=None)：成装达 1 件主导即响应，未合大件时结合 AP/AD/暴击/生命面板平滑识别早期路线。
+    """
+    raw_list = [str(x or "").strip() for x in item_ids if str(x or "").strip() and str(x or "").strip() != "0"]
+    completed = dedup_game_items_with_tear_merge(raw_list, completed_only=True, item_prices=item_prices)
+    votes: Dict[str, float] = {"AP": 0.0, "AD": 0.0, "TANK": 0.0, "SUP": 0.0}
+    for iid in completed:
+        for st_k, wt in _score_completed_item_style(iid, item_categories=item_categories, item_prices=item_prices):
+            votes[st_k] += wt
+
+    tot = sum(votes.values())
+    ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+    top_style, top_val = ranked[0]
+
+    if live_state is None:
+        # 采集终局聚合：至少约 2 件明确偏向成装才归入对应流派桶，杜绝混装污染
+        if tot >= 1.5 and top_val >= 1.5 and (top_val / max(1e-9, tot)) >= 0.58:
+            return top_style
+        return ""
+
+    # 2999 局内实时端：已出 >=1 件清晰成装即刻锁定流派（兼容带血AP装0.85与带血AD战士装0.75，同时保持0.60占比排除0.55/0.55双修装）
+    if tot >= 0.95 and top_val >= 0.72 and (top_val / max(1e-9, tot)) >= 0.60:
+        return top_style
+
+    # 尚未合成第一件大件（第 1~2 轮散件期）：优先根据明确半件散件（如遗失的章节/锯齿短匕/斑比熔渣）即刻感知路线
+    comp_votes: Dict[str, int] = {"SUP": 0, "AP": 0, "AD": 0, "TANK": 0}
+    for x in raw_list:
+        if x in _SUP_COMPONENT_IDS:
+            comp_votes["SUP"] += 2
+        elif x in _AP_COMPONENT_IDS:
+            comp_votes["AP"] += 1
+        elif x in _AD_COMPONENT_IDS:
+            comp_votes["AD"] += 1
+        elif x in _TANK_COMPONENT_IDS:
+            comp_votes["TANK"] += 1
+    c_ranked = sorted(comp_votes.items(), key=lambda kv: kv[1], reverse=True)
+    if c_ranked[0][1] >= 1 and c_ranked[0][1] > c_ranked[1][1]:
+        return c_ranked[0][0]
+
+    # 其次用实时面板辅助提前感知路线
+    ap = float(getattr(live_state, "ability_power", 0.0) or 0.0)
+    ad = float(getattr(live_state, "attack_damage", 0.0) or 0.0)
+    crit = float(getattr(live_state, "crit_chance", 0.0) or 0.0)
+    hp = float(getattr(live_state, "max_health", 0.0) or 0.0)
+    armor = float(getattr(live_state, "armor", 0.0) or 0.0)
+    mr = float(getattr(live_state, "magic_resist", 0.0) or 0.0)
+    if any(x in _SUP_COMPONENT_IDS for x in raw_list) and ap >= 30.0:
+        return "SUP"
+    if ap >= 75.0 and ap >= ad * 0.85:
+        return "AP"
+    if crit >= 0.25 or (ad >= 135.0 and ap < 50.0):
+        return "AD"
+    if hp >= 2100.0 and (armor >= 95.0 or mr >= 70.0) and ap < 60.0 and ad < 120.0:
+        return "TANK"
+    return ""
+
+
+# ---------------- LOL 官方唯一被动互斥装备组与流派归属工具 ----------------
+# 游戏内物理互斥（买了其中一件不能/严禁同时买同组另一件）
+_ITEM_EXCLUSION_GROUPS_DEF: Dict[str, Tuple[str, ...]] = {
+    "tear": ("3003", "3004", "3119"),                              # 女神泪三系（已归并叠满ID）
+    "spellblade": ("3078", "3508", "3100", "6662", "2510"),        # 耀光咒刃互斥组（三相/夺萃/巫妖/冰拳/黄昏与黎明，16.24 全5件硬互斥）
+    "armor_pen": ("3036", "3033", "6694", "3302", "3071"),         # 百分比物穿/削甲互斥组
+    "magic_pen": ("3135", "3137", "8010"),                         # 百分比法穿互斥组
+    "lifeline": ("3156", "3053", "6673", "3003"),                  # 救主灵刃护盾互斥组
+    "hydra": ("3074", "3748", "6698", "6631", "226668"),           # 提亚马特互斥组（含背包已有终极九头蛇反向互斥）
+    "immolate": ("3068", "6664", "223069"),                        # 献祭日炎互斥组（含背包已有虚空献祭反向互斥）
+    "deathcap": ("3089", "228002"),                                # 背包已有沃格勒特的巫师帽时互斥死亡之帽
+    "stasis": ("3157", "228002"),                                  # 背包已有沃格勒特的巫师帽时互斥中娅沙漏
+}
+
+_ITEM_TO_EXCLUSION_GROUPS: Dict[str, Tuple[str, ...]] = {}
+for _grp_name, _ids in _ITEM_EXCLUSION_GROUPS_DEF.items():
+    for _iid in _ids:
+        _ITEM_TO_EXCLUSION_GROUPS[_iid] = _ITEM_TO_EXCLUSION_GROUPS.get(_iid, ()) + (_grp_name,)
+
+# 团战强治疗/强吸血英雄集合（用于客观判定敌方是否属于高回复 heal 阵容，供实测克制聚合与重伤装针对）
+HIGH_HEAL_HERO_NAMES: Set[str] = {
+    "众星之子", "琴瑟仙女", "唤潮鲛姬", "星籁歌姬", "明烛", "魔法猫咪", "瓦洛兰之盾",
+    "暗裔剑魔", "祖安狂人", "猩红收割者", "诺克萨斯统领", "祖安怒兽", "不灭狂雷",
+    "诺克萨斯之手", "解脱者", "海兽祭司", "生化魔人", "影流之镰", "狂厄蔷薇",
+    "扭曲树精", "狂战士", "蛮族之王", "狂野女猎手", "灵罗娃娃",
+}
+
+
+def get_item_exclusion_groups(item_id: str | int) -> Tuple[str, ...]:
+    """返回装备所属的所有官方唯一被动互斥组名（空元组表示无互斥组）"""
+    nid = normalize_tear_item_id(item_id)
+    if not nid:
+        return ()
+    return _ITEM_TO_EXCLUSION_GROUPS.get(nid, ())
+
+
+def get_item_style_scores(
+    item_id: str | int,
+    item_categories: Optional[Dict[str, Sequence[str]]] = None,
+    item_prices: Optional[Dict[str, int]] = None,
+) -> Dict[str, float]:
+    """返回单件成装在 AP / AD / TANK / SUP 四档流派上的客观权重字典（供防止双流派缝合怪）"""
+    out: Dict[str, float] = {}
+    for k, v in _score_completed_item_style(str(item_id), item_categories=item_categories, item_prices=item_prices):
+        out[k] = out.get(k, 0.0) + float(v)
+    return out

@@ -16,14 +16,17 @@ from typing import Dict, List, Optional, Tuple
 from hex_score import (
     HEXSCORE_BASE,
     HEXSCORE_SLOPE,
+    HIGH_HEAL_HERO_NAMES,
     ItemHexScoreResult,
     TEAR_MERGED_DISPLAY_NAMES,
     calc_hex_score,
     calc_item_hex_score,
     calc_weighted_augment_hex_score,
     dedup_game_items_with_tear_merge,
+    get_item_exclusion_groups,
     get_merged_item_display_name,
     is_completed_item,
+    is_shop_purchasable_item,
     normalize_tear_item_id,
     wilson_lower_bound,
 )
@@ -40,8 +43,11 @@ PATCH_META_SEED_FILE = os.path.join(LOCAL_UPDATES_DIR, "patch_meta_seed.json.gz"
 
 
 def _parse_patch_tuple(p: str) -> Tuple[int, ...]:
-    parts = [x for x in str(p or "").strip().split(".") if x.isdigit()]
-    return tuple(int(x) for x in parts) if len(parts) >= 2 else (0, 0)
+    s = str(p or "").strip()
+    is_hi = 1 if s.endswith("@H") else 0
+    core = s[:-2] if is_hi else s
+    parts = [x for x in core.split(".") if x.isdigit()]
+    return (tuple(int(x) for x in parts) + (is_hi,)) if len(parts) >= 2 else (0, 0, is_hi)
 
 
 def export_patch_meta_seed(
@@ -69,6 +75,46 @@ def export_patch_meta_seed(
             str(aid): {str(si): [int(w), int(g)] for si, (w, g) in smap.items()}
             for aid, smap in amap.items()
         }
+    style_tot_ser = {
+        str(hid): {str(st): [int(v[0]), int(v[1])] for st, v in smap.items()}
+        for hid, smap in (pack.get("hero_style_tot") or {}).items()
+    }
+    style_aug_ser = {
+        str(hid): {
+            str(st): {str(aid): [int(v[0]), int(v[1])] for aid, v in amap.items()}
+            for st, amap in smap.items()
+        }
+        for hid, smap in (pack.get("hero_style_aug") or {}).items()
+    }
+    arch_pair_ser = {
+        str(ar): [[a1, a2, int(w), int(g)] for (a1, a2), (w, g) in pmap.items()]
+        for ar, pmap in (pack.get("arch_pair_agg") or {}).items()
+    }
+    matchup_ser = {
+        str(hid): {
+            str(aid): {str(tg): [int(v[0]), int(v[1])] for tg, v in tmap.items()}
+            for aid, tmap in amap.items()
+        }
+        for hid, amap in (pack.get("hero_matchup_aug") or {}).items()
+    }
+    style_item_ser = {
+        str(hid): {
+            str(st): {str(iid): [int(v[0]), int(v[1])] for iid, v in imap.items()}
+            for st, imap in smap.items()
+        }
+        for hid, smap in (pack.get("hero_style_items") or {}).items()
+    }
+    aug_item_ser = {
+        str(aid): {str(iid): [int(v[0]), int(v[1])] for iid, v in imap.items()}
+        for aid, imap in (pack.get("aug_items") or {}).items()
+    }
+    matchup_item_ser = {
+        str(hid): {
+            str(iid): {str(tg): [int(v[0]), int(v[1])] for tg, v in tmap.items()}
+            for iid, tmap in imap.items()
+        }
+        for hid, imap in (pack.get("hero_matchup_items") or {}).items()
+    }
     payload = {
         "patch": patch_lbl,
         "patch_games": patch_games,
@@ -80,6 +126,13 @@ def export_patch_meta_seed(
         },
         "hero_aug": hero_aug_ser,
         "pair_agg": pair_ser,
+        "hero_style_tot": style_tot_ser,
+        "hero_style_aug": style_aug_ser,
+        "arch_pair_agg": arch_pair_ser,
+        "hero_matchup_aug": matchup_ser,
+        "hero_style_items": style_item_ser,
+        "aug_items": aug_item_ser,
+        "hero_matchup_items": matchup_item_ser,
     }
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -113,6 +166,50 @@ def load_patch_meta_seed(seed_path: str = PATCH_META_SEED_FILE) -> Optional[dict
         for row in raw.get("pair_agg") or []:
             if isinstance(row, list) and len(row) == 4:
                 pair_agg[(str(row[0]), str(row[1]))] = (int(row[2]), int(row[3]))
+        hero_style_tot = {
+            str(hid): {str(st): (int(v[0]), int(v[1])) for st, v in smap.items()}
+            for hid, smap in (raw.get("hero_style_tot") or {}).items()
+        }
+        hero_style_aug = {
+            str(hid): {
+                str(st): {str(aid): (int(v[0]), int(v[1])) for aid, v in amap.items()}
+                for st, amap in smap.items()
+            }
+            for hid, smap in (raw.get("hero_style_aug") or {}).items()
+        }
+        arch_pair_agg = {}
+        for ar, rows in (raw.get("arch_pair_agg") or {}).items():
+            pmap = {}
+            for row in rows or []:
+                if isinstance(row, list) and len(row) == 4:
+                    pmap[(str(row[0]), str(row[1]))] = (int(row[2]), int(row[3]))
+            if pmap:
+                arch_pair_agg[str(ar)] = pmap
+        hero_matchup_aug = {
+            str(hid): {
+                str(aid): {str(tg): (int(v[0]), int(v[1])) for tg, v in tmap.items()}
+                for aid, tmap in amap.items()
+            }
+            for hid, amap in (raw.get("hero_matchup_aug") or {}).items()
+        }
+        hero_style_items = {
+            str(hid): {
+                str(st): {str(iid): (int(v[0]), int(v[1])) for iid, v in imap.items()}
+                for st, imap in smap.items()
+            }
+            for hid, smap in (raw.get("hero_style_items") or {}).items()
+        }
+        aug_items = {
+            str(aid): {str(iid): (int(v[0]), int(v[1])) for iid, v in imap.items()}
+            for aid, imap in (raw.get("aug_items") or {}).items()
+        }
+        hero_matchup_items = {
+            str(hid): {
+                str(iid): {str(tg): (int(v[0]), int(v[1])) for tg, v in tmap.items()}
+                for iid, tmap in imap.items()
+            }
+            for hid, imap in (raw.get("hero_matchup_items") or {}).items()
+        }
         return {
             "patch": str(raw.get("patch") or ""),
             "patch_games": int(raw.get("patch_games") or 0),
@@ -120,6 +217,13 @@ def load_patch_meta_seed(seed_path: str = PATCH_META_SEED_FILE) -> Optional[dict
             "hero_items": hero_items,
             "hero_aug": hero_aug,
             "pair_agg": pair_agg,
+            "hero_style_tot": hero_style_tot,
+            "hero_style_aug": hero_style_aug,
+            "arch_pair_agg": arch_pair_agg,
+            "hero_matchup_aug": hero_matchup_aug,
+            "hero_style_items": hero_style_items,
+            "aug_items": aug_items,
+            "hero_matchup_items": hero_matchup_items,
             "from_seed": True,
         }
     except Exception:
@@ -419,8 +523,30 @@ class HexDataStore:
         # 本地 SGP 对局增量聚合出的国服真实「英雄×海克斯×轮次」与双卡组合统计
         # hero_id -> {aug_name: {"total": (w, g), "slots": {1: (w,g), ...}, "hero_base_wr": float}}
         self.local_hero_aug_stats: Dict[str, Dict[str, dict]] = {}
+        # 公开去偏 Hero×Augment 先验表: hero_id -> {aug_name: {wins, games, hero_base_wr, hex_score, wilson_low, wilson_high, shrunk_lift, is_stat_anti_synergy, source}}
+        self.public_hero_aug_priors: Dict[str, Dict[str, dict]] = {}
+        # 官方 CommunityDragon RAW 解析出的英雄与海克斯物理元数据
+        self.public_hero_meta: Dict[str, dict] = {}
+        self.public_aug_meta: Dict[str, dict] = {}
         # (aug_name_a, aug_name_b) (有序) -> (wins, games)
         self.local_aug_pair_stats: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        # 扩展纯数据聚合表：流派基准、流派×海克斯、全服同流派加权海克斯基座、6类职业原型分桶双卡、实测敌方阵容克制
+        self.local_hero_style_tot: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        self.local_hero_style_aug: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        self.local_style_aug_global_stats: Dict[str, Dict[str, dict]] = {}
+        self.local_arch_pair_stats: Dict[str, Dict[Tuple[str, str], Tuple[int, int]]] = {}
+        self.local_hero_matchup_aug: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        # 动态出装纯数据聚合表：流派×成装、海克斯×成装、敌方阵容克制×成装、全服成装均胜
+        self.local_hero_style_items: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        self.local_aug_item_stats: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        self.local_hero_matchup_items: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        self.local_item_global_wr: Dict[str, Tuple[int, int]] = {}
+        # aug_name -> {"wins": int, "games": int, "weighted_base_wr": float, "slots": {1: (w,g), ...}}
+        self.local_aug_global_stats: Dict[str, dict] = {}
+        # 各轮次 (1..4) 全英雄系统基线胜率（纠正第4轮因输方临终多选导致的 ~-0.55% 系统偏移）
+        self.local_slot_base_wr: Dict[int, float] = {}
+        # 双卡组合全池基线胜率（用于扣除双卡表因高轮次偏低带来的整体基线漂移）
+        self.local_pair_base_wr: float = 0.50
         self.local_aug_agg_games: int = 0
         self.active_meta_patch: str = ""
         self.active_meta_games: int = 0
@@ -429,10 +555,12 @@ class HexDataStore:
         self.benchmarks: Dict[str, Dict[str, List[float]]] = {}
         self.item_names: Dict[str, str] = {}
         self.item_prices: Dict[str, int] = {}
+        self.item_categories: Dict[str, List[str]] = {}
         self.extra_augment_id_names: Dict[str, str] = {}
         self.presets: List[dict] = []
         self.game_version: str = ""
         self.last_sync_time: str = ""
+        self._backfill_done_keys: set = set()
 
         self._load_all()
 
@@ -596,6 +724,80 @@ class HexDataStore:
         # 7. 叠加本地版本增量更新与自定义热更新口子
         self._apply_local_overrides()
 
+        # 8. 加载官方公开元数据与去偏公开 Hero×Augment 先验表（全量冷启动基底）
+        self._load_public_priors()
+
+    def _load_public_priors(self) -> None:
+        """加载 data_updates/public_meta_cache.json 与 public_aug_prior.json（并兼容离线静态包兜底）。"""
+        try:
+            from public_data_sync import (
+                build_priors_from_local_insights,
+                load_public_aug_priors,
+                load_public_meta_cache,
+                normalize_public_prior_rows,
+            )
+        except Exception:
+            return
+        meta = load_public_meta_cache()
+        if isinstance(meta, dict):
+            # 仅兜底合并官方英雄 roles（国服 client_sync_override.json 已同步的优先保留；不再加载英文旧斗魂 0 命中海克斯字典）
+            for hid_k, hmeta in (meta.get("heroes") or {}).items():
+                sid = str(hid_k).strip()
+                if sid and sid not in self.public_hero_meta and isinstance(hmeta, dict):
+                    self.public_hero_meta[sid] = dict(hmeta)
+            self.public_aug_meta = {}
+
+        priors = load_public_aug_priors()
+        if priors:
+            self.public_hero_aug_priors = priors
+            return
+        # 若尚未单独同步外部先验文件，尝试从本地静态包提取可复用的 Hero×Augment 公开先验
+        fallback_rows = build_priors_from_local_insights(self.data_dir)
+        if fallback_rows:
+            self.public_hero_aug_priors = normalize_public_prior_rows(fallback_rows)
+
+    @staticmethod
+    def _build_style_aug_global_stats(
+        hero_style_aug: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]],
+        hero_style_tot: Dict[str, Dict[str, Tuple[int, int]]],
+    ) -> Dict[str, Dict[str, dict]]:
+        """将英雄×流派×海克斯表内存聚合为全服同流派去偏海克斯基座（搭配英雄同流派基准加权），用于 <15 场冷门组合同流派兜底。"""
+        acc: Dict[str, Dict[str, List[float]]] = {}
+        for hid, smap in (hero_style_aug or {}).items():
+            if not isinstance(smap, dict):
+                continue
+            ht_map = (hero_style_tot or {}).get(str(hid), {})
+            for st, amap in smap.items():
+                if not isinstance(amap, dict):
+                    continue
+                st_rec = ht_map.get(str(st))
+                bwr = (float(st_rec[0]) / float(st_rec[1])) if (st_rec and int(st_rec[1]) >= 20) else 0.50
+                st_dst = acc.setdefault(str(st), {})
+                for anm, wg in amap.items():
+                    w_i, g_i = int(wg[0]), int(wg[1])
+                    if g_i <= 0:
+                        continue
+                    cur = st_dst.get(anm)
+                    if cur is None:
+                        st_dst[anm] = [float(w_i), float(g_i), float(g_i) * bwr]
+                    else:
+                        cur[0] += float(w_i)
+                        cur[1] += float(g_i)
+                        cur[2] += float(g_i) * bwr
+        out: Dict[str, Dict[str, dict]] = {}
+        for st, amap in acc.items():
+            st_out: Dict[str, dict] = {}
+            for anm, (w_f, g_f, wb_f) in amap.items():
+                if g_f > 0:
+                    st_out[anm] = {
+                        "wins": int(round(w_f)),
+                        "games": int(round(g_f)),
+                        "weighted_base_wr": wb_f / g_f,
+                    }
+            if st_out:
+                out[st] = st_out
+        return out
+
     def _apply_override_payload(self, payload: dict) -> None:
         if not isinstance(payload, dict):
             return
@@ -614,6 +816,12 @@ class HexDataStore:
             title = str(ch.get("title") or "").strip()
             if not hid:
                 continue
+            ch_roles = [str(r).strip().lower() for r in (ch.get("roles") or []) if r]
+            if ch_roles:
+                cur_m = dict(self.public_hero_meta.get(hid) or {})
+                cur_m["id"] = hid
+                cur_m["roles"] = ch_roles
+                self.public_hero_meta[hid] = cur_m
             if hid in self.heroes_by_id:
                 hero = self.heroes_by_id[hid]
                 if "games" in ch or "wins" in ch:
@@ -658,6 +866,18 @@ class HexDataStore:
             snm = str(iname).strip()
             if sid and snm:
                 self.item_names[sid] = snm
+        for iid, pr_v in (payload.get("item_prices") or {}).items():
+            sid = str(iid).strip()
+            try:
+                pv = int(pr_v or 0)
+                if sid and pv > 0:
+                    self.item_prices[sid] = pv
+            except Exception:
+                pass
+        for iid, cats_v in (payload.get("item_categories") or {}).items():
+            sid = str(iid).strip()
+            if sid and isinstance(cats_v, list) and cats_v:
+                self.item_categories[sid] = [str(x) for x in cats_v if x]
 
         aug_rarities = payload.get("augment_rarities") or {}
         for aid, aname in (payload.get("augments") or {}).items():
@@ -703,6 +923,7 @@ class HexDataStore:
         self.benchmarks.clear()
         self.item_names.clear()
         self.extra_augment_id_names.clear()
+        self.local_aug_global_stats.clear()
         self.presets.clear()
         self._load_all()
 
@@ -729,10 +950,22 @@ class HexDataStore:
                 continue
             total_games += h_games
             hero_base = h_wins / float(h_games)
-            # 仅统计成装，并记录 (保守胜率, 场次) 用于加权中位数基准
+            # 仅统计商店可购常规成装（剔除金铲铲/22xxxx合体特装/0金币消耗品，先按规范ID合并避免双ID分裂）
+            merged_imap: Dict[str, List[int]] = {}
+            for raw_iid, (w, n) in imap.items():
+                nid = normalize_tear_item_id(raw_iid)
+                if not nid or not is_shop_purchasable_item(raw_iid, item_prices=self.item_prices):
+                    continue
+                if not is_completed_item(nid, item_prices=self.item_prices, item_categories=self.item_categories):
+                    continue
+                acc_i = merged_imap.get(nid)
+                if acc_i is None:
+                    merged_imap[nid] = [int(w), int(n)]
+                else:
+                    acc_i[0] += int(w)
+                    acc_i[1] += int(n)
             completed_entries = [
-                (iid, w, n) for iid, (w, n) in imap.items()
-                if n >= 3 and is_completed_item(iid, item_prices=self.item_prices)
+                (iid, w, n) for iid, (w, n) in merged_imap.items() if n >= 3
             ]
             peer_weighted = [
                 (wilson_lower_bound(w, n), float(n))
@@ -779,6 +1012,7 @@ class HexDataStore:
         hero_aug_out: Dict[str, Dict[str, dict]] = {}
         # aug_name -> [(wins_c, games_c, hero_base_wr_c), ...] 用于按实际搭配场次加权求全服海克斯排行
         global_aug_records: Dict[str, List[Tuple[int, int, float]]] = {}
+        global_aug_slots: Dict[str, Dict[int, List[int]]] = {}
 
         for hid, aug_map in hero_aug_raw.items():
             hero = self.heroes_by_id.get(hid)
@@ -798,18 +1032,44 @@ class HexDataStore:
                     "hero_base_wr": h_base_wr,
                 }
                 global_aug_records.setdefault(aname, []).append((tot_w, tot_g, h_base_wr))
+                g_sl = global_aug_slots.setdefault(aname, {})
+                for sl_k, (sw, sg) in slot_map.items():
+                    sl_i = int(sl_k)
+                    acc = g_sl.get(sl_i)
+                    if acc is None:
+                        g_sl[sl_i] = [int(sw), int(sg)]
+                    else:
+                        acc[0] += int(sw)
+                        acc[1] += int(sg)
             if h_dict:
                 hero_aug_out[hid] = h_dict
 
-        # 反哺全局海克斯样本与 Wilson95 HexScore（全库满 15 万局后全面启用三档冷门拦截，此前仅对 >=837 场卡生效防冷启动误杀）
-        pool_mature = agg_games_cnt >= 150_000
+        # 反哺全局海克斯样本与 Wilson95 HexScore（全库 >=1000 局即统一口径同步当前池真实场次，杜绝冷门卡残留旧桶或 0 场绕过门槛）
+        sync_all_augs = agg_games_cnt >= 1000
+        global_aug_stats_out: Dict[str, dict] = {}
+        slot_tot_w: Dict[int, int] = {}
+        slot_tot_g: Dict[int, int] = {}
+        seen_aug_names = set()
         for aname, recs in global_aug_records.items():
+            seen_aug_names.add(aname)
+            tot_w = sum(r[0] for r in recs)
+            tot_g = sum(r[1] for r in recs)
+            w_base = (sum(r[1] * r[2] for r in recs) / float(tot_g)) if tot_g > 0 else 0.50
+            sl_dict = {k: (v[0], v[1]) for k, v in global_aug_slots.get(aname, {}).items()}
+            for sl_k, (sw_i, sg_i) in sl_dict.items():
+                slot_tot_w[sl_k] = slot_tot_w.get(sl_k, 0) + sw_i
+                slot_tot_g[sl_k] = slot_tot_g.get(sl_k, 0) + sg_i
+            if tot_g > 0:
+                global_aug_stats_out[aname] = {
+                    "wins": int(tot_w),
+                    "games": int(tot_g),
+                    "weighted_base_wr": float(w_base),
+                    "slots": sl_dict,
+                }
             info = self.augments_by_name.get(aname)
             if not info:
                 continue
-            tot_w = sum(r[0] for r in recs)
-            tot_g = sum(r[1] for r in recs)
-            if tot_g >= SAMPLE_MIN_RECOMMEND or pool_mature:
+            if tot_g >= SAMPLE_MIN_RECOMMEND or sync_all_augs:
                 hs_val, w_low, _lift, _n = calc_weighted_augment_hex_score(recs)
                 s_tier, can_rec, hi_conf = classify_sample_tier(tot_g)
                 info.games = tot_g
@@ -819,8 +1079,20 @@ class HexDataStore:
                 info.sample_tier = s_tier
                 info.can_recommend = can_rec
                 info.is_high_conf = hi_conf
+        if sync_all_augs:
+            for aname, info in self.augments_by_name.items():
+                if aname not in seen_aug_names:
+                    s_tier, can_rec, hi_conf = classify_sample_tier(0)
+                    info.games = 0
+                    info.wins = 0
+                    info.wilson_wr_low = 0.0
+                    info.sample_tier = s_tier
+                    info.can_recommend = can_rec
+                    info.is_high_conf = hi_conf
 
         pair_out: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        pair_sum_w = 0
+        pair_sum_g = 0
         for (a1, a2), (pw, pg) in pair_raw.items():
             n1 = self.get_augment_name_by_id(a1)
             n2 = self.get_augment_name_by_id(a2)
@@ -832,18 +1104,173 @@ class HexDataStore:
                 pair_out[pk] = (pw, pg)
             else:
                 pair_out[pk] = (prev[0] + pw, prev[1] + pg)
+            pair_sum_w += int(pw)
+            pair_sum_g += int(pg)
 
         self.local_hero_aug_stats = hero_aug_out
         self.local_aug_pair_stats = pair_out
+        self.local_aug_global_stats = global_aug_stats_out
+        self.local_slot_base_wr = {
+            k: (slot_tot_w[k] / float(slot_tot_g[k])) for k in slot_tot_g if slot_tot_g[k] >= 200
+        }
+        self.local_pair_base_wr = (pair_sum_w / float(pair_sum_g)) if pair_sum_g >= 500 else 0.50
+
+        # 4) 扩展纯数据聚合表转换（aug_id -> aug_name 供选牌引擎 O(1) 读取）
+        self.local_hero_style_tot = {
+            str(hid): {str(st): (int(v[0]), int(v[1])) for st, v in smap.items()}
+            for hid, smap in (pack.get("hero_style_tot") or {}).items()
+        }
+        style_aug_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, smap in (pack.get("hero_style_aug") or {}).items():
+            for st, amap in smap.items():
+                for aid, (w, g) in amap.items():
+                    anm = self.get_augment_name_by_id(aid)
+                    if not anm or anm.startswith("海克斯#"):
+                        continue
+                    prev = style_aug_out.setdefault(str(hid), {}).setdefault(str(st), {}).get(anm)
+                    style_aug_out[str(hid)][str(st)][anm] = (int(w), int(g)) if prev is None else (prev[0] + int(w), prev[1] + int(g))
+        self.local_hero_style_aug = style_aug_out
+        self.local_style_aug_global_stats = self._build_style_aug_global_stats(
+            style_aug_out, self.local_hero_style_tot
+        )
+
+        arch_pair_out: Dict[str, Dict[Tuple[str, str], Tuple[int, int]]] = {}
+        for ar, pmap in (pack.get("arch_pair_agg") or {}).items():
+            dst = arch_pair_out.setdefault(str(ar), {})
+            for (a1, a2), (pw, pg) in pmap.items():
+                n1 = self.get_augment_name_by_id(a1)
+                n2 = self.get_augment_name_by_id(a2)
+                if not n1 or not n2 or n1.startswith("海克斯#") or n2.startswith("海克斯#") or n1 == n2:
+                    continue
+                pk = (n1, n2) if n1 < n2 else (n2, n1)
+                prev = dst.get(pk)
+                dst[pk] = (int(pw), int(pg)) if prev is None else (prev[0] + int(pw), prev[1] + int(pg))
+        self.local_arch_pair_stats = arch_pair_out
+
+        matchup_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, amap in (pack.get("hero_matchup_aug") or {}).items():
+            for aid, tmap in amap.items():
+                anm = self.get_augment_name_by_id(aid)
+                if not anm or anm.startswith("海克斯#"):
+                    continue
+                dst_m = matchup_out.setdefault(str(hid), {}).setdefault(anm, {})
+                for tg, (mw, mg) in tmap.items():
+                    prev = dst_m.get(str(tg))
+                    dst_m[str(tg)] = (int(mw), int(mg)) if prev is None else (prev[0] + int(mw), prev[1] + int(mg))
+        self.local_hero_matchup_aug = matchup_out
+
+        # 5) 动态出装纯数据聚合表转换（aug_id -> aug_name，item_id 女神泪归一化）
+        item_glob_acc: Dict[str, List[int]] = {}
+        for hid, imap in (pack.get("hero_items") or {}).items():
+            for iid, (iw, ig) in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                acc = item_glob_acc.get(nid)
+                if acc is None:
+                    item_glob_acc[nid] = [int(iw), int(ig)]
+                else:
+                    acc[0] += int(iw)
+                    acc[1] += int(ig)
+        self.local_item_global_wr = {k: (v[0], v[1]) for k, v in item_glob_acc.items() if v[1] > 0}
+
+        style_items_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, smap in (pack.get("hero_style_items") or {}).items():
+            for st, imap in smap.items():
+                dst_si = style_items_out.setdefault(str(hid), {}).setdefault(str(st), {})
+                for iid, (iw, ig) in imap.items():
+                    nid = normalize_tear_item_id(iid)
+                    if not nid:
+                        continue
+                    prev = dst_si.get(nid)
+                    dst_si[nid] = (int(iw), int(ig)) if prev is None else (prev[0] + int(iw), prev[1] + int(ig))
+        self.local_hero_style_items = style_items_out
+
+        aug_items_out: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        for aid, imap in (pack.get("aug_items") or {}).items():
+            anm = self.get_augment_name_by_id(aid)
+            if not anm or anm.startswith("海克斯#"):
+                continue
+            dst_ai = aug_items_out.setdefault(anm, {})
+            for iid, (iw, ig) in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                prev = dst_ai.get(nid)
+                dst_ai[nid] = (int(iw), int(ig)) if prev is None else (prev[0] + int(iw), prev[1] + int(ig))
+        self.local_aug_item_stats = aug_items_out
+
+        mu_items_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, imap in (pack.get("hero_matchup_items") or {}).items():
+            for iid, tmap in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                dst_mi = mu_items_out.setdefault(str(hid), {}).setdefault(nid, {})
+                for tg, (mw, mg) in tmap.items():
+                    prev = dst_mi.get(str(tg))
+                    dst_mi[str(tg)] = (int(mw), int(mg)) if prev is None else (prev[0] + int(mw), prev[1] + int(mg))
+        self.local_hero_matchup_items = mu_items_out
         return agg_games_cnt
+
+    def build_cache_meta_context(self) -> Tuple[Dict[str, str], Dict[str, Tuple[bool, float, float]]]:
+        """构建 173 英雄统一 6 大原型映射与阵容伤害/坦克属性映射，供 cache_store 扩展聚合零侵入复用。"""
+        from synergy_rules import build_hero_traits, is_hero_tank
+
+        arch_map: Dict[str, str] = {}
+        comp_map: Dict[str, Tuple[bool, float, float]] = {}
+        valid_roles = {"tank", "mage", "marksman", "fighter", "assassin", "support"}
+        for hid, hero in self.heroes_by_id.items():
+            hmeta = self.public_hero_meta.get(hid)
+            arch = ""
+            if isinstance(hmeta, dict):
+                roles = [str(r).strip().lower() for r in (hmeta.get("roles") or [])]
+                if roles and roles[0] in valid_roles:
+                    arch = roles[0]
+            if not arch:
+                tr = build_hero_traits(hero)
+                if tr.get("heal_shield", 0.0) >= 0.65 and tr.get("hp_tank", 0.0) < 0.70:
+                    arch = "support"
+                elif tr.get("hp_tank", 0.0) >= 0.75:
+                    arch = "tank"
+                elif max(tr.get("on_hit", 0.0), tr.get("crit", 0.0)) >= 0.70 and tr.get("ranged", 0.0) >= 0.60:
+                    arch = "marksman"
+                elif tr.get("ad_caster", 0.0) >= 0.70 and tr.get("ranged", 0.0) <= 0.35 and tr.get("hp_tank", 0.0) < 0.55:
+                    arch = "assassin"
+                elif max(tr.get("ap_burst", 0.0), tr.get("ap_dot", 0.0)) >= 0.65:
+                    arch = "mage"
+                else:
+                    arch = "fighter"
+            arch_map[hid] = arch
+            comp_map[hid] = (
+                bool(is_hero_tank(hero, hmeta)),
+                float(hero.phys_ratio),
+                float(hero.magic_ratio),
+                bool(hero.name in HIGH_HEAL_HERO_NAMES),
+            )
+        return arch_map, comp_map
+
+    def sync_cache_meta_context(self, cache_db) -> None:
+        if not cache_db or not hasattr(cache_db, "set_meta_context"):
+            return
+        try:
+            arch_map, comp_map = self.build_cache_meta_context()
+            cache_db.set_meta_context(
+                item_categories=self.item_categories,
+                item_prices=self.item_prices,
+                hero_arch_map=arch_map,
+                hero_comp_map=comp_map,
+            )
+        except Exception:
+            pass
 
     def refresh_local_meta_rankings(self, cache_db, region: str = "HN1") -> dict:
         """
-        三合一版本感知实时聚合加载（选英雄 + 推荐成装 + 选海克斯）：
-        - 优先读取当前国服补丁主版本号 (如 16.24) 的纯净分桶统计，未来大更自动开新桶不混老补丁；
+        三合一版本感知实时聚合加载（选英雄 + 推荐成装 + 选海克斯 + 扩展流派/原型双卡/敌方克制）：
+        - 优先读取当前国服补丁主版本号 (如 16.24@H) 的纯净分桶统计，未来大更自动开新桶不混老补丁；
         - 选英雄：某英雄在当前补丁本地实采达标 >=837 场时自动切换为本机艾欧尼亚实时胜率/选率/HexScore；
           未满 837 场的老英雄平滑沿用静态先验，新英雄只要有场次即标低样本展示；
-        - 成装 65/35 与海克斯（英雄×轮次×双卡）同步切至当前补丁桶。
+        - 成装 65/35、海克斯（英雄×轮次×双卡）及扩展流派/原型双卡/敌方克制表同步切至当前补丁桶。
         """
         if not cache_db:
             pack = load_patch_meta_seed()
@@ -852,8 +1279,18 @@ class HexDataStore:
         else:
             reg = (region or "HN1").upper()
             try:
-                cache_db.backfill_hero_item_agg_streaming(reg, item_prices=self.item_prices, batch_size=300)
-                cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
+                self.sync_cache_meta_context(cache_db)
+                bf_key = (str(getattr(cache_db, "db_path", "")), reg)
+                # 仅在进程生命周期对该库首次启动预热时执行一次历史详单回填；
+                # 采集旁路与详单入库均已实时同步写聚合表，运行时每 2 分钟热刷新榜单跳过回填，杜绝长读快照卡死 WAL
+                if bf_key not in self._backfill_done_keys:
+                    cache_db.backfill_hero_item_agg_streaming(reg, item_prices=self.item_prices, batch_size=300)
+                    cache_db.backfill_hero_aug_agg_streaming(reg, batch_size=300)
+                    if hasattr(cache_db, "backfill_patch_ext_meta_streaming"):
+                        cache_db.backfill_patch_ext_meta_streaming(reg, batch_size=300)
+                    if hasattr(cache_db, "backfill_patch_item_ext_streaming"):
+                        cache_db.backfill_patch_item_ext_streaming(reg, batch_size=300)
+                    self._backfill_done_keys.add(bf_key)
                 pack = cache_db.load_patch_meta_stats(reg, target_patch=self.game_version, min_patch_games=500)
             except Exception:
                 pack = {"patch": "", "patch_games": 0, "hero_tot": {}, "hero_items": {}, "hero_aug": {}, "pair_agg": {}}
@@ -891,7 +1328,10 @@ class HexDataStore:
         tot_hero_picks = sum(v[1] for v in hero_tot.values())
         denom_games = max(1, patch_games, tot_hero_picks // 10)
         live_heroes_cnt = 0
-        src_tag = f"{patch_lbl} 实采" if patch_lbl else "本地实采"
+        if patch_lbl.endswith("@H"):
+            src_tag = f"{patch_lbl[:-2]} 中高分"
+        else:
+            src_tag = f"{patch_lbl} 实采" if patch_lbl else "本地实采"
         for hid, (hw, hg) in hero_tot.items():
             hero = self.heroes_by_id.get(str(hid))
             if not hero or hg <= 0:
@@ -917,15 +1357,27 @@ class HexDataStore:
                     live_heroes_cnt += 1
         self.live_heroes_count = live_heroes_cnt
 
-        # 2) 成装 65/35 HexScore 排行
+        # 2) 成装 65/35 HexScore 排行（严格屏蔽不可购金铲铲/22xxxx合体特装/消耗品，并归并 12xxxx 变体）
         item_out: Dict[str, List[ItemHexScoreResult]] = {}
         for hid, imap in hero_items.items():
             h_wins, h_games = hero_tot.get(hid, (0, 0))
             if h_games <= 0:
                 continue
+            merged_imap2: Dict[str, List[int]] = {}
+            for raw_iid, (w, n) in imap.items():
+                nid = normalize_tear_item_id(raw_iid)
+                if not nid or not is_shop_purchasable_item(raw_iid, item_prices=self.item_prices):
+                    continue
+                if not is_completed_item(nid, item_prices=self.item_prices, item_categories=self.item_categories):
+                    continue
+                acc_i = merged_imap2.get(nid)
+                if acc_i is None:
+                    merged_imap2[nid] = [int(w), int(n)]
+                else:
+                    acc_i[0] += int(w)
+                    acc_i[1] += int(n)
             completed_entries = [
-                (iid, w, n) for iid, (w, n) in imap.items()
-                if n >= 3 and is_completed_item(iid, item_prices=self.item_prices)
+                (iid, w, n) for iid, (w, n) in merged_imap2.items() if n >= 3
             ]
             peer_weighted = [
                 (wilson_lower_bound(w, n), float(n))
@@ -949,6 +1401,7 @@ class HexDataStore:
         # 3) 海克斯（英雄×轮次×双卡）胜率反哺
         hero_aug_out: Dict[str, Dict[str, dict]] = {}
         global_aug_records: Dict[str, List[Tuple[int, int, float]]] = {}
+        global_aug_slots: Dict[str, Dict[int, List[int]]] = {}
         for hid, aug_map in hero_aug_raw.items():
             hero = self.heroes_by_id.get(hid)
             h_base_wr = float(hero.win_rate) if hero else 0.50
@@ -963,20 +1416,46 @@ class HexDataStore:
                     continue
                 h_dict[aname] = {"total": (tot_w, tot_g), "slots": dict(slot_map), "hero_base_wr": h_base_wr}
                 global_aug_records.setdefault(aname, []).append((tot_w, tot_g, h_base_wr))
+                g_sl = global_aug_slots.setdefault(aname, {})
+                for sl_k, (sw, sg) in slot_map.items():
+                    sl_i = int(sl_k)
+                    acc = g_sl.get(sl_i)
+                    if acc is None:
+                        g_sl[sl_i] = [int(sw), int(sg)]
+                    else:
+                        acc[0] += int(sw)
+                        acc[1] += int(sg)
             if h_dict:
                 hero_aug_out[hid] = h_dict
 
-        pool_mature = patch_games >= 150_000
+        sync_all_augs = patch_games >= 1000
         augs_qualified = 0
+        global_aug_stats_out: Dict[str, dict] = {}
+        slot_tot_w: Dict[int, int] = {}
+        slot_tot_g: Dict[int, int] = {}
+        seen_aug_names = set()
         for aname, recs in global_aug_records.items():
+            seen_aug_names.add(aname)
+            tot_w = sum(r[0] for r in recs)
+            tot_g = sum(r[1] for r in recs)
+            w_base = (sum(r[1] * r[2] for r in recs) / float(tot_g)) if tot_g > 0 else 0.50
+            sl_dict = {k: (v[0], v[1]) for k, v in global_aug_slots.get(aname, {}).items()}
+            for sl_k, (sw_i, sg_i) in sl_dict.items():
+                slot_tot_w[sl_k] = slot_tot_w.get(sl_k, 0) + sw_i
+                slot_tot_g[sl_k] = slot_tot_g.get(sl_k, 0) + sg_i
+            if tot_g > 0:
+                global_aug_stats_out[aname] = {
+                    "wins": int(tot_w),
+                    "games": int(tot_g),
+                    "weighted_base_wr": float(w_base),
+                    "slots": sl_dict,
+                }
             info = self.augments_by_name.get(aname)
             if not info:
                 continue
-            tot_w = sum(r[0] for r in recs)
-            tot_g = sum(r[1] for r in recs)
             if tot_g >= SAMPLE_MIN_RECOMMEND:
                 augs_qualified += 1
-            if tot_g >= SAMPLE_MIN_RECOMMEND or pool_mature:
+            if tot_g >= SAMPLE_MIN_RECOMMEND or sync_all_augs:
                 hs_val, w_low, _lift, _n = calc_weighted_augment_hex_score(recs)
                 s_tier, can_rec, hi_conf = classify_sample_tier(tot_g)
                 info.games = tot_g
@@ -986,8 +1465,20 @@ class HexDataStore:
                 info.sample_tier = s_tier
                 info.can_recommend = can_rec
                 info.is_high_conf = hi_conf
+        if sync_all_augs:
+            for aname, info in self.augments_by_name.items():
+                if aname not in seen_aug_names:
+                    s_tier, can_rec, hi_conf = classify_sample_tier(0)
+                    info.games = 0
+                    info.wins = 0
+                    info.wilson_wr_low = 0.0
+                    info.sample_tier = s_tier
+                    info.can_recommend = can_rec
+                    info.is_high_conf = hi_conf
 
         pair_out: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        pair_sum_w = 0
+        pair_sum_g = 0
         for (a1, a2), (pw, pg) in pair_raw.items():
             n1 = self.get_augment_name_by_id(a1)
             n2 = self.get_augment_name_by_id(a2)
@@ -996,9 +1487,113 @@ class HexDataStore:
             pk = (n1, n2) if n1 < n2 else (n2, n1)
             prev = pair_out.get(pk)
             pair_out[pk] = (pw, pg) if prev is None else (prev[0] + pw, prev[1] + pg)
+            pair_sum_w += int(pw)
+            pair_sum_g += int(pg)
 
         self.local_hero_aug_stats = hero_aug_out
         self.local_aug_pair_stats = pair_out
+        self.local_aug_global_stats = global_aug_stats_out
+        self.local_slot_base_wr = {
+            k: (slot_tot_w[k] / float(slot_tot_g[k])) for k in slot_tot_g if slot_tot_g[k] >= 200
+        }
+        self.local_pair_base_wr = (pair_sum_w / float(pair_sum_g)) if pair_sum_g >= 500 else 0.50
+
+        # 4) 扩展纯数据聚合表转换（aug_id -> aug_name 供选牌引擎 O(1) 读取）
+        self.local_hero_style_tot = {
+            str(hid): {str(st): (int(v[0]), int(v[1])) for st, v in smap.items()}
+            for hid, smap in (pack.get("hero_style_tot") or {}).items()
+        }
+        style_aug_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, smap in (pack.get("hero_style_aug") or {}).items():
+            for st, amap in smap.items():
+                for aid, (w, g) in amap.items():
+                    anm = self.get_augment_name_by_id(aid)
+                    if not anm or anm.startswith("海克斯#"):
+                        continue
+                    prev = style_aug_out.setdefault(str(hid), {}).setdefault(str(st), {}).get(anm)
+                    style_aug_out[str(hid)][str(st)][anm] = (int(w), int(g)) if prev is None else (prev[0] + int(w), prev[1] + int(g))
+        self.local_hero_style_aug = style_aug_out
+        self.local_style_aug_global_stats = self._build_style_aug_global_stats(
+            style_aug_out, self.local_hero_style_tot
+        )
+
+        arch_pair_out: Dict[str, Dict[Tuple[str, str], Tuple[int, int]]] = {}
+        for ar, pmap in (pack.get("arch_pair_agg") or {}).items():
+            dst = arch_pair_out.setdefault(str(ar), {})
+            for (a1, a2), (pw, pg) in pmap.items():
+                n1 = self.get_augment_name_by_id(a1)
+                n2 = self.get_augment_name_by_id(a2)
+                if not n1 or not n2 or n1.startswith("海克斯#") or n2.startswith("海克斯#") or n1 == n2:
+                    continue
+                pk = (n1, n2) if n1 < n2 else (n2, n1)
+                prev = dst.get(pk)
+                dst[pk] = (int(pw), int(pg)) if prev is None else (prev[0] + int(pw), prev[1] + int(pg))
+        self.local_arch_pair_stats = arch_pair_out
+
+        matchup_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, amap in (pack.get("hero_matchup_aug") or {}).items():
+            for aid, tmap in amap.items():
+                anm = self.get_augment_name_by_id(aid)
+                if not anm or anm.startswith("海克斯#"):
+                    continue
+                dst_m = matchup_out.setdefault(str(hid), {}).setdefault(anm, {})
+                for tg, (mw, mg) in tmap.items():
+                    prev = dst_m.get(str(tg))
+                    dst_m[str(tg)] = (int(mw), int(mg)) if prev is None else (prev[0] + int(mw), prev[1] + int(mg))
+        self.local_hero_matchup_aug = matchup_out
+
+        # 5) 动态出装纯数据聚合表转换（aug_id -> aug_name，item_id 女神泪归一化）
+        item_glob_acc: Dict[str, List[int]] = {}
+        for hid, imap in (pack.get("hero_items") or {}).items():
+            for iid, (iw, ig) in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                acc = item_glob_acc.get(nid)
+                if acc is None:
+                    item_glob_acc[nid] = [int(iw), int(ig)]
+                else:
+                    acc[0] += int(iw)
+                    acc[1] += int(ig)
+        self.local_item_global_wr = {k: (v[0], v[1]) for k, v in item_glob_acc.items() if v[1] > 0}
+
+        style_items_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, smap in (pack.get("hero_style_items") or {}).items():
+            for st, imap in smap.items():
+                dst_si = style_items_out.setdefault(str(hid), {}).setdefault(str(st), {})
+                for iid, (iw, ig) in imap.items():
+                    nid = normalize_tear_item_id(iid)
+                    if not nid:
+                        continue
+                    prev = dst_si.get(nid)
+                    dst_si[nid] = (int(iw), int(ig)) if prev is None else (prev[0] + int(iw), prev[1] + int(ig))
+        self.local_hero_style_items = style_items_out
+
+        aug_items_out: Dict[str, Dict[str, Tuple[int, int]]] = {}
+        for aid, imap in (pack.get("aug_items") or {}).items():
+            anm = self.get_augment_name_by_id(aid)
+            if not anm or anm.startswith("海克斯#"):
+                continue
+            dst_ai = aug_items_out.setdefault(anm, {})
+            for iid, (iw, ig) in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                prev = dst_ai.get(nid)
+                dst_ai[nid] = (int(iw), int(ig)) if prev is None else (prev[0] + int(iw), prev[1] + int(ig))
+        self.local_aug_item_stats = aug_items_out
+
+        mu_items_out: Dict[str, Dict[str, Dict[str, Tuple[int, int]]]] = {}
+        for hid, imap in (pack.get("hero_matchup_items") or {}).items():
+            for iid, tmap in imap.items():
+                nid = normalize_tear_item_id(iid)
+                if not nid:
+                    continue
+                dst_mi = mu_items_out.setdefault(str(hid), {}).setdefault(nid, {})
+                for tg, (mw, mg) in tmap.items():
+                    prev = dst_mi.get(str(tg))
+                    dst_mi[str(tg)] = (int(mw), int(mg)) if prev is None else (prev[0] + int(mw), prev[1] + int(mg))
+        self.local_hero_matchup_items = mu_items_out
         return {
             "patch": patch_lbl,
             "patch_games": patch_games,
@@ -1015,12 +1610,29 @@ class HexDataStore:
         """
         hid = str(hero_id or "").strip()
         local_list = self.local_hero_item_stats.get(hid) or []
-        qualified = [r for r in local_list if r.can_recommend]
+        qualified = [
+            r for r in local_list
+            if r.can_recommend
+            and is_shop_purchasable_item(r.item_id, item_prices=self.item_prices)
+            and is_completed_item(r.item_id, item_prices=self.item_prices, item_categories=self.item_categories)
+        ]
         if len(qualified) >= 2:
-            return [
-                (r.item_id, r.display_name, f"HexScore {r.hex_score:.0f}")
-                for r in qualified[:limit]
-            ]
+            out_q: List[Tuple[str, str, str]] = []
+            used_grps = set()
+            used_nms = set()
+            for r in qualified:
+                if r.display_name in used_nms:
+                    continue
+                grps = get_item_exclusion_groups(r.item_id)
+                if grps and any(g in used_grps for g in grps):
+                    continue
+                out_q.append((r.item_id, r.display_name, f"HexScore {r.hex_score:.0f}"))
+                used_nms.add(r.display_name)
+                used_grps.update(grps)
+                if len(out_q) >= limit:
+                    break
+            if len(out_q) >= 2:
+                return out_q
         hero = self.heroes_by_id.get(hid)
         if not hero:
             return []
@@ -1045,7 +1657,7 @@ class HexDataStore:
                 raw_ver = lcu.get_json("/lol-patch/v1/game-version")
                 cur_ver = str(raw_ver).strip() if isinstance(raw_ver, str) else ""
                 age_sec = datetime.now().timestamp() - os.path.getmtime(out_path)
-                if cur_ver and cur_ver == self.game_version and 0 <= age_sec < 24 * 3600:
+                if cur_ver and cur_ver == self.game_version and 0 <= age_sec < 24 * 3600 and self.item_categories:
                     return False, ""
             except Exception:
                 pass

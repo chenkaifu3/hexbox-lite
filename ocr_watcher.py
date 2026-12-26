@@ -52,10 +52,23 @@ NORM_CARD_RECTS_4_COMPACT_16_9: List[Tuple[float, float, float, float]] = [
 ]
 
 _CLEAN_RE = re.compile(r"[\s·•:：!！?？\-—_,.，。'\"“”‘’()（）\[\]]+")
+_PUNCT_UNIFY_TRANS = str.maketrans({
+    ":": "：",
+    "!": "！",
+    "?": "？",
+    ",": "，",
+    "(": "（",
+    ")": "）",
+})
 
 
 def _clean_text(s: str) -> str:
     return _CLEAN_RE.sub("", s).lower()
+
+
+def _norm_exact_text(s: str) -> str:
+    """保留构词标点（如 邦！ / ？？？），仅去空白并统一半角标点，供精确词典匹配优先命中。"""
+    return re.sub(r"\s+", "", str(s or "")).translate(_PUNCT_UNIFY_TRANS).lower()
 
 
 @dataclass
@@ -100,19 +113,28 @@ class LocalAugmentOcr:
         )
         self.input_name = self.session.get_inputs()[0].name
 
-        # 预构建清洗后的海克斯检索表: clean_alias -> canonical_name
+        # 预构建清洗后的海克斯检索表: raw_exact(保标点优先) + clean_exact(去标点)
+        self._raw_exact: dict[str, str] = {}
         self._clean_exact: dict[str, str] = {}
         self._candidates: List[Tuple[str, str]] = []
         self.refresh_vocab()
 
     def refresh_vocab(self) -> None:
         """热刷新 OCR 封闭海克斯词表（同步游戏版本更新新海克斯后即时生效）"""
+        raw_exact: dict[str, str] = {}
         exact: dict[str, str] = {}
         for alias, canonical in self.store.augment_aliases.items():
+            rk = _norm_exact_text(alias)
+            if rk:
+                raw_exact[rk] = canonical
             ck = _clean_text(alias)
             if ck:
                 exact[ck] = canonical
+        # 正式卡名优先级高于别名，确保 邦！ / ？？？ / 罪恶快感 等原名 100% 精准自匹配
         for canonical in self.store.augments_by_name:
+            rk = _norm_exact_text(canonical)
+            if rk:
+                raw_exact[rk] = canonical
             ck = _clean_text(canonical)
             if ck:
                 exact[ck] = canonical
@@ -122,6 +144,7 @@ class LocalAugmentOcr:
                     stripped = _clean_text(canonical[len(prefix):])
                     if len(stripped) >= 2 and stripped not in exact:
                         exact[stripped] = canonical
+        self._raw_exact = raw_exact
         self._clean_exact = exact
         self._candidates = [
             (_clean_text(name), name) for name in self.store.augments_by_name
@@ -178,7 +201,13 @@ class LocalAugmentOcr:
         return results
 
     def match_augment_name(self, raw_text: str) -> Tuple[Optional[str], float]:
-        """将 OCR 原始输出文本纠偏匹配到 234 个标准海克斯名"""
+        """将 OCR 原始输出文本纠偏匹配到标准海克斯名（先保标点精确命中 邦！/？？？，再走去标点与模糊纠偏）"""
+        rk = _norm_exact_text(raw_text)
+        if not rk:
+            return None, 0.0
+        if rk in self._raw_exact:
+            return self._raw_exact[rk], 1.0
+
         cleaned = _clean_text(raw_text)
         if not cleaned or len(cleaned) < 2:
             return None, 0.0

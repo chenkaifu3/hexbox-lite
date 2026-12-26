@@ -876,33 +876,399 @@ def run_tests() -> None:
         f"1/k混合加权={sc_mix.mmr} | 撞车防误判OK"
     )
 
-    # 校验纯无监督稳定快照护栏：新鲜快照老玩家 (games_count>=8) 严守全局 CG 解不被新打 5 场降级覆写；超期 >=7 天快照才允许刷新
+    # 校验 1 天快照刷新护栏 + 单排纯度守门员 (premade_ratio < 35%)：
+    # 1) <1 天新鲜快照：老玩家 (games_count>=8) 严守全局 CG 解；
+    # 2) >=1 天超期快照 + 单排玩家：自动走 Nyström 实时刷新最新分；
+    # 3) >=1 天超期快照 + 重度开黑玩家 (premade_ratio>=35%)：严守全局 CG 解绝不降级崩分！
     snap_built_s = int(time.time()) - 3600
     fake_meta_fresh = {"region": "HN1", "built_at": snap_built_s, "total_edges": 10000, "lambda2": 0.94}
-    fake_meta_stale = {"region": "HN1", "built_at": int(time.time()) - 8 * 86400, "total_edges": 10000, "lambda2": 0.94}
+    fake_meta_stale_1d = {"region": "HN1", "built_at": int(time.time()) - (86400 + 3600), "total_edges": 10000, "lambda2": 0.94}
     with cache_db._lock:
-        cache_db._conn.execute(
-            """
-            INSERT OR REPLACE INTO spectral_snapshot_v1
-            (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            ("HN1", "p_vet_inc", 0.0, 1367, 1300, 1430, "较充足", 25, snap_built_s),
-        )
+        for _pu_t, _ax_t, _mmr_t, _g_t in [
+            ("p_vet_solo", 0.0, 1367, 25),
+            ("p_vet_party", 2.0, 2900, 40),
+            ("p_low_peer", 0.0, 1367, 5),
+        ]:
+            cache_db._conn.execute(
+                """
+                INSERT OR REPLACE INTO spectral_snapshot_v1
+                (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("HN1", _pu_t, _ax_t, _mmr_t, _mmr_t - 60, _mmr_t + 60, "较充足", _g_t, snap_built_s),
+            )
         cache_db._conn.commit()
     new_ts_ms = (snap_built_s + 1800) * 1000
-    vet_games_5new = []
+    vet_solo_games = []
+    vet_party_games = []
     for i in range(5):
-        gg = _mk_5v5_game(95000 + i, ["p_vet_inc", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"], [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"])
+        gg = _mk_5v5_game(
+            95000 + i,
+            ["p_vet_solo", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"],
+            [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"],
+        )
         gg["gameCreation"] = new_ts_ms + i * 1000
-        vet_games_5new.append(gg)
-    sc_vet_stay = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_fresh, nys_axes, nys_sorted)
-    assert sc_vet_stay.mmr == 1367, f"新鲜全局快照老玩家不应被单人投影降级覆写: {sc_vet_stay}"
+        vet_solo_games.append(gg)
 
-    sc_vet_stale = est._resolve_player_score("HN1", "p_vet_inc", "老玩家#1", vet_games_5new, fake_meta_stale, nys_axes, nys_sorted)
-    assert sc_vet_stale.mmr is not None and sc_vet_stale.mmr > 1800, f"超期>=7天快照未触发实时刷新: {sc_vet_stale}"
-    assert "新局实时刷新" in sc_vet_stale.source_text
-    print(f"   PASS: 全局快照防降级护栏 | 新鲜快照+5场严守全局解({sc_vet_stay.mmr}) -> 超期7天才刷新({sc_vet_stale.mmr})")
+        # 重度开黑大神固定带着 low_mate 打中分段对局（固定车队占比 100% >= 35%）
+        gp = _mk_5v5_game(
+            95100 + i,
+            ["p_vet_party", "low_mate", f"pub_{i}_0", f"pub_{i}_1", f"pub_{i}_2"],
+            [f"opp_lo_{i}_{j}" for j in range(5)],
+        )
+        gp["gameCreation"] = new_ts_ms + i * 1000
+        vet_party_games.append(gp)
+
+    sc_vet_stay = est._resolve_player_score("HN1", "p_vet_solo", "单排老玩家#1", vet_solo_games, fake_meta_fresh, nys_axes, nys_sorted)
+    assert sc_vet_stay.mmr == 1367, f"新鲜快照(<1天)老玩家不应被单人投影覆写: {sc_vet_stay}"
+
+    sc_vet_stale = est._resolve_player_score("HN1", "p_vet_solo", "单排老玩家#1", vet_solo_games, fake_meta_stale_1d, nys_axes, nys_sorted)
+    assert sc_vet_stale.mmr is not None and sc_vet_stale.mmr > 1800, f"超期>=1天单排玩家未触发实时刷新: {sc_vet_stale}"
+    assert "快照满1天" in sc_vet_stale.source_text
+
+    assert est._calc_premade_game_ratio("p_vet_party", vet_party_games) >= 0.99
+    sc_party_keep = est._resolve_player_score("HN1", "p_vet_party", "开黑大神#1", vet_party_games, fake_meta_stale_1d, nys_axes, nys_sorted)
+    assert sc_party_keep.mmr == 2900, f"超期>=1天重度开黑玩家必须严守全局CG快照(2900)，不可降级覆写: {sc_party_keep}"
+    print(
+        f"   PASS: 1天单排刷新+开黑保护 | 新鲜快照({sc_vet_stay.mmr}) -> 满1天单排刷新({sc_vet_stale.mmr}) | "
+        f"满1天重度开黑严守CG({sc_party_keep.mmr})"
+    )
+
+    # 校验 resolve_match_parties：补全双方车队的同时，顺手静默刷新低采样(<8场)与满1天单排路人分并重算均分，且保护重度开黑路人
+    from mmr_estimator import AnalyzedMatchRecord, MatchParticipantRow
+    low_peer_games = []
+    for i in range(6):
+        gl = _mk_5v5_game(
+            95200 + i,
+            ["p_low_peer", f"hi_{i}_0", f"hi_{i}_1", f"hi_{i}_2", f"hi_{i}_3"],
+            [f"hi_{i}_4", f"hi_{i}_5", f"hi_{i}_6", f"hi_{i}_7", f"hi_{i}_8"],
+        )
+        gl["gameCreation"] = new_ts_ms + i * 1000
+        low_peer_games.append(gl)
+
+    def _mk_row(pu: str, tid: int, mmr_v, sg_v: int, is_tgt: bool = False) -> MatchParticipantRow:
+        return MatchParticipantRow(
+            puuid=pu, display_name=pu, hero_name="寒冰射手", team_id=tid, win=(tid == 100),
+            kills=5, deaths=5, assists=10, kda_ratio=3.0, damage=20000, damage_per_min=1500,
+            damage_share=0.2, kill_participation=0.7, taken=15000, heal=2000, hex_score=65.0,
+            estimated_mmr=mmr_v, has_direct_anchor=(mmr_v is not None), is_target=is_tgt,
+            snapshot_games=sg_v, is_low_sample=(sg_v < 8),
+        )
+
+    r_me = _mk_row("p_me_tgt", 100, 1500, 30, is_tgt=True)
+    r_low = _mk_row("p_low_peer", 100, 1367, 5)
+    r_solo_stale = _mk_row("p_vet_solo", 200, 1367, 25)
+    r_party_stale = _mk_row("p_vet_party", 200, 2900, 40)
+    mock_rec = AnalyzedMatchRecord(
+        game_id=95999, mode_label="海克斯大乱斗", time_str="12-25 01:00", duration_str="15分00秒",
+        my_row=r_me, blue_avg_mmr=1434, red_avg_mmr=2134, ally_avg_mmr=1434, enemy_avg_mmr=2134,
+        blue_scored_count=2, red_scored_count=2, is_mvp=False,
+        team_100=[r_me, r_low], team_200=[r_solo_stale, r_party_stale],
+    )
+    orig_get_hist = est.lcu.get_match_history
+    orig_ensure_snap = est._ensure_snapshot_loaded
+    try:
+        hist_map = {
+            "p_me_tgt": [],
+            "p_low_peer": low_peer_games,
+            "p_vet_solo": vet_solo_games,
+            "p_vet_party": vet_party_games,
+        }
+        est.lcu.get_match_history = lambda pu, count=40, enrich_details=0: list(hist_map.get(pu, []))
+        est._ensure_snapshot_loaded = lambda reg: (fake_meta_stale_1d, nys_axes, nys_sorted)
+        # 清理 v3 缓存确保真实触发实时计算
+        with cache_db._lock:
+            cache_db._conn.execute("DELETE FROM spectral_haidou_scores_v3 WHERE region='HN1'")
+            cache_db._conn.commit()
+        updated_rec = est.resolve_match_parties(mock_rec)
+        # 原对象未被后台线程就地破坏
+        assert mock_rec.parties_resolved is False and updated_rec.parties_resolved is True
+        upd_low = next(r for r in updated_rec.team_100 if r.puuid == "p_low_peer")
+        upd_solo = next(r for r in updated_rec.team_200 if r.puuid == "p_vet_solo")
+        upd_party = next(r for r in updated_rec.team_200 if r.puuid == "p_vet_party")
+        assert upd_low.estimated_mmr is not None and upd_low.estimated_mmr > 1800, f"低采样路人未自动刷新: {upd_low}"
+        assert upd_solo.estimated_mmr is not None and upd_solo.estimated_mmr > 1800, f"满1天单排路人未自动刷新: {upd_solo}"
+        assert upd_party.estimated_mmr == 2900, f"满1天重度开黑路人被误覆盖: {upd_party}"
+        assert updated_rec.blue_avg_mmr is not None and updated_rec.blue_avg_mmr > 1650
+        assert updated_rec.red_avg_mmr is not None and updated_rec.red_avg_mmr > 2350
+        print(
+            f"   PASS: 右侧对局静默补分 | 低采样路人 1367->{upd_low.estimated_mmr} | "
+            f"满1天单排路人 1367->{upd_solo.estimated_mmr} | 重度开黑守住 {upd_party.estimated_mmr} | "
+            f"蓝红均分同步重算({updated_rec.blue_avg_mmr}/{updated_rec.red_avg_mmr})"
+        )
+    finally:
+        est.lcu.get_match_history = orig_get_hist
+        est._ensure_snapshot_loaded = orig_ensure_snap
+
+    print("5.95 [v3.0 First-Principles Augment Engine: Public Prior, Weighted ALS, Rule-Decay-to-Zero & Hard Veto]")
+    from public_data_sync import normalize_public_prior_rows as _norm_pub_priors
+    from synergy_rules import (
+        build_hero_traits as _build_traits,
+        evaluate_hard_mechanical_veto as _eval_hard_veto,
+    )
+    karthus = store.resolve_hero("死亡颂唱者") or HeroInfo(id="30", name="死亡颂唱者", win_rate=0.456, pick_rate=0.05)
+    nasus = store.resolve_hero("沙漠死神") or HeroInfo(id="75", name="沙漠死神", win_rate=0.498, pick_rate=0.04)
+
+    # (1) 公开先验去偏清洗：15场87% 绝不能高于 5000场56%；且 Wilson上界显著低于英雄基准自动标为统计反协同
+    norm_p = _norm_pub_priors([
+        {"hero_id": "75", "aug_name": "测试冷门卡", "wins": 13, "games": 15, "hero_base_wr": 0.50, "source": "pub"},
+        {"hero_id": "75", "aug_name": "测试大样本卡", "wins": 2800, "games": 5000, "hero_base_wr": 0.50, "source": "pub"},
+        {"hero_id": "30", "aug_name": "测试陷阱卡", "wins": 84, "games": 200, "hero_base_wr": 0.50, "source": "pub"},
+    ])
+    assert norm_p["75"]["测试冷门卡"]["hex_score"] < norm_p["75"]["测试大样本卡"]["hex_score"], (
+        f"公开先验去偏失败: small={norm_p['75']['测试冷门卡']['hex_score']} vs large={norm_p['75']['测试大样本卡']['hex_score']}"
+    )
+    assert norm_p["30"]["测试陷阱卡"]["is_stat_anti_synergy"] is True, "Wilson上界显著低于基准应自动标为统计反协同!"
+
+    # (2) 低秩加权 ALS 协同过滤：构造 8×8 双簇残差矩阵并隐藏 (h_0, a_0) 与 (h_0, a_4)，验证零样本精准泛化
+    sv_pub_priors = store.public_hero_aug_priors
+    sv_loc_augs = store.local_hero_aug_stats
+    try:
+        synth_rows = []
+        for hi in range(8):
+            c_a = hi < 4
+            for ai in range(8):
+                if hi == 0 and ai in (0, 4):
+                    continue  # 刻意留空，测试 ALS 对未见格子的零样本预测
+                good = (c_a and ai < 4) or ((not c_a) and ai >= 4)
+                wr_cell = 0.57 if good else 0.43
+                synth_rows.append({
+                    "hero_id": f"syn_h_{hi}",
+                    "aug_name": f"syn_a_{ai}",
+                    "wins": int(round(wr_cell * 400)),
+                    "games": 400,
+                    "hero_base_wr": 0.50,
+                    "source": "synth",
+                })
+        store.public_hero_aug_priors = _norm_pub_priors(synth_rows)
+        store.local_hero_aug_stats = {}
+        reco_t._latent_fp = (-1, -1, -1)
+        pred_pos = reco_t.predict_latent_synergy("syn_h_0", "syn_a_0")
+        pred_neg = reco_t.predict_latent_synergy("syn_h_0", "syn_a_4")
+        assert pred_pos is not None and pred_neg is not None and pred_pos > 0.025 and pred_neg < -0.025, (
+            f"加权 ALS 协同过滤未能还原隐藏正负协同: pos={pred_pos}, neg={pred_neg}"
+        )
+
+        # (3) 数据充足时主观规则衰减归零 (eff_direct_games >= 300 -> hero_delta == 0.0)
+        store.public_hero_aug_priors = {}
+        store.local_hero_aug_stats = {
+            nasus.id: {
+                "万用瞄准镜": {"total": (236, 400), "hero_base_wr": 0.50, "slots": {}},
+            }
+        }
+        reco_t._latent_fp = (-1, -1, -1)
+        ev_decay = reco_t.evaluate_cards(["万用瞄准镜"], my_hero=nasus, stage=2)[0]
+        assert ev_decay.hero_delta == 0.0, f"大样本(400场)下主观规则未衰减归零: hero_delta={ev_decay.hero_delta}"
+    finally:
+        store.public_hero_aug_priors = sv_pub_priors
+        store.local_hero_aug_stats = sv_loc_augs
+        reco_t._latent_fp = (-1, -1, -1)
+
+    # (4) 全部人工规则/概念套装/手写双卡表/英雄特例表/固定经济表已清空；物理硬门控始终 100% 生效
+    from synergy_rules import (
+        AUGMENT_HERO_RULES as _hero_rules_tbl,
+        AUGMENT_SET_BONUSES as _set_tbl,
+        CONFLICT_PAIRS as _conf_tbl,
+        HERO_AUGMENT_ANTI_SYNERGY as _anti_tbl,
+        HERO_SPECIAL_TRAITS as _hero_sp_tbl,
+        SYNERGY_PAIRS as _syn_tbl,
+        is_hero_tank as _is_hero_tank,
+    )
+    assert (
+        len(_hero_rules_tbl) == 0
+        and len(_set_tbl) == 0
+        and len(_syn_tbl) == 0
+        and len(_conf_tbl) == 0
+        and len(_anti_tbl) == 0
+        and len(_hero_sp_tbl) == 0
+    ), "人工单卡规则/概念套装/手写双卡表/反协同黑名单/英雄特例表应全部清空!"
+    assert _is_hero_tank(nasus, {"roles": ["tank", "fighter"]}) is True
+    assert _is_hero_tank(nasus, {"roles": ["mage"]}) is False
+    meta_veto_d, _ = _eval_hard_veto(
+        "任意新法力卡", _build_traits(nasus), hero_name="任意无蓝新英雄",
+        hero_meta={"has_mana": False}, aug_meta={"requires_mana": True},
+    )
+    assert meta_veto_d <= -20.0, f"官方元数据驱动的无蓝条物理门控未生效: {meta_veto_d}"
+    n_colossus_delta, _ = _eval_hard_veto("巨像的勇气", _build_traits(nasus), hero_name=nasus.name)
+    assert n_colossus_delta <= -15.0, f"狗头无硬控未触发巨像的勇气门控: {n_colossus_delta}"
+    # 校验硬控英雄不再被 cc_engage<=0.15 误杀（莫甘娜/丽桑卓/妮蔻/光辉/赛娜等应返回 0.0）
+    for _cc_hero_nm in ("堕落天使", "冰霜女巫", "万花通灵", "光辉女郎", "涤魂圣枪"):
+        _ch = store.resolve_hero(_cc_hero_nm)
+        assert _ch is not None
+        _cd, _ = _eval_hard_veto("巨像的勇气", _build_traits(_ch), hero_name=_ch.name)
+        assert _cd == 0.0, f"带硬控英雄 {_cc_hero_nm} 被物理门控误杀: {_cd}"
+    # 校验第4轮系统基线扣除（全服第4轮均值 49.4% 时，该卡第4轮 49.4% 不应被误扣 stage_delta）
+    _saved_slot_b = dict(store.local_slot_base_wr)
+    _saved_glob_s = dict(store.local_aug_global_stats)
+    _saved_pair_s = dict(store.local_aug_pair_stats)
+    _saved_pair_b = store.local_pair_base_wr
+    try:
+        store.local_slot_base_wr = {1: 0.500, 2: 0.500, 3: 0.500, 4: 0.494}
+        store.local_aug_global_stats = {
+            "终极唤醒": {"wins": 1000, "games": 2000, "weighted_base_wr": 0.50, "slots": {4: (247, 500)}},
+            "迷人蝴蝶": {"wins": 540, "games": 1000, "weighted_base_wr": 0.54, "slots": {}},
+            "死亡之环": {"wins": 540, "games": 1000, "weighted_base_wr": 0.54, "slots": {}},
+        }
+        # 49.4% - 49.85% (all_slot_base=0.4985) => slot_sys_bias=-0.0045; 247/500-0.50=-0.006 -> 扣偏后仅 -0.0015 -> stage_delta ≈ 0.0
+        _ev4 = reco_t.evaluate_cards(["终极唤醒"], my_hero=nasus, stage=4)[0]
+        assert abs(_ev4.stage_delta) <= 0.3, f"第4轮系统基线偏移未正确扣除: {_ev4.stage_delta}"
+        # 校验双卡去偏 Log-Odds 预期：两张同为软辅高基准 (b=54%, wr=54%) 的卡合拿 54% 时不应产生假负互斥
+        store.local_aug_pair_stats = {("死亡之环", "迷人蝴蝶"): (540, 1000)}
+        store.local_pair_base_wr = 0.50
+        _ev_pair = reco_t.evaluate_cards(["死亡之环"], my_hero=nasus, selected_augments=["迷人蝴蝶"], stage=2)[0]
+        assert _ev_pair.synergy_delta == 0.0, f"双卡去偏后同基准 54%+54%->54% 不应误判负互斥: {_ev_pair.synergy_delta}"
+        # 校验本地实采池 >=1万场时，0场未见海克斯不得绕过低样本门槛抢占首选
+        _saved_amg = store.active_meta_games
+        try:
+            store.active_meta_games = 50000
+            _ev_zero = reco_t.evaluate_cards(["不存在的零场测试卡", "终极唤醒"], my_hero=nasus, stage=2)
+            assert _ev_zero[0].is_low_sample and _ev_zero[0].grade == "低样本(仅观察)" and not _ev_zero[0].is_best
+            assert (not _ev_zero[1].is_low_sample) and _ev_zero[1].is_best
+        finally:
+            store.active_meta_games = _saved_amg
+    finally:
+        store.local_slot_base_wr = _saved_slot_b
+        store.local_aug_global_stats = _saved_glob_s
+        store.local_aug_pair_stats = _saved_pair_s
+        store.local_pair_base_wr = _saved_pair_b
+
+    # (5) 非物理门控卡不施加任何人工 hero_delta
+    n_evs = reco_t.evaluate_cards(["万用瞄准镜", "装甲冲击", "邦！"], my_hero=nasus, stage=2)
+    assert all(e.hero_delta == 0.0 for e in n_evs), f"常规卡不应再有人工 hero_delta: {n_evs}"
+
+    # (6) v3.1 纯数据升级验收：4档装备流派分类 + 2999实时流派后验 + 原型双卡 + 实测敌方多坦克制 + 物转法三卡传递
+    from hex_score import classify_build_style as _cls_style
+    from lcu_client import LivePlayerBuildState as _LiveBuild
+    assert _cls_style(["6655", "4645"]) == "AP"
+    assert _cls_style(["3084", "2502"]) == "TANK"
+    assert _cls_style(["6617", "3504"]) == "SUP"
+    assert _cls_style(["3031", "3153"]) == "AD"
+    assert _cls_style([]) == ""
+    assert _cls_style(["3802"], live_state=_LiveBuild(level=5, ability_power=90.0, attack_damage=65.0)) == "AP"
+
+    ali = store.resolve_hero("牛头酋长")
+    lux = store.resolve_hero("光辉女郎")
+    ornn = store.resolve_hero("山隐之焰")
+    sion = store.resolve_hero("亡灵战神")
+    assert ali and lux and ornn and sion
+    _bak_st_tot = dict(store.local_hero_style_tot)
+    _bak_st_aug = dict(store.local_hero_style_aug)
+    _bak_ar_pr = dict(store.local_arch_pair_stats)
+    _bak_mu_aug = dict(store.local_hero_matchup_aug)
+    _bak_h_aug = dict(store.local_hero_aug_stats)
+    _bak_g_aug = dict(store.local_aug_global_stats)
+    try:
+        store.local_hero_aug_stats = {
+            ali.id: {
+                "终极唤醒": {"total": (500, 1000), "slots": {}, "hero_base_wr": 0.50},
+                "珠光护手": {"total": (420, 1000), "slots": {}, "hero_base_wr": 0.50},
+            },
+            lux.id: {
+                "升级：无尽之刃": {"total": (410, 1000), "slots": {}, "hero_base_wr": 0.50},
+            },
+            ashe.id: {
+                "升级：无尽之刃": {"total": (590, 1000), "slots": {}, "hero_base_wr": 0.50},
+            },
+        }
+        store.local_hero_style_tot = {ali.id: {"TANK": (500, 1000), "AP": (150, 300)}}
+        store.local_hero_style_aug = {
+            ali.id: {
+                "AP": {"终极唤醒": (72, 100), "珠光护手": (60, 100)},
+                "TANK": {"终极唤醒": (48, 100), "珠光护手": (40, 100)},
+            }
+        }
+        store.local_hero_matchup_aug = {ali.id: {"终极唤醒": {"tank": (72, 100)}}}
+        store.local_aug_global_stats = {
+            "终极唤醒": {"wins": 520, "games": 1000, "weighted_base_wr": 0.50, "slots": {}},
+            "珠光护手": {"wins": 500, "games": 1000, "weighted_base_wr": 0.50, "slots": {}},
+            "科学狂人": {"wins": 520, "games": 1000, "weighted_base_wr": 0.50, "slots": {}},
+            "升级：无尽之刃": {"wins": 520, "games": 1000, "weighted_base_wr": 0.50, "slots": {}},
+        }
+        store.local_arch_pair_stats = {"tank": {("科学狂人", "终极唤醒"): (640, 1000)}}
+
+        _ev_mix = reco_t.evaluate_cards(["终极唤醒", "珠光护手"], my_hero=ali, stage=2)
+        _ap_live = _LiveBuild(level=7, item_ids=["6655", "4645"], ability_power=210.0)
+        _ev_ap = reco_t.evaluate_cards(
+            ["终极唤醒", "珠光护手"],
+            my_hero=ali,
+            selected_augments=["科学狂人"],
+            enemy_heroes=[ornn, sion, lux, ashe, nasus],
+            stage=2,
+            live_state=_ap_live,
+        )
+        assert _ev_ap[0].build_style_tag == "AP法强流", f"应识别为 AP法强流: {_ev_ap[0].build_style_tag}"
+        assert _ev_ap[0].base_score > _ev_mix[0].base_score + 12.0, f"AP流终极唤醒应显著高于混合基座: {_ev_ap[0].base_score} vs {_ev_mix[0].base_score}"
+        assert _ev_ap[1].base_score > _ev_mix[1].base_score + 10.0 and not any("反协同" in r for r in _ev_ap[1].reasons), f"AP牛头珠光不应背负纯肉反协同红牌: {_ev_ap[1]}"
+        assert _ev_ap[0].matchup_delta >= 3.0, f"敌方2坦应触发实测多前排克制加分: {_ev_ap[0].matchup_delta}"
+        assert _ev_ap[0].synergy_delta >= 5.0, f"同职业原型双卡应触发正联动: {_ev_ap[0].synergy_delta}"
+
+        # 属性互转三卡纯数据传递：光辉拿 物理转魔法 + 珠光护手 -> 升级：无尽之刃 参照 marksman 实测解禁
+        _ev_lux_no = reco_t.evaluate_cards(["升级：无尽之刃"], my_hero=lux, stage=3)[0]
+        _ev_lux_tri = reco_t.evaluate_cards(["升级：无尽之刃"], my_hero=lux, selected_augments=["物理转魔法", "珠光护手"], stage=3)[0]
+        assert _ev_lux_tri.base_score > _ev_lux_no.base_score + 15.0, f"物转法+珠光三卡解禁未生效: {_ev_lux_tri.base_score} vs {_ev_lux_no.base_score}"
+
+        # (7) 动态纯数据出装推荐引擎验收：去缝合怪 / AP牛头实时切换 / 海克斯绑定+协同 / 敌方多坦+高回复针对 / 剔除已出+互斥去重
+        _bak_si = dict(store.local_hero_style_items)
+        _bak_ai = dict(store.local_aug_item_stats)
+        _bak_mi = dict(store.local_hero_matchup_items)
+        _bak_ig = dict(store.local_item_global_wr)
+        try:
+            store.local_hero_style_items = {
+                ali.id: {
+                    "AP": {"6655": (72, 100), "4645": (68, 100), "3089": (70, 100), "3135": (64, 100), "3137": (62, 100)},
+                    "TANK": {"3084": (60, 100), "2502": (62, 100), "3083": (58, 100), "3119": (57, 100)},
+                },
+                ashe.id: {
+                    "AD": {"3031": (62, 100), "3036": (61, 100), "3033": (60, 100), "3085": (58, 100), "3153": (59, 100)},
+                },
+            }
+            store.local_hero_style_tot[ashe.id] = {"AD": (500, 1000)}
+            store.local_aug_item_stats = {"终极唤醒": {"4645": (78, 100)}}
+            store.local_item_global_wr = {"4645": (500, 1000), "3033": (500, 1000), "3036": (500, 1000)}
+            store.local_hero_matchup_items = {ashe.id: {"3033": {"heal": (75, 100)}, "3153": {"tank": (74, 100)}}}
+
+            # ① AP 牛头已买卢登(6655)，自动踢出 6655 并只推 AP 装，且 3135/3137 百分比法穿互斥只留一件
+            _ali_ap_rec = reco_t.recommend_items(
+                ali, selected_augments=["终极唤醒"], live_state=_LiveBuild(level=7, item_ids=["6655"], ability_power=160.0), limit=4
+            )
+            _ali_ids = [r.item_id for r in _ali_ap_rec]
+            assert "6655" not in _ali_ids, f"已拥有卢登不应重复推荐: {_ali_ids}"
+            assert "3084" not in _ali_ids and "2502" not in _ali_ids, f"AP牛头不应混入纯肉心之钢/无终: {_ali_ids}"
+            assert "4645" in _ali_ids and "3089" in _ali_ids, f"AP牛头应优先推荐影焰/帽子: {_ali_ids}"
+            assert not ("3135" in _ali_ids and "3137" in _ali_ids), f"虚空之杖与蜕生法穿互斥不应同推: {_ali_ids}"
+
+            # ② 牛头选了 钢化你心 -> 心之钢(3084) 必排第1并标海克斯绑定
+            _ali_steel = reco_t.recommend_items(ali, selected_augments=["钢化你心"], limit=4)
+            assert _ali_steel and _ali_steel[0].item_id == "3084" and _ali_steel[0].is_aug_bound, f"钢化你心应置顶绑定心之钢: {_ali_steel}"
+
+            # ③ 寒冰遇高回复+多坦敌方阵容，不混入 AP 帽子，且 3036/3033 物穿互斥只留一件 (针对高回复推凡性 3033)
+            _sor_h = store.resolve_hero("众星之子")
+            _sona_h = store.resolve_hero("琴瑟仙女")
+            _ashe_rec = reco_t.recommend_items(
+                ashe, enemy_heroes=[ornn, sion, _sor_h, _sona_h, lux], limit=4
+            )
+            _ashe_ids = [r.item_id for r in _ashe_rec]
+            assert "3089" not in _ashe_ids and "4645" not in _ashe_ids, f"AD寒冰不应混入帽子/影焰缝合怪: {_ashe_ids}"
+            assert not ("3036" in _ashe_ids and "3033" in _ashe_ids), f"多米尼克与凡性的提醒物穿互斥不应同推: {_ashe_ids}"
+            assert "3033" in _ashe_ids and "3153" in _ashe_ids, f"寒冰遇2奶2坦应抬升凡性与破败: {_ashe_ids}"
+        finally:
+            store.local_hero_style_items = _bak_si
+            store.local_aug_item_stats = _bak_ai
+            store.local_hero_matchup_items = _bak_mi
+            store.local_item_global_wr = _bak_ig
+    finally:
+        store.local_hero_style_tot = _bak_st_tot
+        store.local_hero_style_aug = _bak_st_aug
+        store.local_arch_pair_stats = _bak_ar_pr
+        store.local_hero_matchup_aug = _bak_mu_aug
+        store.local_hero_aug_stats = _bak_h_aug
+        store.local_aug_global_stats = _bak_g_aug
+
+    print(
+        f"   PASS: 公开去偏+自动反协同OK | ALS隐因子泛化({pred_pos:+.3f}/{pred_neg:+.3f}) | "
+        f"全人工表清零OK | 零误杀物理门控({meta_veto_d:+.0f}/{n_colossus_delta:+.0f}) | "
+        f"4轮/双卡去偏 + 2999流派后验 + 原型双卡 + 多坦实测克制 + 物转法三卡传递全绿!"
+    )
 
     print("6. [Version Sync Override Hook Check]")
     backup_path = os.path.join(LOCAL_UPDATES_DIR, "client_sync_override.json")
@@ -1208,7 +1574,14 @@ def run_tests() -> None:
             assert "0a87eabd-0453-587d-9b9d-0dddd00b7348" in banch and "ba81d62a-238b-5bf8-a546-eabfbb2293f1" not in banch
             bst = shell_db.get_hyperedge_stats_fast("HN1", 0)
             assert bst["total_edges"] == 100000 and bst["active_players_ge3"] == 2
-            # 本地新建更新时间戳的 SQLite 快照后自动切回本地 SQLite
+            # 防退化保护校验：便携包本地仅采 20,000 场 (<50% .bin) 误重建时，绝不顶掉 100,000 场高精度只读 .bin
+            shell_db.save_spectral_snapshot(
+                "HN1",
+                {"region": "HN1", "built_at": 1797999990, "total_edges": 20000, "total_players": 1000, "scored_players": 1, "lambda2": 0.90, "win_t_stat": 40.0, "sorted_axes": [0.0]},
+                [("0a87eabd-0453-587d-9b9d-0dddd00b7348", 0.1, 1400, 1300, 1500, "一般", 5)],
+            )
+            assert shell_db.get_snapshot_scores_batch("HN1", ["0a87eabd-0453-587d-9b9d-0dddd00b7348"])["0a87eabd-0453-587d-9b9d-0dddd00b7348"]["mmr"] == 2450, "小库误重建不应顶掉大只读 .bin 快照!"
+            # 本地新建更新时间戳且规模达标的 SQLite 快照后自动切回本地 SQLite
             shell_db.save_spectral_snapshot(
                 "HN1",
                 {"region": "HN1", "built_at": 1797999999, "total_edges": 120000, "total_players": 6000, "scored_players": 1, "lambda2": 0.95, "win_t_stat": 90.0, "sorted_axes": [0.0]},
@@ -1289,37 +1662,21 @@ def run_tests() -> None:
             f"1步残差={st_chk['stage1_agreement']:.5f})"
         )
 
-        # 14) v2.0 选牌深度升级：特殊玩法动态流派 / 额外金币属性边际效用 / 26.x 套装 / SGP 海克斯增量聚合
+        # 14) v2.0 选牌深度升级：2999 实时流派识别与等级轮次 / SGP 海克斯增量聚合
         from lcu_client import LivePlayerBuildState
-        from synergy_rules import calc_bonus_gold_stat_delta, infer_live_hero_traits
+        from synergy_rules import infer_live_hero_traits
 
         mf = store.resolve_hero("赏金猎人")
         assert mf is not None
-        live_ap_mf = LivePlayerBuildState(
+        live_mf = LivePlayerBuildState(
             level=11, current_gold=800, items_gold=6200,
             item_ids=["6653", "6655"], item_names=["兰德里的折磨", "卢登的伙伴"],
             attack_damage=85.0, ability_power=265.0, crit_chance=0.0,
         )
-        t_ap_mf, tag_ap_mf = infer_live_hero_traits(mf, live_state=live_ap_mf)
-        assert "AP" in tag_ap_mf and t_ap_mf["ap_dot"] > 0.60 and t_ap_mf["crit"] < 0.45, (
-            f"AP 女枪特殊流派未正确识别: tag={tag_ap_mf}, traits={t_ap_mf}"
+        t_mf, tag_mf = infer_live_hero_traits(mf, live_state=live_mf)
+        assert tag_mf == "AP法强流" and live_mf.stage_from_level() == 3, (
+            f"客观装备流派分类与2999等级推算轮次异常: tag={tag_mf}, stage={live_mf.stage_from_level()}"
         )
-        ev_ap_mf = reco_t.evaluate_cards(
-            ["炼狱导管", "升级：无尽之刃"], my_hero=mf, live_state=live_ap_mf
-        )
-        assert ev_ap_mf[0].final_score > ev_ap_mf[1].final_score + 8.0, (
-            f"AP 女枪选牌未反超纯暴击卡: 炼狱导管={ev_ap_mf[0].final_score} vs 无尽={ev_ap_mf[1].final_score}"
-        )
-        # 验证额外金币边际效用随轮次衰减（1轮 +500G >> 4轮 +500G）且属性利用率区分 AP/AD
-        d_g_s1, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=1, extra_bonus={"gold": 500})
-        d_g_s4, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=4, extra_bonus={"gold": 500})
-        assert d_g_s1 > d_g_s4 * 3.0 and d_g_s1 >= 4.0, f"额外金币轮次边际衰减异常: s1={d_g_s1}, s4={d_g_s4}"
-        d_ap_on_ap, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=2, extra_bonus={"stats": {"ap": 60}})
-        d_ad_on_ap, _ = calc_bonus_gold_stat_delta("灵活", t_ap_mf, stage=2, extra_bonus={"stats": {"ad": 35}})
-        assert d_ap_on_ap > d_ad_on_ap + 1.5, f"额外属性利用率未区分流派: ap={d_ap_on_ap}, ad={d_ad_on_ap}"
-        # 验证 26.x 套装凑套加分（夺金 + 升级：收集者 -> 金币雨套装 2件）
-        ev_set = reco_t.evaluate_cards(["升级：收集者"], my_hero=mf, selected_augments=["夺金"], stage=2)[0]
-        assert ev_set.synergy_delta >= 6.0, f"金币雨套装 2件套加分未生效: {ev_set}"
         # 验证 SGP 旁路增量海克斯聚合 + 加载反哺
         aug_a_id = store.augments_by_name["炼狱导管"].id
         aug_b_id = store.augments_by_name["易损"].id
@@ -1348,9 +1705,136 @@ def run_tests() -> None:
         assert cnt_ag >= 45 and mf.id in h_ag_raw and aug_a_id in h_ag_raw[mf.id], "hero_aug_agg_v1 聚合失败!"
         assert len(p_ag_raw) >= 1, "aug_pair_agg_v1 双卡组合聚合失败!"
         print(
-            f"   PASS: v2.0选牌深度升级(AP女枪[{tag_ap_mf}] 炼狱={ev_ap_mf[0].final_score}>无尽={ev_ap_mf[1].final_score} | "
-            f"+500G 1轮+{d_g_s1} vs 4轮+{d_g_s4} | 套装+{ev_set.synergy_delta:.0f} | SGP海克斯聚合={cnt_ag}场)"
+            f"   PASS: v2.0选牌深度升级(2999实时流派={tag_mf} | 等级轮次=3 | SGP海克斯聚合={cnt_ag}场)"
         )
+
+        # 14.5) v3.0 纯数据驱动双向双卡联动/互斥 + 经验贝叶斯单英雄回归 + 中高分 @H 桶过滤：
+        from synergy_rules import build_hero_traits as _build_traits_v203
+        from cache_store import is_normal_completed_hex_game
+        ori = store.resolve_hero("发条魔灵")
+        sor = store.resolve_hero("众星之子")
+        assert ori is not None and sor is not None
+        sor_tr = _build_traits_v203(sor)
+        assert sor_tr["hp_tank"] < 0.50 and sor_tr["melee_jugg"] == 0.0, f"软辅索拉卡不应因狂徒被标为重坦: {sor_tr}"
+        assert reco_t._get_hero_archetype(ori.id) == "mage", f"发条魔灵原型应为 mage: {reco_t._get_hero_archetype(ori.id)}"
+        assert reco_t._get_hero_archetype(ashe.id) == "marksman", f"寒冰原型应为 marksman: {reco_t._get_hero_archetype(ashe.id)}"
+
+        # 经验贝叶斯单英雄 350 场 +8% 神卡不被 Wilson95 压成 T2；且双卡正联动与负互斥完全由 local_aug_pair_stats 实测计算
+        orig_lh = store.local_hero_aug_stats
+        orig_lp = store.local_aug_pair_stats
+        orig_lg = store.local_aug_global_stats
+        try:
+            store.local_hero_aug_stats = {
+                ori.id: {"海牛阿福的勇士": {"total": (203, 350), "slots": {2: (203, 350)}, "hero_base_wr": 0.50}},
+                ashe.id: {"秘术冲拳": {"total": (920, 2000), "slots": {3: (300, 650)}, "hero_base_wr": 0.50}},
+            }
+            store.local_aug_global_stats = {
+                "海牛阿福的勇士": {"wins": 25000, "games": 50000, "weighted_base_wr": 0.50, "slots": {2: (12500, 25000)}},
+                "双刀流": {"wins": 5180, "games": 10000, "weighted_base_wr": 0.50, "slots": {}},
+                "秘术冲拳": {"wins": 5200, "games": 10000, "weighted_base_wr": 0.50, "slots": {}},
+                "回归基本功": {"wins": 5100, "games": 10000, "weighted_base_wr": 0.50, "slots": {}},
+                "终极刷新": {"wins": 5200, "games": 10000, "weighted_base_wr": 0.50, "slots": {}},
+            }
+            pk_pos = ("双刀流", "秘术冲拳") if "双刀流" < "秘术冲拳" else ("秘术冲拳", "双刀流")
+            pk_neg = ("回归基本功", "终极刷新") if "回归基本功" < "终极刷新" else ("终极刷新", "回归基本功")
+            store.local_aug_pair_stats = {
+                pk_pos: (640, 1000),  # 实测 64.0% vs 预期 53.8% -> TrueSyn +10.2% 正联动
+                pk_neg: (390, 1000),  # 实测 39.0% vs 预期 53.0% -> TrueSyn -14.0% 负互斥
+            }
+            ev_eb = reco_t.evaluate_cards(["海牛阿福的勇士"], my_hero=ori, stage=2)[0]
+            # 路线 1 纯 HexData Wilson95 (z=1.96): 203/350 (58.0% vs 50%) -> W95下界=52.77% -> 76.6分 [T1强推]
+            assert 75.5 <= ev_eb.final_score <= 79.0 and abs(ev_eb.base_score - (65.0 + ev_eb.vs_base_lift * 4.2)) <= 0.3, (
+                f"路线1纯Wilson95(350场+8%)应精确落于T1且基准展示与算分一致: {ev_eb}"
+            )
+            ev_ashe_punch = reco_t.evaluate_cards(["秘术冲拳"], my_hero=ashe, selected_augments=["双刀流"], stage=3)[0]
+            assert ev_ashe_punch.synergy_delta >= 10.0, f"实测正联动未生效: {ev_ashe_punch}"
+            ev_conflict = reco_t.evaluate_cards(["终极刷新"], my_hero=ori, selected_augments=["回归基本功"], stage=3)[0]
+            assert ev_conflict.synergy_delta <= -10.0, f"实测负联动/互斥未生效: {ev_conflict}"
+            print(
+                f"   PASS: v3.0纯数据双向双卡联动(正联动=+{ev_ashe_punch.synergy_delta:.1f} | "
+                f"负互斥={ev_conflict.synergy_delta:.1f} | 路线1纯W95 350场+8%={ev_eb.final_score})"
+            )
+        finally:
+            store.local_hero_aug_stats = orig_lh
+            store.local_aug_pair_stats = orig_lp
+            store.local_aug_global_stats = orig_lg
+
+        # (d) 中高分(>=1500)正常结束对局胜率聚合过滤校验：剔除重开/早投/挂机/低分局，纯净写入 16.24@H 桶并优先接管
+        hi_db_path = os.path.join(tempfile.gettempdir(), f"high_mmr_filter_test_{os.getpid()}.db")
+        if os.path.exists(hi_db_path):
+            os.remove(hi_db_path)
+        hi_db = HaidouCacheDB(hi_db_path)
+        try:
+            with hi_db._lock:
+                for k_p in range(10):
+                    hi_db._conn.execute(
+                        "INSERT INTO spectral_snapshot_v1 (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("HN1", f"hi_u_{k_p}", 1.5, 2100, 2050, 2150, "充足", 30, int(time.time())),
+                    )
+                    hi_db._conn.execute(
+                        "INSERT INTO spectral_snapshot_v1 (region, puuid, axis_val, mmr, ci_low, ci_high, confidence_label, games_count, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ("HN1", f"lo_u_{k_p}", -0.8, 1150, 1100, 1200, "充足", 30, int(time.time())),
+                    )
+                hi_db._conn.commit()
+            hi_db._snap_avail_cache.clear()
+            store.sync_cache_meta_context(hi_db)
+
+            def _mk_meta_game(gid_v: int, prefix: str, dur: int = 900, early_surr: bool = False, afk: bool = False, eor: str = "GameComplete"):
+                return {
+                    "gameId": gid_v, "queueId": 2400, "gameMode": "KIWI",
+                    "gameDuration": dur, "gameCreation": int(time.time() * 1000) - 3600_000,
+                    "gameVersion": "16.24.999.1", "endOfGameResult": eor,
+                    "participantIdentities": [
+                        {"participantId": k + 1, "player": {"puuid": f"{prefix}_{k}", "gameName": f"{prefix}_{k}", "tagLine": "1"}}
+                        for k in range(10)
+                    ],
+                    "participants": [
+                        {
+                            "participantId": k + 1, "teamId": 100 if k < 5 else 200, "championId": int(mf.id) if k == 0 else (20 + k),
+                            "stats": {
+                                "win": k < 5, "item0": 3089, "item1": 6655,
+                                "playerAugment1": int(aug_a_id) if (k == 0 and aug_a_id.isdigit()) else 0,
+                                "gameEndedInEarlySurrender": early_surr,
+                                "wasAfk": (afk and k == 9),
+                            },
+                        }
+                        for k in range(10)
+                    ],
+                }
+
+            g_hi_ok = _mk_meta_game(880001, "hi_u", dur=900)
+            g_lo_ok = _mk_meta_game(880002, "lo_u", dur=900)
+            g_hi_short = _mk_meta_game(880003, "hi_u", dur=320)
+            g_hi_esurr = _mk_meta_game(880004, "hi_u", dur=600, early_surr=True)
+            g_hi_afk = _mk_meta_game(880005, "hi_u", dur=900, afk=True)
+            g_hi_abort = _mk_meta_game(880006, "hi_u", dur=900, eor="Abort_Unexpected")
+            assert is_normal_completed_hex_game(g_hi_ok) is True
+            assert is_normal_completed_hex_game(g_hi_short) is False
+            assert is_normal_completed_hex_game(g_hi_esurr) is False
+            assert is_normal_completed_hex_game(g_hi_afk) is False
+            assert is_normal_completed_hex_game(g_hi_abort) is False
+
+            hi_db.accumulate_meta_stats_batch("HN1", [g_hi_ok, g_lo_ok, g_hi_short, g_hi_esurr, g_hi_afk, g_hi_abort])
+            # 重复写入同一批对局，验证双桶均严格幂等零重复
+            hi_db.accumulate_meta_stats_batch("HN1", [g_hi_ok, g_lo_ok])
+            # 16.24@H 仅收 g_hi_ok (1场)；16.24 全分段正常局同步收 g_hi_ok + g_lo_ok (2场)，其余 4 局畸形局全踢除
+            pk_hi = hi_db.load_patch_meta_stats("HN1", target_patch="16.24", min_patch_games=1, min_high_games=1)
+            assert pk_hi["patch"] == "16.24@H" and pk_hi["patch_games"] == 1, f"中高分正常局过滤异常: {pk_hi}"
+            assert pk_hi["hero_style_tot"].get(str(mf.id), {}).get("AP") == (2, 2), f"扩展流派表落库/幂等异常: {pk_hi['hero_style_tot']}"
+            # 验证 @H 未满默认 5万场接管门槛且存在全分段桶数据时，自动回退用全分段桶兜底 (2场)，绝不提前切离
+            pk_fb = hi_db.load_patch_meta_stats("HN1", target_patch="16.24", min_patch_games=1)
+            assert pk_fb["patch"] == "16.24" and pk_fb["patch_games"] == 2, f"未满5万场应暂用全分段正常桶兜底: {pk_fb}"
+            prog_hi = hi_db.get_patch_meta_progress_fast("HN1", target_patch="16.24")
+            assert prog_hi["patch"] == "16.24@H" and prog_hi["patch_games"] == 1 and prog_hi["base_games"] == 2
+            print("   PASS: 全分段正常局+中高分(>=1500)双写幂等门控与5万场平滑兜底切管校验通过")
+        finally:
+            hi_db.close()
+            for _suf in ("", "-wal", "-shm"):
+                if os.path.exists(hi_db_path + _suf):
+                    try:
+                        os.remove(hi_db_path + _suf)
+                    except Exception:
+                        pass
 
         # 15) v2.0.1 按补丁分桶三合一聚合 (选英雄 + 成装 + 海克斯) 隔离与达标接管校验
         from cache_store import normalize_patch_version
@@ -1457,10 +1941,10 @@ def run_tests() -> None:
             f"左卡组队段=三排/单排 | 右表蓝={blue_labels[:3]} 红={red_labels[:4]})"
         )
 
-        # 17) v2.0 软件大版本号 + 烬模式 4 张选牌真实 ONNX OCR 端到端识别与 4 卡 HUD/Alt+4 验证（纯 PIL+numpy 无 cv2）
+        # 17) v2.1 软件大版本号 + 烬模式 4 张选牌真实 ONNX OCR 端到端识别与 4 卡 HUD/Alt+4 验证（纯 PIL+numpy 无 cv2）
         from PIL import Image, ImageDraw, ImageFont
         from overlay_ui import APP_VERSION
-        assert APP_VERSION == "v2.0" and APP_VERSION in win.windowTitle()
+        assert APP_VERSION == "v2.1" and APP_VERSION in win.windowTitle()
         assert hasattr(win, "app_ver_badge") and APP_VERSION in win.app_ver_badge.text()
 
         rois_4 = ocr.compute_card_rois_4(1920, 1080)
@@ -1541,6 +2025,435 @@ def run_tests() -> None:
         finally:
             if os.path.exists(tmp_seed):
                 os.remove(tmp_seed)
+
+        # 19) 方案 1 专项核验：1~2 场底层低活跃玩家保留在全服 LCC 分位分母中，但自身仍因样本不足留空不给分
+        tmp_s1_db = os.path.join(os.path.dirname(tmp_daily_db), "_test_scheme1.db")
+        s1_db = HaidouCacheDB(tmp_s1_db)
+        try:
+            s1_games = copy.deepcopy(stratified_games)
+            # 追加 10 场低分段对局，引入 20 位仅打 1~2 场的底层低活跃边缘玩家 (low_casual_0..19)
+            for k in range(10):
+                g_cas = copy.deepcopy(stratified_games[0])
+                g_cas["gameId"] = 95000 + k
+                g_cas["gameCreation"] = now_ms - (k + 1) * 3600 * 1000
+                # 每场由 6 位低分段老玩家 p_00..p_09 + 4 位 1~2 场边缘玩家组成
+                mems = [f"p_{(k + j) % 10:02d}" for j in range(6)] + [f"low_casual_{(k * 2 + j) % 20:02d}" for j in range(4)]
+                for slot, spu in enumerate(mems):
+                    g_cas["participantIdentities"][slot]["player"]["puuid"] = spu
+                    g_cas["participantIdentities"][slot]["player"]["gameName"] = spu
+                s1_games.append(g_cas)
+            s1_db.put_game_details_batch("HN1", s1_games)
+            s1_lcu = LcuConnector(cache_db=s1_db)
+            s1_lcu.get_active_region = MagicMock(return_value="HN1")
+            s1_lcu.fetch_cherry_augments_map = MagicMock(return_value={})
+            s1_est = MmrEstimator(store, s1_lcu)
+            s1_meta = s1_est.rebuild_region_snapshot("HN1")
+            assert s1_meta["total_players"] > s1_meta["scored_players"], "应存在 1~2 场未给分玩家"
+            assert len(s1_meta["sorted_axes"]) == s1_meta["total_players"], (
+                f"方案1参照轴应包含全LCC全部玩家({s1_meta['total_players']})，实际={len(s1_meta['sorted_axes'])}"
+            )
+            cas_batch = s1_db.get_snapshot_scores_batch("HN1", ["low_casual_00", "low_casual_01"])
+            assert cas_batch["low_casual_00"]["mmr"] is None and cas_batch["low_casual_00"]["games_count"] < 3
+            assert cas_batch["low_casual_00"]["axis_val"] is not None
+
+            # 20) v2.1 重建三连提速专项核验：
+            #     (a) 旧快照流式热启动 load_warmstart_axes + Lanczos 热启动等价性
+            #     (b) 1 步对局残差置信区间 _compute_fast_residual_ci（稳打紧、跨分段宽）
+            #     (c) 单服 O(1) 清表顺序写入 + 多服隔离不误删他区 + 进度回调触发
+            from mmr_estimator import _compute_fast_residual_ci
+            prog_msgs = []
+            s1_meta2 = s1_est.rebuild_region_snapshot("HN1", progress_cb=lambda m: prog_msgs.append(m))
+            assert len(prog_msgs) >= 4 and any("[1/5]" in m for m in prog_msgs) and any("[5/5]" in m for m in prog_msgs)
+            # 校验有序写入 + 多服保护：先写入一个 HN2 区的占位快照，重跑 HN1 绝不误删 HN2
+            s1_db.save_spectral_snapshot("HN2", {"built_at": int(time.time()), "total_edges": 10, "total_players": 1, "scored_players": 1, "sorted_axes": [0.0]}, [("hn2_p1", 0.5, 1600, 1500, 1700, "一般", 10)])
+            s1_est.rebuild_region_snapshot("HN1")
+            hn2_chk = s1_db.get_snapshot_scores_batch("HN2", ["hn2_p1"])
+            assert "hn2_p1" in hn2_chk and hn2_chk["hn2_p1"]["mmr"] == 1600, "多区模式下重跑 HN1 不得清空 HN2 快照！"
+            # 校验热启动 load_warmstart_axes 返回完整旧轴，并验证 Lanczos 热启动 vs 冷启动数学等价
+            old_e_ws, m_ws, w_arr = s1_db.load_warmstart_axes("HN1", ["p_00", "p_70", "low_casual_00"])
+            assert old_e_ws == s1_meta2["total_edges"] and m_ws == 3 and w_arr is not None
+            # 用 1 步对局残差直接验证：稳打同分段玩家 vs 跨低高分段乱打玩家 SE 显著区分
+            ax_syn = np.linspace(-2.0, 2.0, 40)
+            tw_syn = np.zeros((30, 5), dtype=np.int32)
+            tl_syn = np.zeros((30, 5), dtype=np.int32)
+            for gi in range(30):
+                if gi < 15:
+                    # 玩家 0 稳打低分段，玩家 39 混在低分段与高分段各一半（剧烈跨分段！）
+                    tw_syn[gi] = [0, 1, 2, 3, 4] if gi % 2 == 0 else [39, 1, 2, 3, 4]
+                    tl_syn[gi] = [5, 6, 7, 8, 9]
+                else:
+                    tw_syn[gi] = [30, 31, 32, 33, 34] if gi % 2 == 0 else [39, 31, 32, 33, 34]
+                    tl_syn[gi] = [35, 36, 37, 38, 29]
+            dv_syn = np.bincount(tw_syn.ravel(), minlength=40) + np.bincount(tl_syn.ravel(), minlength=40)
+            act_syn = np.flatnonzero(dv_syn >= 3)
+            se_syn, _rej_syn = _compute_fast_residual_ci(ax_syn, tw_syn, tl_syn, act_syn, np.arange(40, dtype=np.int64), dv_syn)
+            pos_0 = int(np.where(act_syn == 0)[0][0])
+            pos_39 = int(np.where(act_syn == 39)[0][0])
+            assert se_syn[pos_39] > se_syn[pos_0] * 3.0, f"跨分段玩家 SE({se_syn[pos_39]:.1f}) 应远高于稳打玩家({se_syn[pos_0]:.1f})"
+            print(
+                f"   PASS: 方案1全LCC分位分母 + v2.1三连提速(进度回调{len(prog_msgs)}段 | 多区保护OK | 热启动命中{m_ws}/3 | "
+                f"1步残差SE 稳打={se_syn[pos_0]:.1f} vs 跨段={se_syn[pos_39]:.1f})"
+            )
+
+            # 21) v2.2 动态出装纯 HexData 原版口径 + 全量物理互斥回归核验：
+            #     (a) 屏蔽买不到的金铲铲(994403)及22xxxx特装 + 126697/4010 变体归并
+            #     (b) 巫妖(3100)/纳什(3115)纯AP + 歌之权冠(2530)归类SUP + 2999 半件散件意图秒切流派
+            #     (c) 耀光咒刃 5 件组 (3078/3508/3100/6662/2510) 两两硬互斥 + 228002/226668 合体装反向互斥
+            #     (d) 100% 纯 HexData calc_item_hex_score 排序：>=837 场达标装严格优先于 <837 场低样本虚高装，选率透明展示
+            from types import SimpleNamespace
+            from hex_score import (
+                is_shop_purchasable_item,
+                get_item_style_scores,
+                get_item_exclusion_groups,
+                classify_build_style,
+                normalize_tear_item_id,
+            )
+            assert not is_shop_purchasable_item("994403")
+            assert not is_shop_purchasable_item("228002")
+            assert is_shop_purchasable_item("6697") and normalize_tear_item_id("126697") == "6697"
+            assert normalize_tear_item_id("4010") == "8010"
+            mock_cats = {
+                "3100": ["SpellDamage", "OnHit", "AbilityHaste"],
+                "3115": ["AttackSpeed", "SpellDamage", "OnHit", "AbilityHaste"],
+                "3089": ["SpellDamage"],
+                "3165": ["Health", "SpellDamage", "AbilityHaste"],
+                "2530": ["Health", "Mana", "ManaRegen", "AbilityHaste"],
+            }
+            sc_lich = get_item_style_scores("3100", item_categories=mock_cats)
+            sc_nash = get_item_style_scores("3115", item_categories=mock_cats)
+            sc_crown = get_item_style_scores("2530", item_categories=mock_cats)
+            assert sc_lich.get("AD", 0.0) == 0.0 and sc_lich.get("AP", 0.0) >= 0.9
+            assert sc_nash.get("AD", 0.0) == 0.0 and sc_nash.get("AP", 0.0) >= 0.9
+            assert sc_crown.get("SUP", 0.0) >= 1.0
+            assert classify_build_style(["3802"], live_state=SimpleNamespace(item_ids=["3802"])) == "AP"
+            assert classify_build_style(["3108"], live_state=SimpleNamespace(item_ids=["3108"])) == "AP"
+            assert classify_build_style(["6660"], live_state=SimpleNamespace(item_ids=["6660"])) == "TANK"
+            for _sp_id in ("3078", "3508", "3100", "6662", "2510"):
+                assert "spellblade" in get_item_exclusion_groups(_sp_id), f"{_sp_id} 应归入 spellblade 互斥组"
+            assert "deathcap" in get_item_exclusion_groups("228002") and "stasis" in get_item_exclusion_groups("228002")
+            assert "hydra" in get_item_exclusion_groups("226668")
+
+            # 模拟 EZ：3078 三相 + 3508 夺萃均达 837 场（只能出一件），180场60%死舞 & 210场57%狂妄属低样本不得压过达标装
+            ez_h = store.resolve_hero("探险家") or ashe
+            _bak_st21 = dict(store.local_hero_style_tot)
+            _bak_si21 = dict(store.local_hero_style_items)
+            try:
+                store.local_hero_style_tot[ez_h.id] = {"AD": (7000, 14000)}
+                store.local_hero_style_items[ez_h.id] = {
+                    "AD": {
+                        "3004": (2100, 4000),  # 魔宗 52.5% (达标)
+                        "3078": (1060, 2000),  # 三相 53.0% (达标, 耀光组)
+                        "3508": (1020, 2000),  # 夺萃 51.0% (达标, 耀光组，应与三相互斥)
+                        "3031": (780, 1500),   # 无尽 52.0% (达标)
+                        "6333": (110, 180),    # 死舞 61.1% (低样本 <837，不得抢占前3达标格)
+                        "126697": (122, 210),  # 狂妄变体 58.1% (低样本 <837，应归并至 6697)
+                    }
+                }
+                _ez_rec = reco.recommend_items(ez_h, limit=4)
+                _ez_ids = [r.item_id for r in _ez_rec]
+                assert len(_ez_rec) == 4
+                assert not ("3078" in _ez_ids and "3508" in _ez_ids), f"三相与夺萃咒刃互斥严禁同推: {_ez_ids}"
+                assert all(not r.is_low_sample for r in _ez_rec[:3]), f"前3件达标装应严格排在低样本之前: {_ez_rec}"
+                assert _ez_rec[3].is_low_sample and "低样本" in _ez_rec[3].reason and "选" in _ez_rec[0].reason
+                # 若背包已买三相(3078)，推荐结果里严禁再出现夺萃(3508)/冰拳(6662)等任何耀光装
+                _ez_owned = reco.recommend_items(ez_h, live_state=SimpleNamespace(item_ids=["3078"]), limit=4)
+                assert all("spellblade" not in get_item_exclusion_groups(r.item_id) for r in _ez_owned)
+            finally:
+                store.local_hero_style_tot = _bak_st21
+                store.local_hero_style_items = _bak_si21
+            print("   PASS: v2.2纯HexData原版出装核验(耀光5件全互斥/合体装互斥/歌之权冠SUP/837门槛优先/选率透明)")
+
+            # 22) v2.1 选牌路线 1（纯 HexData Wilson95 直看本英雄/本流派 + 同流派全服兜底）专项核验：
+            #     彻底杜绝“AP卡牌拿亮出你的剑被全服AD射手99.5分先验拽成81.6分”及“AD寒冰拿钢化你心0场被打80分”
+            tf_h = store.resolve_hero("卡牌大师") or ashe
+            _bak_r1_ha = dict(store.local_hero_aug_stats)
+            _bak_r1_ga = dict(store.local_aug_global_stats)
+            _bak_r1_st = dict(store.local_hero_style_tot)
+            _bak_r1_sa = dict(store.local_hero_style_aug)
+            _bak_r1_sg = dict(getattr(store, "local_style_aug_global_stats", {}) or {})
+            try:
+                store.local_aug_global_stats = {
+                    "亮出你的剑": {"wins": 46980, "games": 81050, "weighted_base_wr": 0.494, "slots": {}},
+                    "残忍": {"wins": 19161, "games": 39129, "weighted_base_wr": 0.500, "slots": {}},
+                    "钢化你心": {"wins": 57159, "games": 111139, "weighted_base_wr": 0.497, "slots": {}},
+                }
+                store.local_hero_aug_stats = {
+                    tf_h.id: {
+                        "亮出你的剑": {"total": (95, 171), "slots": {}, "hero_base_wr": 0.573},
+                        "残忍": {"total": (185, 332), "slots": {}, "hero_base_wr": 0.573},
+                    }
+                }
+                store.local_hero_style_tot = {
+                    tf_h.id: {"AP": (26380, 45985)},
+                    ashe.id: {"AD": (6750, 14880)},
+                }
+                store.local_hero_style_aug = {
+                    tf_h.id: {"AP": {"亮出你的剑": (46, 74), "残忍": (141, 246)}},
+                    ashe.id: {"AD": {}},
+                }
+                store.local_style_aug_global_stats = {
+                    "AP": {"亮出你的剑": {"wins": 799, "games": 1665, "weighted_base_wr": 0.471}},
+                    "AD": {"钢化你心": {"wins": 1599, "games": 3545, "weighted_base_wr": 0.501}},
+                }
+                _tf_ap_live = SimpleNamespace(
+                    level=12, item_ids=["6655", "3100"], ability_power=220.0, attack_damage=80.0,
+                    crit_chance=0.0, max_health=1800.0, armor=60.0, magic_resist=45.0, stage_from_level=lambda: 3,
+                )
+                # (a) AP 卡牌 74 场亮剑 62.2% vs 基准 57.4%：纯 Wilson95 压至 ~37.3，彻底告别 81.6 误推，且低于残忍(246场)
+                _ev_tf = reco.evaluate_cards(["亮出你的剑", "残忍"], my_hero=tf_h, stage=3, live_state=_tf_ap_live)
+                assert _ev_tf[0].base_score < 45.0 and _ev_tf[0].final_score < 50.0, f"AP卡牌74场亮剑不应再被全局AD拉高: {_ev_tf[0]}"
+                assert _ev_tf[1].final_score >= _ev_tf[0].final_score, f"AP卡牌残忍应不低于亮剑: {_ev_tf}"
+                # (b) 第1轮未定流派卡牌：直接纯看本英雄 95/171 (55.6% vs 57.3%) -> 绝不被全局 99.5 拉高
+                _ev_tf_s1 = reco.evaluate_cards(["亮出你的剑"], my_hero=tf_h, stage=1)[0]
+                assert _ev_tf_s1.base_score < 35.0, f"第1轮卡牌亮剑应直接看本英雄171场而非全局99.5: {_ev_tf_s1}"
+                # (c) AD 寒冰 0 场钢化你心：走全服 AD 兜底 (3545场 -4.9%) -> ~37.5 陷阱慎选，绝不给 80 分
+                _ashe_ad_live = SimpleNamespace(
+                    level=11, item_ids=["3031", "6672"], ability_power=0.0, attack_damage=220.0,
+                    crit_chance=0.5, max_health=1700.0, armor=60.0, magic_resist=42.0, stage_from_level=lambda: 3,
+                )
+                _ev_ash_st = reco.evaluate_cards(["钢化你心"], my_hero=ashe, stage=3, live_state=_ashe_ad_live)[0]
+                assert _ev_ash_st.base_score < 42.0 and _ev_ash_st.grade == "陷阱慎选", f"AD寒冰0场钢化你心应走AD全服兜底判陷阱: {_ev_ash_st}"
+                print(
+                    f"   PASS: v2.1选牌路线1纯W95直看本英雄核验(AP卡牌亮剑={_ev_tf[0].final_score} | "
+                    f"1轮卡牌亮剑={_ev_tf_s1.final_score} | AD寒冰钢化你心={_ev_ash_st.final_score})"
+                )
+
+                # 23) v2.1 红队扫雷 6 大真实 Bug 永久防回归核验：
+                #     ① 低分快照区间零倒挂 (0 <= ci_low <= mmr <= ci_high)
+                #     ② 选牌真陷阱精确判定（54场+10.4%高胜卡严禁贴「陷阱慎选」，改为「保守(样本偏少)」）
+                #     ③ 荣誉嘉宾事件占位符 (3176/3170~3173) 采集剥离 + 1..6 真实选牌重排 slot 1..4
+                #     ④ OCR 全量 478 张海克斯自匹配 100% 命中（含「邦！」「？？？」「罪恶快感」零丢弃零串台）
+                #     ⑤ 0金币消耗品 (3400 你也有份 / 3599 / 3600) 严格拒识成装
+                #     ⑥ 荒漠屠夫(鳄鱼)无蓝条物理硬门控拦截
+                from cache_store import _extract_real_player_augments
+                from hex_score import is_completed_item as _is_comp_chk
+                from synergy_rules import evaluate_hard_mechanical_veto as _veto_chk, build_hero_traits as _tr_chk
+
+                # (23.1) 极低分快照区间倒挂守卫
+                assert all(
+                    0 <= int(r["ci_low"]) <= int(r["mmr"]) <= int(r["ci_high"])
+                    for r in s1_db.get_snapshot_scores_batch("HN1", ["p_00", "p_01", "p_70"]).values()
+                    if r.get("mmr") is not None
+                ), "快照区间出现 ci_low > mmr 或 ci_high < mmr 倒挂!"
+
+                # (23.2) 54场 +10.4% 强卡绝不贴红字「陷阱慎选」
+                store.local_hero_aug_stats[tf_h.id]["残忍"] = {"total": (31, 54), "slots": {}, "hero_base_wr": 0.470}
+                _ev_pos_small = reco.evaluate_cards(["残忍"], my_hero=tf_h, stage=1)[0]
+                assert _ev_pos_small.grade == "保守(样本偏少)", (
+                    f"实际胜率高于基准+10.4%的小样本卡不应贴陷阱慎选: {_ev_pos_small}"
+                )
+
+                # (23.3) 荣誉嘉宾五杀占位符剥离 + playerAugment5..6 真实选牌找回
+                _mock_st_goh = {
+                    "playerAugment1": 3176,
+                    "playerAugment2": 3170,
+                    "playerAugment3": 2083,
+                    "playerAugment4": 2018,
+                    "playerAugment5": 1323,
+                    "playerAugment6": 1134,
+                }
+                _real_augs = _extract_real_player_augments(_mock_st_goh)
+                assert _real_augs == [(1, "2083"), (2, "2018"), (3, "1323"), (4, "1134")], (
+                    f"荣誉嘉宾占位符剥离与槽位重排失败: {_real_augs}"
+                )
+
+                # (23.4) OCR 全量海克斯自匹配 0 失败（尤其「邦！」「？？？」「罪恶快感」）
+                ocr.refresh_vocab()
+                for _nm_chk in store.augments_by_name:
+                    _m_nm, _m_sc = ocr.match_augment_name(_nm_chk)
+                    assert _m_nm == _nm_chk and _m_sc == 1.0, f"OCR自匹配串台/漏识: {_nm_chk!r} -> {(_m_nm, _m_sc)}"
+                assert ocr.match_augment_name("邦!")[0] == "邦！"
+                assert ocr.match_augment_name("???")[0] == "？？？"
+
+                # (23.5) 0金币免费消耗品严禁穿透成装过滤
+                for _free_id in ("3400", "3599", "3600"):
+                    assert not _is_comp_chk(_free_id), f"免费道具 {_free_id} 不应判定为成装!"
+                assert not _is_comp_chk("99988", item_categories={"99988": ["Consumable"]})
+
+                # (23.6) 荒漠屠夫无蓝条门控生效
+                _renek = store.resolve_hero("荒漠屠夫")
+                assert _renek is not None
+                _rd_ov, _ = _veto_chk("溢流", _tr_chk(_renek), hero_name=_renek.name)
+                assert _rd_ov <= -20.0, f"荒漠屠夫无蓝条未拦截溢流: {_rd_ov}"
+                print("   PASS: v2.1红队6大Bug防回归核验(区间零倒挂/强卡不误标陷阱/剥离3176重排1..6/OCR全478自匹配100%/拒识3400消耗品/鳄鱼无蓝门控)")
+
+                # 24) v2.1 深水区第二轮红队 4 大 Bug 永久防回归核验：
+                #     ① data_loader 兜底 get_hero_recommended_items 彻底屏蔽金铲铲/22xxxx合体装并执行耀光互斥去重
+                #     ② binary_snapshot v2 导出低分 (mmr=80,lo=0,hi=180 / mmr=0,lo=0,hi=100) 半宽零缩水
+                #     ③ extract_hex_edge_from_game 拒绝未来 +30 天异常时间戳对局
+                #     ④ F8 浮窗 update_report 面对单侧全无分 (enemy_avg_mmr=None) 与 0 分玩家零崩溃且不显示 None/暂无
+                from cache_store import extract_hex_edge_from_game as _ext_edge_chk
+                from binary_snapshot import export_binary_snapshot as _exp_bin_chk, BinarySnapshotReader as _BinRdrChk
+                from hex_score import ItemHexScoreResult as _IHSR
+                from mmr_estimator import MatchMmrReport as _MMRRep, PlayerEstimate as _PEst
+
+                # (24.1) data_loader 兜底入口过滤金铲铲/合体装 + 耀光互斥
+                _bak_his24 = dict(store.local_hero_item_stats)
+                try:
+                    store.local_hero_item_stats[ez_h.id] = [
+                        _IHSR("994403", "金铲铲", 1500, 1000, 0.67, 0.64, 90.0, 90.0, 0.1, 95.0, False, "中样本", True, False),
+                        _IHSR("228002", "沃格勒特的巫师帽", 1500, 1000, 0.67, 0.64, 90.0, 90.0, 0.1, 94.0, False, "中样本", True, False),
+                        _IHSR("3078", "三相之力", 1500, 820, 0.54, 0.52, 72.0, 72.0, 0.03, 72.0, False, "中样本", True, False),
+                        _IHSR("3508", "夺萃之镰", 1500, 800, 0.53, 0.51, 70.0, 70.0, 0.02, 70.0, False, "中样本", True, False),
+                        _IHSR("3004", "魔宗/魔切", 3000, 1600, 0.53, 0.51, 69.0, 69.0, 0.02, 69.0, True, "中样本", True, False),
+                    ]
+                    _fb_ez = store.get_hero_recommended_items(ez_h.id, limit=4)
+                    _fb_ids = [x[0] for x in _fb_ez]
+                    assert "994403" not in _fb_ids and "228002" not in _fb_ids, f"兜底入口漏出不可购特装: {_fb_ez}"
+                    assert not ("3078" in _fb_ids and "3508" in _fb_ids), f"兜底入口三相与夺萃未互斥: {_fb_ez}"
+                finally:
+                    store.local_hero_item_stats = _bak_his24
+
+                # (24.2) binary_snapshot v2 低分半宽零缩水
+                _tmp_b24_db = os.path.join(tempfile.gettempdir(), f"hb_b24_{os.getpid()}.db")
+                _tmp_b24_bin = os.path.join(tempfile.gettempdir(), f"hb_b24_{os.getpid()}.bin")
+                _b24_db = HaidouCacheDB(_tmp_b24_db)
+                try:
+                    _b24_db.save_spectral_snapshot("HN1", {
+                        "built_at": int(time.time()), "total_edges": 100, "total_players": 2, "scored_players": 2,
+                        "lambda2": 0.9, "win_t_stat": 5.0, "sorted_axes": [-5.0, 5.0], "lcc_ratio": 1.0, "axis_agreement": 0.99
+                    }, [
+                        ("00000000-0000-0000-0000-000000000080", -4.0, 80, 0, 180, "一般", 10),
+                        ("00000000-0000-0000-0000-000000000000", -5.0, 0, 0, 100, "较少", 3),
+                    ])
+                    _b24_db.close()
+                    _exp_bin_chk(_tmp_b24_db, _tmp_b24_bin, "HN1", min_games=3)
+                    _rdr24 = _BinRdrChk(_tmp_b24_bin)
+                    try:
+                        _g24 = _rdr24.lookup_scores_batch([
+                            "00000000-0000-0000-0000-000000000080",
+                            "00000000-0000-0000-0000-000000000000",
+                        ])
+                        assert _g24["00000000-0000-0000-0000-000000000080"]["ci_low"] == 0
+                        assert abs(_g24["00000000-0000-0000-0000-000000000080"]["ci_high"] - 180) <= 4
+                        assert _g24["00000000-0000-0000-0000-000000000000"]["ci_low"] == 0
+                        assert abs(_g24["00000000-0000-0000-0000-000000000000"]["ci_high"] - 100) <= 4
+                    finally:
+                        _rdr24.close()
+                finally:
+                    for _p24 in (_tmp_b24_db, _tmp_b24_db + "-wal", _tmp_b24_db + "-shm", _tmp_b24_bin):
+                        if os.path.exists(_p24):
+                            try: os.remove(_p24)
+                            except Exception: pass
+
+                # (24.3) 拦截未来 +30 天异常时间戳超边
+                _fut_g = {
+                    "gameId": 888888, "queueId": 2400, "gameMode": "KIWI", "gameDuration": 900,
+                    "gameCreation": int(time.time() * 1000) + 30 * 86400 * 1000,
+                    "participantIdentities": [{"participantId": i, "player": {"puuid": f"fp_{i}"}} for i in range(1, 11)],
+                    "participants": [{"participantId": i, "stats": {"win": i <= 5}} for i in range(1, 11)],
+                }
+                assert _ext_edge_chk(_fut_g) is None, "未来30天异常时间戳不应写入 hyperedges_v1!"
+
+                # (24.4) F8 浮窗单侧全无分 & 0分玩家零崩溃防回归
+                _p0_24 = _PEst(display_name="零分哥#1", hero_name="探险家", team="ally", is_self=True, estimated_mmr=0, ci_low=0, ci_high=92, confidence_label="较少", recent_games=3, hero_id="81")
+                _pn_24 = _PEst(display_name="无分哥#2", hero_name="", team="enemy", is_self=False, estimated_mmr=None, ci_low=0, ci_high=0, confidence_label="抖动过大", recent_games=50, hero_id="0")
+                _rep_24 = _MMRRep(ally_avg_mmr=0, enemy_avg_mmr=None, ally_win_prob=0.5, summary_text="0分对无分", allies=[_p0_24], enemies=[_pn_24])
+                win.roster_overlay.update_report(_rep_24)
+                assert "None" not in win.roster_overlay.summary_lbl.text() and "--" in win.roster_overlay.summary_lbl.text()
+
+                # (24.5) SQLite WAL 截断防膨胀守卫 (journal_size_limit=128MB + close() 截断 -wal)
+                _tmp_wal_db = os.path.join(tempfile.gettempdir(), f"hb_wal24_{os.getpid()}.db")
+                _wdb = HaidouCacheDB(_tmp_wal_db)
+                try:
+                    _jlim = int(_wdb._conn.execute("PRAGMA journal_size_limit;").fetchone()[0])
+                    assert _jlim == 134217728, f"journal_size_limit 未生效: {_jlim}"
+                    # 校验重建全链路核心 SQL 执行计划：绝对禁止 TEMP B-TREE 外部排序与大表二级回表
+                    _p_iter = " ".join(str(r) for r in _wdb._conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT game_id, game_creation, members_csv, winners_csv FROM hyperedges_v1 NOT INDEXED WHERE region = 'HN1' AND game_creation >= 1"
+                    ).fetchall())
+                    assert "TEMP B-TREE" not in _p_iter and "SCAN hyperedges_v1" in _p_iter, f"iter_recent_hyperedges 计划劣化: {_p_iter}"
+                    _p_warm = " ".join(str(r) for r in _wdb._conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT puuid, axis_val FROM spectral_snapshot_v1 NOT INDEXED WHERE region = 'HN1' AND axis_val IS NOT NULL"
+                    ).fetchall())
+                    assert "SCAN spectral_snapshot_v1" in _p_warm and "TEMP B-TREE" not in _p_warm, f"load_warmstart_axes 计划劣化: {_p_warm}"
+                    _p_other = " ".join(str(r) for r in _wdb._conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT 1 FROM spectral_snapshot_v1 WHERE region < 'HN1' LIMIT 1"
+                    ).fetchall())
+                    assert "SEARCH" in _p_other and "COVERING INDEX" in _p_other, f"多区检查未走O(logN)覆盖索引: {_p_other}"
+                    # 校验启动回填 Skip-Scan 与 crawled_players_v1 零回表优化
+                    _p_crawl = " ".join(str(r) for r in _wdb._conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT puuid FROM crawled_players_v1 NOT INDEXED WHERE region = 'HN1' AND last_crawled_at >= 1"
+                    ).fetchall())
+                    assert "SCAN crawled_players_v1" in _p_crawl, f"crawled_players_v1 未走顺序扫: {_p_crawl}"
+                    _g_bf = {
+                        "gameId": 991001, "queueId": 2400, "gameMode": "KIWI", "gameDuration": 720,
+                        "gameVersion": "16.24.100.1", "endOfGameResult": "GameComplete",
+                        "gameCreation": int(time.time() * 1000),
+                        "participantIdentities": [{"participantId": i, "player": {"puuid": f"bfp_{i}"}} for i in range(1, 11)],
+                        "participants": [
+                            {"participantId": i, "teamId": 100 if i <= 5 else 200, "championId": 4,
+                             "stats": {"win": i <= 5, "item0": 3089, "item1": 3100, "playerAugment1": 101, "totalDamageDealtToChampions": 10000}}
+                            for i in range(1, 11)
+                        ],
+                    }
+                    _wdb._conn.execute(
+                        "INSERT INTO game_details_v2 (region, game_id, json_text, updated_at) VALUES (?, ?, ?, ?)",
+                        ("HN1", 991001, _wdb._encode_game_payload(_g_bf), int(time.time())),
+                    )
+                    _wdb._conn.commit()
+                    assert _wdb.backfill_patch_ext_meta_streaming("HN1") == 1, "Skip-Scan 扩展回填应精准补回 1 场"
+                    assert _wdb.backfill_patch_ext_meta_streaming("HN1") == 0, "已回填场次不应二次重复回填"
+                    assert _wdb.backfill_patch_item_ext_streaming("HN1") == 0, "同批回填已覆盖出装扩展表，不应重复扫"
+                    _prog24 = _wdb.get_patch_meta_progress_fast("HN1", target_patch="16.24")
+                    assert _prog24["patch"] == "16.24" and _prog24["patch_games"] == 1, f"Skip-Scan 补丁进度异常: {_prog24}"
+                    _wdb.put_hyperedges_batch("HN1", [(990001 + i, int(time.time() * 1000), tuple(f"wp_{j}" for j in range(10)), tuple(f"wp_{j}" for j in range(5))) for i in range(20)])
+                    _wdb.close()
+                    _wal_p = _tmp_wal_db + "-wal"
+                    assert (not os.path.exists(_wal_p)) or os.path.getsize(_wal_p) == 0, f"close() 后 -wal 未截断归零: {os.path.getsize(_wal_p)}"
+                finally:
+                    for _pw in (_tmp_wal_db, _tmp_wal_db + "-wal", _tmp_wal_db + "-shm"):
+                        if os.path.exists(_pw):
+                            try: os.remove(_pw)
+                            except Exception: pass
+
+                # (24.6) 打包前实战总检 3 项防回归：单件带血AP/AD装锁流派 + 跨职业0场冷卡禁偷T0 + 罪恶快感(金克丝被动)不被硬控门控误杀
+                from hex_score import classify_build_style as _cbs24
+                from synergy_rules import evaluate_hard_mechanical_veto as _veto24, build_hero_traits as _btr24
+                from types import SimpleNamespace as _SNS24
+                assert _cbs24(["3152"], store.item_categories, store.item_prices, live_state=_SNS24(item_ids=["3152"])) == "AP", "单件火箭腰带(3152)应立刻锁定AP流派!"
+                assert _cbs24(["3078"], store.item_categories, store.item_prices, live_state=_SNS24(item_ids=["3078"])) == "AD", "单件三相之力(3078)应立刻锁定AD流派!"
+                _zed24 = store.heroes_by_name["影流之主"]
+                assert _veto24("罪恶快感！", _btr24(_zed24), hero_name=_zed24.name)[0] == 0.0, "金克丝被动「罪恶快感！」不应被误判成硬控门控!"
+                assert _veto24("恶趣味", _btr24(_zed24), hero_name=_zed24.name)[0] <= -15.0, "真正定身回血「恶趣味」应对无硬控劫触发门控!"
+                _sona24 = store.heroes_by_name["琴瑟仙女"]
+                _bak_amg24 = store.active_meta_games
+                try:
+                    store.active_meta_games = 500000
+                    store.local_aug_global_stats = {
+                        "亮出你的剑": {"wins": 47000, "games": 81000, "weighted_base_wr": 0.494, "slots": {}},
+                        "风语者的祝福": {"wins": 28000, "games": 50000, "weighted_base_wr": 0.500, "slots": {}},
+                    }
+                    store.local_hero_aug_stats = {_sona24.id: {"风语者的祝福": {"total": (1200, 1800), "slots": {}, "hero_base_wr": 0.57}}}
+                    store.local_hero_style_tot = {_sona24.id: {"SUP": (5700, 10000)}}
+                    store.local_hero_style_aug = {_sona24.id: {"SUP": {"风语者的祝福": (1100, 1650)}}}
+                    store.local_style_aug_global_stats = {"SUP": {"亮出你的剑": {"wins": 2, "games": 7, "weighted_base_wr": 0.52}}}
+                    _ev_sona = reco.evaluate_cards(
+                        ["亮出你的剑", "风语者的祝福"],
+                        my_hero=_sona24,
+                        stage=2,
+                        live_state=_SNS24(level=8, item_ids=["6617"]),
+                    )
+                    _sona_map = {e.augment_name: e for e in _ev_sona}
+                    assert _sona_map["亮出你的剑"].is_low_sample and _sona_map["亮出你的剑"].grade == "低样本(仅观察)" and _sona_map["亮出你的剑"].final_score <= 65.0, f"软辅0场亮剑偷分防线失效: {_sona_map['亮出你的剑']}"
+                    assert _sona_map["风语者的祝福"].is_best and _sona_map["风语者的祝福"].final_score > _sona_map["亮出你的剑"].final_score, "风语者的祝福应稳居软辅首选!"
+                finally:
+                    store.active_meta_games = _bak_amg24
+                print("   PASS: v2.1深水区二轮红队+打包前总检8大Bug防回归核验全绿(单件带血装锁流派/0场跨职业禁偷T0/恶趣味真硬控/SkipScan/WAL截断)")
+            finally:
+                store.local_hero_aug_stats = _bak_r1_ha
+                store.local_aug_global_stats = _bak_r1_ga
+                store.local_hero_style_tot = _bak_r1_st
+                store.local_hero_style_aug = _bak_r1_sa
+                store.local_style_aug_global_stats = _bak_r1_sg
+        finally:
+            s1_db.close()
+            for _p in (tmp_s1_db, tmp_s1_db + "-wal", tmp_s1_db + "-shm"):
+                if os.path.exists(_p):
+                    try:
+                        os.remove(_p)
+                    except Exception:
+                        pass
     finally:
         daily_db.close()
         for _p in (tmp_daily_cfg, tmp_daily_db, tmp_daily_db + "-wal", tmp_daily_db + "-shm"):
